@@ -211,12 +211,14 @@ class TestCaseMetadata(BaseModel):
     severity: str = "medium"
     generated_by: str
     generation_prompt_hash: str
-    tokens_used: int
+    tokens_used: int | None
     request_hash: str
     rag_sources: list[dict] = Field(default_factory=list)
     depends_on: list[str] = Field(default_factory=list)
     extract: list[dict] = Field(default_factory=list)
     agent: str | None = None
+    identity: Literal["primary", "secondary", "anonymous"] = "primary"
+    fixture_confirmed: bool = False
     repairs_used: int = 0
 
 
@@ -268,7 +270,7 @@ class RunConfig(BaseModel):
     # Phase 1 additions
     mode: Literal["local", "online"] = "local"
     intensity: Literal["safe", "standard", "aggressive"] = "standard"
-    max_total_requests: int = 500
+    max_total_requests: int = 200
     owned_host_attestation: bool = False
     routing: dict | None = None  # LLMRouter config
     auth_secret_ref: str | None = None  # owner-scoped session holding encrypted auth material
@@ -366,6 +368,7 @@ class ResponseReceived(BaseModel):
 class AssertionResult(BaseModel):
     assertion: Assertion
     result: bool
+    outcome: Literal["passed", "failed", "not_evaluable"] | None = None
     name: str | None = None
     assertion_type: str | None = None
     path: str | None = None
@@ -381,7 +384,7 @@ class LLMAnalysis(BaseModel):
     summary: str
     findings: list[dict] = Field(default_factory=list)
     recommendations: list[str] = Field(default_factory=list)
-    false_positive_likelihood: float = 0.1
+    false_positive_likelihood: float | None = None
     # Phase 4 additions
     verdict: str | None = None  # "real_bug", "test_bug", "spec_drift", "flaky", "environment", "ok"
     owasp_category: str | None = None

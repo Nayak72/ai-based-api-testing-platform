@@ -1,5 +1,6 @@
 import json
 import re
+from urllib.parse import urlsplit
 
 import structlog
 import yaml
@@ -46,7 +47,8 @@ async def parse_postman_collection(raw_content: str) -> tuple[dict, list[dict], 
 
         version = "3.0.3"
 
-        return openapi_spec, endpoints, version, base_url
+        from app.parsers.common import extract_endpoints
+        return openapi_spec, extract_endpoints(openapi_spec), version, base_url
 
     except Exception as e:
         logger.error("Postman parse error", error=str(e))
@@ -63,7 +65,12 @@ def _process_items(items: list, spec: dict, endpoints: list, path_prefix: str) -
             url = request.get("url", {})
 
             if isinstance(url, str):
-                path = url
+                if url.startswith(("http://", "https://")):
+                    path = urlsplit(url).path or "/"
+                else:
+                    # A common collection variable names the origin, not an
+                    # operation path parameter.
+                    path = re.sub(r"^\{\{baseUrl\}\}", "", url, flags=re.IGNORECASE).split("?", 1)[0] or "/"
             else:
                 path = url.get("path", [])
                 if isinstance(path, list):

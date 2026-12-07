@@ -1,5 +1,4 @@
-"""TriageAgent — classifies each failed result as real_bug/test_bug/spec_drift/flaky/ok."""
-
+"""Persist conservative, evidence-linked observations before reporting."""
 from __future__ import annotations
 
 import structlog
@@ -15,85 +14,47 @@ class TriageAgent(BaseAgent):
         super().__init__("triage")
 
     async def run(self, state: SessionState) -> SessionState:
-        await self.emit(state, "triage", "started", "Triaging test results...")
-
-        run_id = state.get("run_id")
-        if not run_id:
-            await self.emit(state, "triage", "completed", "No run to triage")
+        await self.emit(state, "triage", "started", "Reviewing persisted execution evidence...")
+        run_id, user_id = state.get("run_id"), state.get("user_id")
+        if not run_id or not user_id:
+            state.setdefault("errors", []).append("Triage requires a run and owner")
+            await self.emit(state, "triage", "failed", "Triage requires a run and owner")
             return state
-
         try:
             from bson import ObjectId
+            from app.analyzer.findings import classify_results
+            from app.db.mongo import get_collection
+            from app.db.repositories import result_repository, run_repository
 
-            from app.db.repositories import result_repository
-
+            run = await run_repository.get_by_id(ObjectId(run_id), ObjectId(user_id))
+            if not run:
+                raise ValueError("Run not found for this user")
             results = await result_repository.list_by_run(ObjectId(run_id), limit=10000)
-            failed = [r for r in results if r.status in ("failed", "error")]
-
-            await self.emit(state, "triage", "progress", f"Classifying {len(failed)} non-passing results...")
-
-            triage_results = []
-            for result in failed:
-                # Deterministic heuristic triage (LLM-enhanced triage can be added later)
-                verdict = self._heuristic_verdict(result)
-                owasp_cat = None
-                if result.llm_analysis:
-                    owasp_cat = result.llm_analysis.owasp_category
-                risk = result.llm_analysis.risk_level if result.llm_analysis else "medium"
-
-                triage_results.append(
-                    {
-                        "result_id": str(result.id),
-                        "endpoint_id": result.endpoint_id,
-                        "category": result.category,
-                        "verdict": verdict,
-                        "risk_level": risk,
-                        "owasp_category": owasp_cat,
-                        "evidence": f"Status: {result.status}; Response: {result.response.status_code}",
-                        "recommendation": self._recommendation(verdict),
-                        "rag_sources": [],
-                    }
-                )
-
-            state["triage"] = triage_results
-            bugs = sum(1 for t in triage_results if t["verdict"] == "real_bug")
-            await self.emit(
-                state,
-                "triage",
-                "completed",
-                f"Triage done: {bugs} real bugs found in {len(triage_results)} results",
-                data={"triage_count": len(triage_results), "real_bugs": bugs},
-            )
+            observations = classify_results(results, user_id=user_id, session_id=state.get("session_id"), run_id=run_id)
+            collection = get_collection("assessment_findings")
+            for observation in observations:
+                query = {"run_id": run_id, "user_id": user_id, "result_id": observation["result_id"]}
+                previous = await collection.find_one(query)
+                # A future explicit review must not be silently overwritten by
+                # deterministic re-triage. Unreviewed legacy rows are upgraded.
+                if previous and previous.get("confirmation_status") in {"confirmed", "dismissed"}:
+                    continue
+                created_at = observation["created_at"]
+                update = {key: value for key, value in observation.items() if key != "created_at"}
+                await collection.update_one(query, {"$set": update, "$setOnInsert": {"created_at": created_at}}, upsert=True)
+            state["triage"] = observations
+            await self.emit(state, "triage", "completed",
+                            f"Recorded {len(observations)} evidence-linked observations for review",
+                            data={"triage_count": len(observations)})
             return state
-
-        except Exception as e:
-            logger.exception("TriageAgent failed", error=str(e))
-            state.setdefault("errors", []).append(f"TriageAgent: {e}")
-            await self.emit(state, "triage", "failed", str(e))
+        except Exception as exc:
+            logger.exception("Triage failed", error_type=type(exc).__name__)
+            state.setdefault("errors", []).append("Triage could not persist observations")
+            await self.emit(state, "triage", "failed", "Triage could not persist observations")
             return state
 
     @staticmethod
     def _heuristic_verdict(result) -> str:
-        """Simple heuristic: classify based on category and response."""
-        if result.status == "error":
+        if result.status == "error" and not result.response.status_code:
             return "environment"
-        if result.category == "security" and result.response.status_code in (200, 201):
-            return "real_bug"
-        if result.category in ("functional",) and result.response.status_code >= 500:
-            return "real_bug"
-        if result.category == "malformed" and result.response.status_code >= 500:
-            return "real_bug"
-        if result.response.status_code == 200 and result.category == "edge":
-            return "test_bug"
-        return "spec_drift"
-
-    @staticmethod
-    def _recommendation(verdict: str) -> str:
-        return {
-            "real_bug": "Fix the vulnerability in the API implementation and re-test.",
-            "test_bug": "Review and correct the test case — the API may be working correctly.",
-            "spec_drift": "Update the API spec to match the actual implementation.",
-            "flaky": "Re-run to confirm; may be a transient network or timing issue.",
-            "environment": "Check network connectivity and target availability.",
-            "ok": "No action needed.",
-        }.get(verdict, "Manual review recommended.")
+        return "inconclusive"

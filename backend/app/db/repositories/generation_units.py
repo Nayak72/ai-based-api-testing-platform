@@ -57,7 +57,7 @@ class GenerationUnitRepository:
         status: str,
         error_code: str | None = None,
         error: str | None = None,
-        tokens: int = 0,
+        tokens: int | None = 0,
         test_case_ids: list[str] | None = None,
     ) -> None:
         fields = {

@@ -66,3 +66,20 @@ async def test_structured_output_valid_json():
     )
     assert result.value == 100
     assert result.label == "success"
+
+
+@pytest.mark.asyncio
+async def test_repair_prompt_redacts_secrets_and_validation_inputs():
+    bad = GenerationResponse(content='{"value":"private-input", "label":"ok", "token":"secret-value"}',
+                             provider=ProviderName.OPENROUTER, model="test", tokens_used=1,
+                             latency_ms=1, raw_response={})
+    good = GenerationResponse(content='{"value":1,"label":"ok"}', provider=ProviderName.OPENROUTER,
+                              model="test", tokens_used=1, latency_ms=1, raw_response={})
+    ai = AsyncMock()
+    ai.generate.side_effect = [bad, good]
+    result = await generate_structured(ai, "request", "system", SimpleModel)
+    repair_prompt = ai.generate.call_args_list[1].args[0].prompt
+    assert result.value == 1
+    assert "secret-value" not in repair_prompt
+    assert "[REDACTED]" in repair_prompt
+    assert "input_value" not in repair_prompt

@@ -3,7 +3,7 @@ import os
 import structlog
 from bson import ObjectId
 from fastapi import APIRouter, HTTPException, Query, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from app.api.deps import CurrentUserId
 from app.api.schemas.reports import (
@@ -18,6 +18,21 @@ from app.reports.generator import ReportGenerator
 logger = structlog.get_logger()
 
 router = APIRouter()
+
+
+@router.get("/runs/{run_id}/json")
+async def export_report_json(run_id: str, user_id: CurrentUserId):
+    """Export owner-scoped persisted results and findings using the HTML data model."""
+    try:
+        run_obj_id = ObjectId(run_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid run ID")
+    generator = ReportGenerator()
+    try:
+        data = await generator.collect_data(run_obj_id, user_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return JSONResponse(data.to_json(), headers={"Content-Disposition": f'attachment; filename="run_{run_obj_id}.json"'})
 
 
 @router.post("", response_model=ReportGenerateResponse, status_code=status.HTTP_200_OK)
@@ -40,9 +55,12 @@ async def generate_report(
     generator = ReportGenerator()
     # Generation is deliberately awaited. Returning before the file has been
     # replaced allowed the client to reopen the previous report artifact.
-    await generator.generate(run_obj_id, user_id, request.format)
+    formats = await generator.generate(run_obj_id, user_id, request.format)
 
-    return {"message": "Report generated", "run_id": request.run_id, "format": request.format}
+    message = "Report generated"
+    if request.format in {"pdf", "both"} and not formats["pdf_available"]:
+        message = "PDF unavailable; HTML report retained"
+    return {"message": message, "run_id": request.run_id, "format": request.format}
 
 
 @router.get("", response_model=ReportListResponse)

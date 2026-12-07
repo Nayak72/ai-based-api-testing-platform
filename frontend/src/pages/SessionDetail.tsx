@@ -1,7 +1,7 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { Card, Button, Modal } from '../components/ui'
-import { sessionsApi, Session } from '../api/endpoints'
+import { sessionsApi, testCasesApi, AICall, Session } from '../api/endpoints'
 import { useSSE } from '../hooks/useSSE'
 import {
   Cpu,
@@ -28,19 +28,30 @@ const AGENT_STEPS = [
 
 export function SessionDetail() {
   const { id } = useParams<{ id: string }>()
+  const activeId = useRef(id)
+  activeId.current = id
   const [session, setSession] = useState<Session | null>(null)
   const sessionStatus = session?.status
   const [planModalOpen, setPlanModalOpen] = useState(false)
   const [approving, setApproving] = useState(false)
   const [dismissedVersion, setDismissedVersion] = useState<number | null>(null)
+  const [suite, setSuite] = useState<Awaited<ReturnType<typeof sessionsApi.suite>>['data'] | null>(null)
+  const [selectedCases, setSelectedCases] = useState<string[]>([])
+  const [approvalErrors, setApprovalErrors] = useState<Record<string, string[]>>({})
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editText, setEditText] = useState('')
+  const [savingCase, setSavingCase] = useState(false)
+  const [aiCalls, setAiCalls] = useState<AICall[]>([])
 
   const fetchSession = useCallback(async () => {
     if (!id) return
     try {
       const res = await sessionsApi.get(id)
+      if (activeId.current !== id) return
       setSession(res.data)
+      void sessionsApi.aiCalls(id).then(({ data }) => { if (activeId.current === id) setAiCalls(data.calls) }).catch(() => { if (activeId.current === id) setAiCalls([]) })
       if ((res.data.status === 'waiting_approval' || res.data.waiting_human)
-        && res.data.waiting_reason !== 'generation_partial'
+        && res.data.waiting_reason === 'plan_approval'
         && dismissedVersion !== res.data.plan_version) {
         setPlanModalOpen(true)
       }
@@ -50,26 +61,71 @@ export function SessionDetail() {
   }, [id, dismissedVersion])
 
   useEffect(() => {
+    if (!id || session?.waiting_reason !== 'suite_approval') return
+    sessionsApi.suite(id).then(({ data }) => {
+      setSuite(data)
+      setSelectedCases(data.cases.filter((item) => item.execution_eligible).map((item) => item.id))
+      setApprovalErrors({})
+    }).catch(() => toast.error('Could not load the generated suite'))
+  }, [id, session?.waiting_reason])
+
+  const handleApproveSuite = async () => {
+    if (!id || !suite) return
+    setApproving(true)
+    try {
+      await sessionsApi.approveSuite(id, suite.suite_version, selectedCases)
+      toast.success('Selected tests approved')
+      await fetchSession()
+    } catch (err: any) {
+      const detail = err.response?.data?.detail
+      if (detail?.cases && typeof detail.cases === 'object') setApprovalErrors(detail.cases)
+      toast.error(typeof detail === 'string' ? detail : detail?.message || 'Suite approval failed; refresh and review the selected cases')
+    } finally { setApproving(false) }
+  }
+
+  const saveCase = async () => {
+    if (!session?.spec_id || !editingId || !id) return
+    setSavingCase(true)
+    try {
+      const payload = JSON.parse(editText)
+      await testCasesApi.editForReview(session.spec_id, editingId, payload)
+      const { data } = await sessionsApi.suite(id)
+      setSuite(data)
+      const eligible = new Set(data.cases.filter((item) => item.execution_eligible).map((item) => item.id))
+      setSelectedCases((previous) => previous.filter((caseId) => eligible.has(caseId)))
+      setApprovalErrors({})
+      setEditingId(null)
+      toast.success('Case saved and revalidated; review the updated suite')
+      await fetchSession()
+    } catch (err: any) {
+      toast.error(err instanceof SyntaxError ? 'Enter valid JSON' : typeof err.response?.data?.detail === 'string' ? err.response.data.detail : 'Could not save case')
+    } finally { setSavingCase(false) }
+  }
+
+  useEffect(() => {
     fetchSession()
   }, [fetchSession])
 
   // Session status is persisted separately from SSE events. Poll while active
   // so the header cannot remain stale during long generation/execution phases.
   useEffect(() => {
-    if (!id || !sessionStatus || ['completed', 'completed_with_errors', 'failed', 'cancelled'].includes(sessionStatus)) return
+    if (!id || !sessionStatus || ['completed', 'completed_with_errors', 'failed', 'cancelled', 'interrupted'].includes(sessionStatus)) return
     const timer = window.setInterval(fetchSession, 2000)
     return () => window.clearInterval(timer)
   }, [id, sessionStatus, fetchSession])
 
-  const { events, isConnected, isCompleted } = useSSE(id || null, {
+  const { events, isConnected, isCompleted, error: streamError } = useSSE(id || null, {
+    terminal: session?.id === id && ['completed', 'completed_with_errors', 'failed', 'cancelled', 'interrupted'].includes(session?.status || ''),
     onEvent: (event) => {
       if (event.status === 'waiting_human') {
         fetchSession()
       }
-      if (event.step === 'session_done' || event.step === 'session_error' || event.step === 'session_cancelled') {
+      if (event.step === 'session_done' || event.step === 'session_error' || event.step === 'session_cancelled' || event.step === 'session_interrupted') {
         fetchSession()
-        if (event.step === 'session_done') toast.success('Session completed successfully!')
+        if (event.step === 'session_done' && event.status === 'completed_with_errors') toast('Session completed with errors; review the session and report.')
+        else if (event.step === 'session_done') toast.success('Session completed successfully!')
         else if (event.step === 'session_error') toast.error(event.message || 'Session failed')
+        else if (event.step === 'session_interrupted') toast.error(event.message || 'Session interrupted')
         else toast('Session cancelled')
       }
     },
@@ -80,7 +136,7 @@ export function SessionDetail() {
     setApproving(true)
     try {
       await sessionsApi.approvePlan(id, approved, session?.plan_version ?? 0)
-      toast.success(approved ? 'Plan approved! Resuming execution...' : 'Plan rejected.')
+      toast.success(approved ? 'Plan approved. Generating tests for review.' : 'Plan rejected.')
       setPlanModalOpen(false)
       setDismissedVersion(session?.plan_version ?? 0)
       fetchSession()
@@ -123,8 +179,9 @@ export function SessionDetail() {
     }
   }
 
-  const totalTokens = events.reduce((acc, ev) => acc + (ev.tokens || 0), 0)
-  const totalLatency = events.reduce((acc, ev) => acc + (ev.latency_ms || 0), 0)
+  const measuredTokens = session?.ai_usage?.actual_tokens
+  const unknownUsage = session?.ai_usage?.unknown_usage_attempts || 0
+  const totalLatency = aiCalls.reduce((acc, call) => acc + (call.duration_ms || 0), 0)
   const terminalStages = AGENT_STEPS.filter(({ stage }) => ['completed', 'completed_with_errors', 'skipped'].includes(session?.stages?.[stage]?.status || '')).length
 
   return (
@@ -183,7 +240,7 @@ export function SessionDetail() {
                   isConnected ? 'bg-[#25876b]' : 'bg-[#a8b0bd]'
                 }`}
               />
-              <span className="font-mono text-xs text-[var(--app-text)]">{isConnected ? 'CONNECTED · SSE' : isCompleted ? 'STREAM COMPLETE' : 'RECONNECTING'}</span>
+              <span className="font-mono text-xs text-[var(--app-text)]">{isConnected ? 'CONNECTED · SSE' : isCompleted ? 'STREAM COMPLETE' : streamError ? streamError.toUpperCase() : 'CONNECTING'}</span>
             </p>
           </div>
           <div>
@@ -193,15 +250,15 @@ export function SessionDetail() {
             </p>
           </div>
           <div>
-            <p className="text-xs text-[var(--app-text-muted)]">Total tokens</p>
+            <p className="text-xs text-[var(--app-text-muted)]">Reported AI tokens{unknownUsage ? ' (partial)' : ''}</p>
             <p className="mt-0.5 font-mono text-sm font-semibold text-[var(--app-text)]">
-              {totalTokens.toLocaleString()}
+              {measuredTokens === undefined ? 'Unavailable' : measuredTokens.toLocaleString()}
             </p>
           </div>
           <div>
-            <p className="text-xs text-[var(--app-text-muted)]">Execution latency</p>
+            <p className="text-xs text-[var(--app-text-muted)]">Recent AI call time (up to 10)</p>
             <p className="mt-0.5 font-mono text-sm font-semibold text-[var(--app-text)]">
-              {(totalLatency / 1000).toFixed(2)}s
+              {aiCalls.length ? `${(totalLatency / 1000).toFixed(2)}s` : 'Unavailable'}
             </p>
           </div>
         </div>
@@ -229,9 +286,42 @@ export function SessionDetail() {
         </div>
       )}
 
+      {session?.stages?.report?.status === 'failed' && ['completed_with_errors', 'failed', 'interrupted'].includes(session.status) && (
+        <div className="rounded-lg border border-amber-400 bg-amber-50 p-4 text-sm text-amber-950">
+          <p>Report generation needs attention. Existing results remain available.</p>
+          <Button size="sm" className="mt-2" onClick={async () => {
+            if (!id) return
+            try { await sessionsApi.retryStage(id, 'report'); toast('Report retry started'); await fetchSession() }
+            catch (err: any) { toast.error(err.response?.data?.detail || 'Could not retry report') }
+          }}>Retry report only</Button>
+        </div>
+      )}
+
       {/* Human Approval Interrupt Banner */}
       {(session?.waiting_human || session?.status === 'waiting_approval') && (
-        session?.waiting_reason === 'generation_partial' ? (
+        session?.waiting_reason === 'suite_approval' ? (
+          <Card className="p-5 space-y-4">
+            <div><h2 className="font-semibold">Review generated tests</h2><p className="text-sm">Only selected eligible cases will execute. Review requests, expectations, and potential state changes before approval.</p></div>
+            {!suite ? <p>Loading suite…</p> : <div className="max-h-96 overflow-auto space-y-3">{suite.cases.map((item) => (
+              <div key={item.id} className="block rounded-lg border p-3 text-sm">
+                <label className="flex gap-2"><input type="checkbox" disabled={!item.execution_eligible} checked={selectedCases.includes(item.id)} onChange={(event) => setSelectedCases((previous) => event.target.checked ? [...previous, item.id] : previous.filter((id) => id !== item.id))} /><strong>{item.title}</strong> <span>{item.category} · {item.metadata?.generated_by} · {['GET', 'HEAD', 'OPTIONS'].includes(item.request?.method?.toUpperCase()) ? 'read-only' : 'state-changing'}</span></label>
+                <pre className="mt-2 overflow-auto whitespace-pre-wrap text-xs">{JSON.stringify({ identity: item.metadata?.identity || 'primary', fixture_confirmed: item.metadata?.fixture_confirmed || false, depends_on: item.metadata?.depends_on || [], extract: item.metadata?.extract || [], knowledge_sources: item.metadata?.rag_sources || [], request: item.request, expected: item.expected }, null, 2)}</pre>
+                {item.validation_errors.map((error) => <p key={error} className="text-red-700">{error}</p>)}
+                {(approvalErrors[item.id] || []).map((error) => <p key={error} className="text-red-700">{error}</p>)}
+                {editingId === item.id ? <div className="mt-3 space-y-2">
+                  <p className="text-xs">Edit the request, expectations, identity or workflow metadata. Set fixture_confirmed to true only after verifying literal resource IDs. Changes require a fresh approval.</p>
+                  <textarea aria-label={`Edit ${item.title} as JSON`} className="w-full min-h-64 rounded-lg border bg-transparent p-2 font-mono text-xs" value={editText} onChange={(event) => setEditText(event.target.value)} />
+                  <div className="flex gap-2"><Button size="sm" loading={savingCase} onClick={saveCase}>Save case</Button><Button size="sm" variant="secondary" onClick={() => setEditingId(null)}>Cancel</Button></div>
+                </div> : <Button size="sm" variant="secondary" className="mt-2" onClick={() => {
+                  setEditingId(item.id)
+                  setEditText(JSON.stringify({ title: item.title, request: item.request, expected: item.expected, metadata: { identity: item.metadata?.identity || 'primary', fixture_confirmed: item.metadata?.fixture_confirmed || false, depends_on: item.metadata?.depends_on || [], extract: item.metadata?.extract || [] } }, null, 2))
+                }}>Edit case</Button>}
+              </div>
+            ))}</div>}
+            <p className="text-xs">Selected tests: {selectedCases.length}. The request limit may reduce how many run; dependent tests require their prerequisites.</p>
+            <Button disabled={!selectedCases.length} loading={approving} onClick={handleApproveSuite}>Approve {selectedCases.length} selected tests</Button>
+          </Card>
+        ) : session?.waiting_reason === 'generation_partial' ? (
           <div className="p-4 rounded-16 bg-amber-50 border-2 border-amber-400 text-amber-950 dark:bg-amber-950/40 dark:text-amber-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
             <div>
               <p className="text-sm font-bold">Generation completed below the coverage threshold</p>
@@ -289,7 +379,10 @@ export function SessionDetail() {
             {events.length === 0 ? <div className="py-12 text-center text-sm text-[#aeb6c4]"><Clock className="mx-auto mb-2 h-6 w-6" />Connecting to the event stream…</div> : events.map((ev, i) => <div key={i} className="border-b border-white/10 px-2 py-3 last:border-0"><div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px]"><span className="text-[#bbc4ff]">{ev.agent} / {ev.step}</span><span className="text-[#aeb6c4]">{new Date(ev.ts).toLocaleTimeString()}</span></div><p className="mt-1.5 text-sm leading-5 text-[#edf0f5]">{ev.message}</p><div className="mt-2 flex flex-wrap gap-2 font-mono text-[10px] text-[#aeb6c4]">{ev.tokens ? <span>{ev.tokens} tokens</span> : null}{ev.latency_ms ? <span>{ev.latency_ms}ms</span> : null}{ev.rag_used ? <span>RAG context</span> : null}{ev.repairs_used ? <span>{ev.repairs_used} repairs</span> : null}</div></div>)}
           </div>
         </Card>
-        <Card className="p-5"><h2 className="text-base font-semibold text-[var(--app-text)]">Current session</h2><dl className="mt-5 space-y-4 text-sm"><div><dt className="text-xs text-[var(--app-text-muted)]">Mode</dt><dd className="mt-1 font-medium capitalize text-[var(--app-text)]">{session?.mode || 'local'}</dd></div><div><dt className="text-xs text-[var(--app-text-muted)]">Overall status</dt><dd className="mt-1 capitalize text-[var(--app-text)]">{session?.status?.replace('_', ' ') || 'Preparing'}</dd></div><div><dt className="text-xs text-[var(--app-text-muted)]">Current stage</dt><dd className="mt-1 text-[var(--app-text)]">{AGENT_STEPS.find(({ stage }) => session?.stages?.[stage]?.status === 'running')?.name || '—'}</dd></div></dl></Card>
+        <Card className="p-5"><h2 className="text-base font-semibold text-[var(--app-text)]">Current session</h2><dl className="mt-5 space-y-4 text-sm"><div><dt className="text-xs text-[var(--app-text-muted)]">Mode</dt><dd className="mt-1 font-medium capitalize text-[var(--app-text)]">{session?.mode || 'local'}</dd></div><div><dt className="text-xs text-[var(--app-text-muted)]">Overall status</dt><dd className="mt-1 capitalize text-[var(--app-text)]">{session?.status?.replace('_', ' ') || 'Preparing'}</dd></div><div><dt className="text-xs text-[var(--app-text-muted)]">Current stage</dt><dd className="mt-1 text-[var(--app-text)]">{AGENT_STEPS.find(({ stage }) => session?.stages?.[stage]?.status === 'running')?.name || '—'}</dd></div></dl>
+          <h3 className="mt-6 font-semibold">Recent AI attempts</h3>
+          {aiCalls.length ? <ul className="mt-2 space-y-2 text-xs">{aiCalls.map((call) => <li key={call.id} className="rounded border p-2"><p>{call.stage} · {call.actual_provider}{call.fallback ? ' (fallback)' : ''} · {call.status}</p><p>{call.actual_model || call.requested_model} · {call.tokens_used === null ? 'usage unavailable' : `${call.tokens_used} tokens`}{call.error_category ? ` · ${call.error_category}` : ''}</p></li>)}</ul> : <p className="mt-2 text-xs text-[var(--app-text-muted)]">No AI attempts recorded.</p>}
+        </Card>
       </div>
 
       {/* Plan Review Modal */}
@@ -343,7 +436,7 @@ export function SessionDetail() {
               loading={approving}
             >
               <ThumbsUp className="w-4 h-4" />
-              <span>Approve & run</span>
+              <span>Approve plan & generate</span>
             </Button>
           </div>
         </div>

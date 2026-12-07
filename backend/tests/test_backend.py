@@ -1,6 +1,5 @@
 import pytest
 from bson import ObjectId
-from fastapi.testclient import TestClient
 
 from app.core.security import (
     create_access_token,
@@ -140,9 +139,23 @@ async def test_postman_parser():
     assert endpoints[0]["path"] == "/items"
 
 
-def test_health_check():
-    client = TestClient(app)
-    response = client.get("/health")
+@pytest.mark.asyncio
+async def test_postman_string_url_does_not_include_target_origin():
+    import json
+    collection = {"info": {"name": "sample"}, "item": [
+        {"name": "items", "request": {"method": "GET", "url": "https://example.invalid/items?limit=1"}},
+        {"name": "orders", "request": {"method": "GET", "url": "{{baseUrl}}/orders"}},
+    ]}
+    _, endpoints, _, _ = await parse_postman_collection(json.dumps(collection))
+    assert [item["path"] for item in endpoints] == ["/items", "/orders"]
+
+
+@pytest.mark.asyncio
+async def test_health_check():
+    import httpx
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/health")
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "healthy"

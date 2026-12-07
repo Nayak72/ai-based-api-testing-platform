@@ -47,7 +47,7 @@ export function RunResultDetail() {
         <CardContent className="space-y-2">
           {result.assertions.length === 0 ? <p className="text-sm text-zinc-500">No assertions were recorded.</p> : result.assertions.map((item, index) => (
             <div key={`${index}-${item.assertion?.type ?? 'assertion'}`} className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
-              <div className="flex flex-wrap items-center justify-between gap-3"><p className="font-medium text-[var(--app-text)]">{item.name || item.assertion?.type || 'Assertion'}</p><StatusBadge status={item.result ? 'passed' : 'failed'} /></div>
+              <div className="flex flex-wrap items-center justify-between gap-3"><p className="font-medium text-[var(--app-text)]">{item.name || item.assertion?.type || 'Assertion'}</p><StatusBadge status={item.outcome || (item.result ? 'passed' : 'failed')} /></div>
               <div className="mt-2 grid gap-2 text-xs text-[var(--app-text-muted)] sm:grid-cols-2"><p><span className="font-medium">Path:</span> <code>{item.path || item.assertion?.path || '—'}</code></p><p><span className="font-medium">Operator:</span> {item.operator || item.assertion?.operator || '—'}</p><p><span className="font-medium">Expected:</span> <code>{JSON.stringify(item.expected ?? item.assertion?.value)}</code></p><p><span className="font-medium">Actual:</span> <code>{JSON.stringify(item.actual)}</code></p></div>
               {item.message && <p className="mt-2 text-sm text-[#c65c65]">{item.message}</p>}
             </div>
@@ -61,9 +61,9 @@ export function RunResultDetail() {
           {!analysis ? <p className="text-sm text-zinc-500">No analysis has been saved for this result yet. Run Analyze from the run page after execution completes.</p> : (
             <div className="space-y-4">
               <p className="text-zinc-800 dark:text-zinc-200">{analysis.summary}</p>
-              {analysis.findings?.length > 0 && <div><h3 className="mb-2 font-semibold">Findings</h3><ul className="list-disc space-y-2 pl-5">{analysis.findings.map((finding: any, index: number) => <li key={index} className="text-sm"><span className="font-medium">{finding.type}: </span>{finding.description}{finding.evidence && <p className="mt-1 text-zinc-500">Evidence: {finding.evidence}</p>}</li>)}</ul></div>}
+              {analysis.findings?.length > 0 && <div><h3 className="mb-2 font-semibold">Unverified AI suggestions</h3><ul className="list-disc space-y-2 pl-5">{analysis.findings.map((finding: any, index: number) => <li key={index} className="text-sm"><span className="font-medium">{finding.type}: </span>{finding.description}{finding.evidence && <p className="mt-1 text-zinc-500">Evidence: {finding.evidence}</p>}</li>)}</ul></div>}
               {analysis.recommendations?.length > 0 && <div><h3 className="mb-2 font-semibold">Recommendations</h3><ul className="list-disc space-y-1 pl-5 text-sm">{analysis.recommendations.map((item: string, index: number) => <li key={index}>{item}</li>)}</ul></div>}
-              <p className="text-xs text-zinc-500">False-positive likelihood: {Math.round((analysis.false_positive_likelihood ?? 0) * 100)}%</p>
+              <p className="text-xs text-zinc-500">AI analysis is a suggestion and requires evidence review.</p>
             </div>
           )}
         </CardContent>

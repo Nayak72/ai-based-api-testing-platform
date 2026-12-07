@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import asyncio
 
 import structlog
 from fastapi import FastAPI
@@ -29,13 +30,20 @@ async def lifespan(app: FastAPI):
     logger.info("Starting up...")
     await connect_to_mongo()
     await create_indexes()
-    from app.agents.pipeline import recover_stale_sessions
+    from app.agents.pipeline import recover_after_heartbeat_timeout, recover_stale_sessions, startup_recovery_candidates
 
-    recovered = await recover_stale_sessions()
+    candidates = await startup_recovery_candidates()
+    recovered = await recover_stale_sessions(candidates)
     logger.info("Scheduled stale session recovery", sessions=recovered)
-    yield
-    logger.info("Shutting down...")
-    await close_mongo_connection()
+    delayed_recovery = asyncio.create_task(recover_after_heartbeat_timeout(candidates)) if candidates else None
+    try:
+        yield
+    finally:
+        if delayed_recovery:
+            delayed_recovery.cancel()
+            await asyncio.gather(delayed_recovery, return_exceptions=True)
+        logger.info("Shutting down...")
+        await close_mongo_connection()
 
 
 def create_app() -> FastAPI:

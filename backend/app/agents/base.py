@@ -37,9 +37,7 @@ class BaseAgent(ABC):
         """Get AI orchestrator from routing config or default."""
         from app.ai import create_orchestrator
 
-        routing = state.get("routing", {})
-        primary = routing.get("cloud_profile_id") or routing.get("primary_provider")
-        return create_orchestrator(primary_provider=primary)
+        return create_orchestrator(session_id=state.get("session_id") or None)
 
     async def llm(self, state: SessionState, prompt: str, system: str, model_cls=None, model: str | None = None):
         """LLM call wrapper with structured output if model_cls provided."""
@@ -49,7 +47,7 @@ class BaseAgent(ABC):
             if model_cls:
                 from app.ai.structured import generate_structured
 
-                result = await generate_structured(ai, prompt=prompt, system=system, model_cls=model_cls, model=model)
+                result = await generate_structured(ai, prompt=prompt, system=system, model_cls=model_cls, model=model, stage=self.name)
                 latency_ms = int((time.perf_counter() - start) * 1000)
                 return result, latency_ms
             else:
@@ -62,11 +60,14 @@ class BaseAgent(ABC):
                     max_tokens=4096,
                     response_format="json_object",
                     model=model,
+                    stage=self.name,
                 )
                 resp = await ai.generate(req)
                 latency_ms = int((time.perf_counter() - start) * 1000)
                 return resp.content, latency_ms
         except Exception as e:
             latency_ms = int((time.perf_counter() - start) * 1000)
-            logger.error("LLM call failed in agent", agent=self.name, error=str(e))
+            logger.error("LLM call failed in agent", agent=self.name, error_type=type(e).__name__)
             raise
+        finally:
+            await ai.close()

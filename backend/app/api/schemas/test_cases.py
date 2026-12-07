@@ -1,7 +1,7 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class AssertionSchema(BaseModel):
@@ -18,11 +18,14 @@ class ExpectedResponseSchema(BaseModel):
 
 
 class RequestTemplateSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     method: str
     path: str
     headers: dict[str, str] = {}
     query_params: dict[str, Any] = {}
     body: Any | None = None
+    raw_body: str | None = None
+    content_type: str | None = None
 
 
 class TestCaseMetadataSchema(BaseModel):
@@ -31,8 +34,27 @@ class TestCaseMetadataSchema(BaseModel):
     severity: str = "medium"
     generated_by: str
     generation_prompt_hash: str
-    tokens_used: int
+    tokens_used: int | None
     request_hash: str
+    identity: Literal["primary", "secondary", "anonymous"] = "primary"
+    fixture_confirmed: bool = False
+    depends_on: list[str] = Field(default_factory=list)
+    extract: list[dict] = Field(default_factory=list)
+    rag_sources: list[dict] = Field(default_factory=list)
+
+
+class ExtractionRuleSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=64)
+    path: str = Field(min_length=3, max_length=256)
+
+
+class WorkflowMetadataUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    identity: Literal["primary", "secondary", "anonymous"] | None = None
+    fixture_confirmed: bool | None = None
+    depends_on: list[str] | None = Field(default=None, max_length=50)
+    extract: list[ExtractionRuleSchema] | None = Field(default=None, max_length=10)
 
 
 class TestCaseGenerateRequest(BaseModel):
@@ -56,14 +78,18 @@ class TestCaseResponse(BaseModel):
     expected: ExpectedResponseSchema
     metadata: TestCaseMetadataSchema
     created_at: datetime
+    validation_status: Literal["valid", "invalid"] | None = None
+    validation_errors: list[str] = Field(default_factory=list)
 
 
 class TestCaseUpdateRequest(BaseModel):
     __test__ = False
+    model_config = ConfigDict(extra="forbid")
     title: str | None = None
     description: str | None = None
     request: RequestTemplateSchema | None = None
     expected: ExpectedResponseSchema | None = None
+    metadata: WorkflowMetadataUpdate | None = None
 
 
 class TestCaseListResponse(BaseModel):

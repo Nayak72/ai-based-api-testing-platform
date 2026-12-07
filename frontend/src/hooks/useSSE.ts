@@ -5,6 +5,7 @@ interface UseSSEOptions {
   onEvent?: (event: AgentEvent) => void
   onError?: (err: any) => void
   onComplete?: () => void
+  terminal?: boolean
 }
 
 export function useSSE(sessionId: string | null, options: UseSSEOptions = {}) {
@@ -25,16 +26,18 @@ export function useSSE(sessionId: string | null, options: UseSSEOptions = {}) {
   }, [])
 
   useEffect(() => {
-    if (!sessionId) return
     seenIds.current.clear()
+    setEvents([])
+    setIsCompleted(false)
+    setIsConnected(false)
+    setError(null)
+    if (!sessionId) return
 
     const apiBaseUrl = import.meta.env.VITE_API_BASE_URL || '/api/v1'
     const es = new EventSource(`${apiBaseUrl}/sessions/${sessionId}/events`, { withCredentials: true })
     eventSourceRef.current = es
 
-    setIsConnected(true)
-    setError(null)
-    es.onopen = () => setIsConnected(true)
+    es.onopen = () => { setIsConnected(true); setError(null) }
 
     es.onmessage = (e) => {
       try {
@@ -46,8 +49,9 @@ export function useSSE(sessionId: string | null, options: UseSSEOptions = {}) {
         })
         optionsRef.current.onEvent?.(parsed)
 
-        if (['session_done', 'session_error', 'session_cancelled'].includes(parsed.step)) {
+        if (['session_done', 'session_error', 'session_cancelled', 'session_interrupted'].includes(parsed.step)) {
           setIsCompleted(true)
+          setIsConnected(false)
           optionsRef.current.onComplete?.()
           es.close()
         }
@@ -59,7 +63,7 @@ export function useSSE(sessionId: string | null, options: UseSSEOptions = {}) {
     es.onerror = (err) => {
       console.warn('SSE connection error or closed', err)
       setIsConnected(false)
-      setError('Reconnecting…')
+      setError(es.readyState === EventSource.CLOSED ? 'Disconnected' : 'Reconnecting…')
       optionsRef.current.onError?.(err)
     }
 
@@ -68,6 +72,14 @@ export function useSSE(sessionId: string | null, options: UseSSEOptions = {}) {
       setIsConnected(false)
     }
   }, [sessionId])
+
+  useEffect(() => {
+    if (options.terminal) {
+      eventSourceRef.current?.close()
+      setIsConnected(false)
+      setIsCompleted(true)
+    }
+  }, [options.terminal, sessionId])
 
   return {
     events,

@@ -27,7 +27,7 @@ class RunConfigSchema(BaseModel):
     rate_limit_rps: float | None = Field(default=None, gt=0)
     mode: Literal["local", "online"] = "local"
     intensity: Literal["safe", "standard", "aggressive"] = "standard"
-    max_total_requests: int = Field(500, ge=1, le=10_000)
+    max_total_requests: int = Field(200, ge=1, le=10_000)
     owned_host_attestation: bool = False
     routing: dict | None = None
     auth_secret_ref: str | None = None

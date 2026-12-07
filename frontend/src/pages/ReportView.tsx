@@ -1,6 +1,8 @@
 import { useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import { useParams, Link } from 'react-router-dom'
 import { useReportByRun, useGenerateReport, useDownloadReport } from '../hooks/useRuns'
+import { reportsApi } from '../api/endpoints'
 import { Card, CardHeader, CardTitle, CardContent, CardDescription } from '../components/ui/Card'
 import { Button } from '../components/ui/Button'
 import { FileText, Download, Clock, ArrowsClockwise, CaretLeft, Eye } from '@phosphor-icons/react'
@@ -15,15 +17,18 @@ export function ReportView() {
   const { data: reportData, isLoading: reportLoading, refetch: refetchReport } = useReportByRun(runId!)
   const generateReportMutation = useGenerateReport()
   const downloadMutation = useDownloadReport()
+  const summaryQuery = useQuery({ queryKey: ['report-data', runId], queryFn: () => reportsApi.exportJson(runId!), enabled: !!runId })
 
   const report = reportData?.data
 
   const handleGenerateReport = async () => {
     setReportGenerating(true)
     try {
-      await generateReportMutation.mutateAsync({ runId: runId!, format: reportFormat })
+      const response = await generateReportMutation.mutateAsync({ runId: runId!, format: reportFormat })
       await refetchReport()
-      toast.success('Report generated')
+      await summaryQuery.refetch()
+      if (String(response.data.message).includes('unavailable')) toast.error(response.data.message)
+      else toast.success(response.data.message || 'Report generated')
     } catch (err: any) {
       toast.error(err.response?.data?.detail || 'Failed to generate report')
     } finally {
@@ -58,6 +63,23 @@ export function ReportView() {
       window.open(url, '_blank')
     } catch (err: any) {
       toast.error(err.response?.data?.detail || 'Failed to open HTML report')
+    }
+  }
+
+  const handleDownloadJson = async () => {
+    if (!runId) return
+    try {
+      const response = await reportsApi.exportJson(runId)
+      const url = window.URL.createObjectURL(new Blob([JSON.stringify(response.data, null, 2)], { type: 'application/json' }))
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = `report_${runId}.json`
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      window.URL.revokeObjectURL(url)
+    } catch {
+      toast.error('Could not export report data')
     }
   }
 
@@ -160,7 +182,18 @@ export function ReportView() {
                 </Card>
               </div>
 
+              {summaryQuery.data?.data && (
+                <div className="border-t border-zinc-200 dark:border-zinc-800 pt-5 space-y-2 text-sm">
+                  <h3 className="font-semibold">Persisted results and findings</h3>
+                  <p>{summaryQuery.data.data.summary.passed} passed · {summaryQuery.data.data.summary.failed} failed · {summaryQuery.data.data.summary.errors} errors · {summaryQuery.data.data.summary.skipped} skipped · {summaryQuery.data.data.summary.blocked} blocked</p>
+                  <p>Test pass rate: {summaryQuery.data.data.summary.pass_rate === null ? 'N/A' : `${summaryQuery.data.data.summary.pass_rate.toFixed(1)}%`} · Assertion pass rate: {summaryQuery.data.data.summary.assertion_pass_rate === null ? 'N/A' : `${summaryQuery.data.data.summary.assertion_pass_rate.toFixed(1)}%`}</p>
+                  <p>Confirmed: {summaryQuery.data.data.finding_summary.confirmed} · Suspected: {summaryQuery.data.data.finding_summary.suspected} · Inconclusive: {summaryQuery.data.data.finding_summary.inconclusive}</p>
+                  {summaryQuery.data.data.summary.persisted_summary_mismatch && <p className="text-amber-700">The stored run summary differs from persisted results; these totals use persisted evidence.</p>}
+                </div>
+              )}
+              {summaryQuery.isError && <p className="text-sm text-red-600">Report data could not be loaded.</p>}
               <div className="flex flex-wrap gap-3">
+                <Button variant="secondary" onClick={handleDownloadJson}><Download className="h-4 w-4" />Download JSON</Button>
                 {report.html_path && (
                   <Button variant="secondary" onClick={() => handleDownload('html')}>
                     <Download className="h-4 w-4" />

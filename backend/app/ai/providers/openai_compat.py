@@ -135,8 +135,8 @@ class OpenAICompatProvider(AIProvider):
         if not content and finish_reason != "length":
             raise ProviderError(self.name, "empty_response", "Provider returned reasoning without a usable answer")
         usage = response.usage
-        tokens_used = usage.total_tokens if usage else 0
-        completion_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
+        tokens_used = getattr(usage, "total_tokens", None) if usage else None
+        completion_tokens = getattr(usage, "completion_tokens", None) if usage else None
 
         return GenerationResponse(
             content=content,
@@ -155,17 +155,23 @@ class OpenAICompatProvider(AIProvider):
         exc_str = str(exc)
         exc_type = type(exc).__name__
         status = getattr(exc, "status_code", None)
-        if status in (400, 401, 402, 403, 404) or exc_type in {"AuthenticationError", "PermissionDeniedError"}:
-            raise ProviderError(provider=self.name, code="config_error", message=str(exc))
+        if status in (400, 422) and "response_format" in exc_str.lower():
+            raise ProviderError(provider=self.name, code="unsupported_response_format", message="Provider does not support the requested response format")
+        if status in (401, 403) or exc_type in {"AuthenticationError", "PermissionDeniedError"}:
+            raise ProviderError(provider=self.name, code="invalid_credentials", message="Provider rejected the configured credentials")
+        if status == 404 or (status in (400, 422) and "model" in exc_str.lower()):
+            raise ProviderError(provider=self.name, code="invalid_model", message="Provider rejected the configured model")
+        if status in (400, 402, 422):
+            raise ProviderError(provider=self.name, code="config_error", message="Provider rejected the request or configuration")
         if status == 429 or exc_type == "RateLimitError":
-            raise ProviderError(provider=self.name, code="rate_limit", message=str(exc))
+            raise ProviderError(provider=self.name, code="rate_limit", message="Provider rate limit reached")
         if "Timeout" in exc_type or exc_type in {"APITimeoutError", "ConnectTimeout"}:
-            raise ProviderError(provider=self.name, code="timeout", message=str(exc))
+            raise ProviderError(provider=self.name, code="timeout", message="Provider request timed out")
+        if exc_type in {"APIConnectionError", "ConnectError", "NetworkError"}:
+            raise ProviderError(provider=self.name, code="network_error", message="Provider connection failed")
         if status is not None and status >= 500:
-            raise ProviderError(provider=self.name, code="server_error", message=str(exc))
-        if exc_type in {"BadRequestError", "UnprocessableEntityError"} and "response_format" in exc_str.lower():
-            raise ProviderError(provider=self.name, code="unsupported_response_format", message=str(exc))
-        raise ProviderError(provider=self.name, code="unknown_error", message=str(exc))
+            raise ProviderError(provider=self.name, code="server_error", message="Provider returned a server error")
+        raise ProviderError(provider=self.name, code="unknown_error", message="Provider request failed")
 
     async def validate_model(self) -> dict[str, object]:
         """Check provider reachability and whether its model catalog includes this model."""
@@ -181,7 +187,7 @@ class OpenAICompatProvider(AIProvider):
                 return {
                     "ok": False,
                     "model": self._default_model,
-                    "error": f"Provider model catalog returned HTTP {response.status_code}: {response.text[:300]}",
+                    "error": f"Provider model catalog returned HTTP {response.status_code}",
                 }
             payload = response.json()
             model_ids = {item.get("id") for item in payload.get("data", []) if isinstance(item, dict)}
@@ -189,7 +195,7 @@ class OpenAICompatProvider(AIProvider):
                 return {"ok": False, "model": self._default_model, "error": f"Provider model ID invalid: {self._default_model}"}
             return {"ok": True, "model": self._default_model}
         except Exception as exc:
-            return {"ok": False, "model": self._default_model, "error": f"Model validation failed: {type(exc).__name__}: {exc}"}
+            return {"ok": False, "model": self._default_model, "error": f"Model validation failed: {type(exc).__name__}"}
 
     async def health_check(self) -> bool:
         try:

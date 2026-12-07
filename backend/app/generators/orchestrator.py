@@ -8,8 +8,8 @@ import structlog
 from bson import ObjectId
 
 from app.ai import create_orchestrator
+from app.ai.providers.base import ProviderError
 from app.config import get_settings
-from app.db.mongo import get_collection
 from app.db.repositories import generation_unit_repository
 from app.generators.functional import EdgeGenerator, FunctionalGenerator, MalformedGenerator, SecurityGenerator
 from app.generators.deterministic import DeterministicGenerator
@@ -19,10 +19,10 @@ logger = structlog.get_logger()
 
 
 class GenerationOrchestrator:
-    def __init__(self, primary_provider: str | None = None, model: str | None = None, api_key: str | None = None):
+    def __init__(self, primary_provider: str | None = None, model: str | None = None, api_key: str | None = None, *, session_id: str | None = None):
         self.model = model
         self.settings = get_settings()
-        self.ai_orchestrator = create_orchestrator(primary_provider=primary_provider, model=model, api_key=api_key)
+        self.ai_orchestrator = create_orchestrator(primary_provider=primary_provider, model=model, api_key=api_key, session_id=session_id)
         self.generators = {
             "functional": FunctionalGenerator(self.ai_orchestrator),
             "edge": EdgeGenerator(self.ai_orchestrator),
@@ -83,12 +83,13 @@ class GenerationOrchestrator:
                         category=category,
                         subcategory=subcategory,
                     )
-                units.append((endpoint_by_id[endpoint_id], category, subcategory, unit))
+                units.append((endpoint_by_id[endpoint_id], category, subcategory, unit, deterministic_cases))
 
         total = len(units)
         if not total:
             raise ValueError("Approved plan contains no supported generation units")
         done = failed = tokens = 0
+        unknown_token_units = 0
         errors: list[str] = []
         semaphore = asyncio.Semaphore(max(1, min(self.settings.generation_concurrency, self.settings.online_max_concurrency if self._mode(session_id) == "online" else self.settings.generation_concurrency)))
         progress_lock = asyncio.Lock()
@@ -97,8 +98,8 @@ class GenerationOrchestrator:
             if progress_callback:
                 await progress_callback(category, status, message, metrics or {})
 
-        async def generate_one(endpoint: dict, category: str, subcategory: str, unit: dict | None) -> None:
-            nonlocal done, failed, tokens
+        async def generate_one(endpoint: dict, category: str, subcategory: str, unit: dict | None, deterministic_cases: list) -> None:
+            nonlocal done, failed, tokens, unknown_token_units
             unit_id = str(unit["_id"]) if unit else None
             if unit and unit.get("status") == "done" and not only_failed:
                 async with progress_lock:
@@ -121,15 +122,26 @@ class GenerationOrchestrator:
                 await generation_unit_repository.start(ObjectId(unit_id))
             await report(category, "progress", f"Generating {category}/{subcategory}: {endpoint['endpoint_id']}", {"done": done, "failed": failed, "total": total})
             async with semaphore:
-                call_task = asyncio.create_task(
-                    generator.generate_for_endpoint(
-                        spec_id=spec_obj_id,
-                        endpoint=endpoint,
-                        spec=spec.parsed_spec,
-                        subcategory=subcategory,
-                        model=model or self.model,
-                        prompt_version=prompt_version,
+                async def generate_ai_cases():
+                    if not self.settings.ai_enabled:
+                        return []
+                    chunks = []
+                    if self.settings.rag_enabled:
+                        try:
+                            from app.rag.retriever import get_retriever
+                            query = f"{endpoint['method']} {endpoint['path']} {endpoint.get('summary', '')} {category} API testing"
+                            chunks = await get_retriever().retrieve(query, ["owasp_kb", "http_kb"], k=max(1, min(self.settings.rag_top_k, 10)))
+                            chunks = [chunk for chunk in chunks if chunk.score > 0.15]
+                        except Exception as exc:
+                            logger.warning("RAG retrieval unavailable", error_type=type(exc).__name__)
+                    return await generator.generate_for_endpoint(
+                        spec_id=spec_obj_id, endpoint=endpoint, spec=spec.parsed_spec,
+                        subcategory=subcategory, model=model or self.model, prompt_version=prompt_version,
+                        rag_context=chunks,
                     )
+
+                call_task = asyncio.create_task(
+                    generate_ai_cases()
                 )
                 cancel_task = asyncio.create_task(cancel_token.wait()) if cancel_token else None
                 try:
@@ -158,15 +170,37 @@ class GenerationOrchestrator:
                     persisted_cases = await test_case_repository.list_by_session(
                         session_id, endpoint_id=endpoint["endpoint_id"], category=category
                     ) if session_id else []
-                    response_tokens = test_cases[0].metadata.tokens_used if test_cases else 0
-                    tokens += response_tokens
+                    response_tokens = next((case.metadata.tokens_used for case in test_cases if case.metadata.generated_by != "deterministic"), 0)
+                    if response_tokens is None:
+                        unknown_token_units += 1
+                    else:
+                        tokens += response_tokens
+                    from app.agents.suite_review import validate_case
+                    eligible_cases = [case for case in test_cases if not validate_case(
+                        {**case.model_dump(), "id": "generation-preview"}, endpoint, self._intensity(session_id)
+                    )]
+                    if not eligible_cases:
+                        error = "No generated case passed contract and safety validation"
+                        if unit:
+                            await generation_unit_repository.finish(
+                                ObjectId(unit_id), status="failed", error_code="no_valid_cases", error=error,
+                                tokens=response_tokens,
+                                test_case_ids=[str(tc.id) for tc in persisted_cases if tc.unit_id == unit_id],
+                            )
+                        async with progress_lock:
+                            done += 1
+                            failed += 1
+                        errors.append(f"{category}/{subcategory} {endpoint['endpoint_id']}: {error}")
+                        await report(category, "progress", f"Unit failed: {endpoint['endpoint_id']} · {error}",
+                                     {"done": done, "failed": failed, "total": total, "error_code": "no_valid_cases"})
+                        return
                     if unit:
                         await generation_unit_repository.finish(
                             ObjectId(unit_id), status="done", tokens=response_tokens,
                             test_case_ids=[str(tc.id) for tc in persisted_cases if tc.unit_id == unit_id],
                         )
                     elapsed = int((datetime.now(UTC) - started).total_seconds() * 1000)
-                    provider_name = test_cases[0].metadata.generated_by if test_cases else None
+                    provider_name = next((case.metadata.generated_by for case in test_cases if case.metadata.generated_by != "deterministic"), "deterministic" if test_cases else None)
                     await report(category, "progress", f"Generated {len(test_cases)} tests: {endpoint['endpoint_id']} · {category}/{subcategory}", {"provider": provider_name, "model": model or self.model, "tokens": response_tokens, "latency_ms": elapsed})
                     async with progress_lock:
                         done += 1
@@ -179,7 +213,7 @@ class GenerationOrchestrator:
                         await asyncio.gather(call_task, return_exceptions=True)
                     # Contract-derived cases remain useful and safe when the
                     # optional AI enhancement is unavailable or malformed.
-                    if deterministic_cases and isinstance(exc, (ProviderError, ValueError)):
+                    if deterministic_cases and self.settings.ai_failure_policy == "deterministic" and isinstance(exc, (ProviderError, ValueError)):
                         for testcase in deterministic_cases:
                             testcase.session_id = session_id
                             testcase.unit_id = unit_id
@@ -190,17 +224,19 @@ class GenerationOrchestrator:
                         ) if session_id else []
                         if unit:
                             await generation_unit_repository.finish(
-                                ObjectId(unit_id), status="done", tokens=0,
+                                ObjectId(unit_id), status="failed", tokens=0, error_code="ai_degraded", error="AI generation failed; deterministic cases were retained",
                                 test_case_ids=[str(tc.id) for tc in persisted_cases if tc.unit_id == unit_id],
                             )
                         async with progress_lock:
                             done += 1
+                            failed += 1
+                        errors.append(f"{category}/{subcategory} {endpoint['endpoint_id']}: AI generation failed; deterministic cases retained")
                         await report(category, "progress", f"Saved {len(deterministic_cases)} contract-derived tests after AI fallback: {endpoint['endpoint_id']}", {"done": done, "failed": failed, "total": total, "fallback": "deterministic"})
                         logger.warning("AI generation fell back to contract-derived cases", endpoint_id=endpoint["endpoint_id"], category=category, error_type=type(exc).__name__)
                         return
                     failed += 1
                     error_code = getattr(exc, "code", "unit_error")
-                    error = str(exc)
+                    error = f"Generation failed ({error_code})"
                     errors.append(f"{category}/{subcategory} {endpoint['endpoint_id']}: {error}")
                     if unit:
                         await generation_unit_repository.finish(ObjectId(unit_id), status="failed", error_code=error_code, error=error)
@@ -224,6 +260,9 @@ class GenerationOrchestrator:
         results = await asyncio.gather(*(generate_one(*unit) for unit in units), return_exceptions=True)
         if any(isinstance(result, asyncio.CancelledError) for result in results):
             raise asyncio.CancelledError
+        unexpected = next((result for result in results if isinstance(result, BaseException)), None)
+        if unexpected:
+            raise unexpected
 
         # Coverage measures completed units against all approved units.
         coverage = (total - failed) / total
@@ -231,7 +270,8 @@ class GenerationOrchestrator:
             "total": total,
             "done": total - failed,
             "failed": failed,
-            "tokens": tokens,
+            "tokens": None if unknown_token_units else tokens,
+            "unknown_token_units": unknown_token_units,
             "coverage": coverage,
             "errors": errors,
             "root_cause": errors[0] if errors else None,

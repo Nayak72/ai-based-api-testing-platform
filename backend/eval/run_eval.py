@@ -1,117 +1,70 @@
 #!/usr/bin/env python3
-"""Evaluation harness: runs sessions and scores them against GROUND_TRUTH.json."""
+"""Compare exported, explicitly confirmed findings with VulnShop ground truth.
+
+This offline scorer does not execute an assessment or establish coverage. Only
+compare runs after independently verifying that the same approved assessment
+scope was actually generated and executed.
+"""
 from __future__ import annotations
 
-import asyncio
+import argparse
 import json
 from pathlib import Path
-import time
 from typing import Any
 
-import httpx
-import yaml
+VULNSHOP_GROUND_TRUTH = Path(__file__).resolve().parents[2] / "demo_targets/vulnshop/GROUND_TRUTH.json"
 
 
-DEFAULT_BACKEND = "http://localhost:8000"
-VULNSHOP_GROUND_TRUTH = Path(__file__).parent.parent.parent / "demo_targets/vulnshop/GROUND_TRUTH.json"
+def load_ground_truth(path: Path = VULNSHOP_GROUND_TRUTH) -> list[dict[str, Any]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    entries = data.get("expected_findings", []) if isinstance(data, dict) else data
+    if not isinstance(entries, list) or any(not isinstance(item, dict) or not (item.get("id") or item.get("finding_id")) for item in entries):
+        raise ValueError("Ground truth must contain entries with stable IDs")
+    return entries
 
 
-def load_ground_truth(path: Path = VULNSHOP_GROUND_TRUTH) -> dict[str, Any]:
-    with open(path) as f:
-        return json.load(f)
+def score_results(findings: list[dict], ground_truth: list[dict] | dict) -> dict[str, Any]:
+    entries = ground_truth.get("expected_findings", []) if isinstance(ground_truth, dict) else ground_truth
+    expected = {str(item.get("id") or item.get("finding_id")) for item in entries}
+    confirmed: set[str] = set()
+    suspected: set[str] = set()
+    inconclusive: set[str] = set()
+    for finding in findings:
+        classification = str(finding.get("classification") or finding.get("category") or "").lower()
+        if classification not in {"security", "security_finding"}:
+            continue
+        state = str(finding.get("confirmation_status") or "").lower()
+        identifier = finding.get("ground_truth_id") or finding.get("finding_id") or finding.get("id")
+        if not identifier:
+            raise ValueError("Security findings require a stable ID for evaluation")
+        if state == "confirmed":
+            confirmed.add(str(identifier))
+        elif state == "suspected":
+            suspected.add(str(identifier))
+        elif state == "inconclusive":
+            inconclusive.add(str(identifier))
 
-
-async def wait_for_run(client: httpx.AsyncClient, run_id: str, timeout: int = 300) -> dict:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        r = await client.get(f"/api/v1/runs/{run_id}")
-        run = r.json()
-        if run["status"] in ("completed", "failed", "error"):
-            return run
-        await asyncio.sleep(3)
-    raise TimeoutError(f"Run {run_id} did not complete in {timeout}s")
-
-
-def score_results(results: list[dict], ground_truth: dict) -> dict[str, Any]:
-    """Score results against ground truth expected findings."""
-    expected_findings = {f["finding_id"] for f in ground_truth.get("expected_findings", [])}
-    found = set()
-    false_positives = []
-
-    for r in results:
-        if r.get("status") == "failed":
-            fid = r.get("metadata", {}).get("finding_id") or r.get("category")
-            if fid and fid in expected_findings:
-                found.add(fid)
-            elif fid:
-                false_positives.append(fid)
-
-    missing = expected_findings - found
-    recall = len(found) / len(expected_findings) if expected_findings else 0
-    precision = len(found) / (len(found) + len(false_positives)) if (found or false_positives) else 0
-    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) else 0
-
+    # An export alone cannot prove which checks ran or whether unmatched findings
+    # are actually incorrect. Calling these false negatives/positives would make
+    # unexecuted scope look like a measured benchmark.
     return {
-        "total_expected": len(expected_findings),
-        "found": len(found),
-        "missing": list(missing),
-        "false_positives": false_positives,
-        "recall": round(recall, 3),
-        "precision": round(precision, 3),
-        "f1": round(f1, 3),
+        "matched_confirmed": sorted(confirmed & expected),
+        "unmatched_confirmed": sorted(confirmed - expected),
+        "unmatched_ground_truth": sorted(expected - confirmed),
+        "true_positives": None, "false_positives": None, "false_negatives": None,
+        "suspected": sorted(suspected), "inconclusive": sorted(inconclusive),
+        "precision": None, "recall": None, "f1": None,
+        "scope_verified": False,
+        "reason": "The offline export does not establish executed scope or verify unmatched findings.",
     }
 
 
-async def run_eval(config_path: str, backend_url: str = DEFAULT_BACKEND) -> None:
-    with open(config_path) as f:
-        if config_path.endswith(".yaml") or config_path.endswith(".yml"):
-            config = yaml.safe_load(f)
-        else:
-            config = json.load(f)
-
-    gt = load_ground_truth()
-    token = config.get("auth_token", "")
-
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    async with httpx.AsyncClient(base_url=backend_url, headers=headers, timeout=60.0) as client:
-        # Create run
-        run_data = {
-            "spec_id": config["spec_id"],
-            "name": config.get("name", "eval-run"),
-            "config": config.get("run_config", {}),
-        }
-        r = await client.post("/api/v1/runs", json=run_data)
-        r.raise_for_status()
-        run = r.json()
-        run_id = run["id"]
-        print(f"Created run {run_id}")
-
-        # Wait for completion
-        completed = await wait_for_run(client, run_id)
-        print(f"Run status: {completed['status']}")
-        print(f"Summary: {completed['summary']}")
-
-        # Fetch results
-        r = await client.get(f"/api/v1/runs/{run_id}/results", params={"page_size": 500})
-        results = r.json().get("results", [])
-
-        # Score
-        scores = score_results(results, gt)
-        print("\n=== EVAL SCORES ===")
-        print(f"  Expected findings: {scores['total_expected']}")
-        print(f"  Found:             {scores['found']}")
-        print(f"  Missing:           {scores['missing']}")
-        print(f"  False positives:   {scores['false_positives']}")
-        print(f"  Recall:            {scores['recall']:.1%}")
-        print(f"  Precision:         {scores['precision']:.1%}")
-        print(f"  F1:                {scores['f1']:.3f}")
-
-
 if __name__ == "__main__":
-    import argparse
-    parser = argparse.ArgumentParser()
-    parser.add_argument("config", help="Eval config YAML/JSON")
-    parser.add_argument("--backend", default=DEFAULT_BACKEND)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("findings", type=Path, help="JSON array of explicitly classified findings")
+    parser.add_argument("--ground-truth", type=Path, default=VULNSHOP_GROUND_TRUTH)
     args = parser.parse_args()
-    asyncio.run(run_eval(args.config, args.backend))
-
+    findings = json.loads(args.findings.read_text(encoding="utf-8"))
+    if not isinstance(findings, list):
+        parser.error("findings must be a JSON array")
+    print(json.dumps(score_results(findings, load_ground_truth(args.ground_truth)), indent=2))

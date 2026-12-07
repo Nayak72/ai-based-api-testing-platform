@@ -88,3 +88,64 @@ def test_url_whitespace_and_auto_protocol(local_guard):
     # Auto-protocol for localhost
     ok2, _ = local_guard.check_url("localhost:8080/api")
     assert ok2
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "240.0.0.1", "255.255.255.255", "192.0.2.1", "2001:db8::1", "::ffff:0.0.0.0"])
+def test_unspecified_reserved_and_documentation_addresses_are_not_local_targets(local_guard, host):
+    from ipaddress import ip_address
+
+    literal = f"[{host}]" if ip_address(host).version == 6 else host
+    allowed, _ = local_guard.check_url(f"http://{literal}/api")
+    assert not allowed
+
+
+@pytest.mark.parametrize("host", ["10.0.0.7", "172.16.0.1", "192.168.1.1", "fd00::1", "::ffff:10.0.0.7"])
+def test_private_ranges_remain_classified_for_explicit_ownership_checks(local_guard, host):
+    assert local_guard._classify_host(host) == "private"
+
+
+@pytest.mark.parametrize("address,classification,allowed", [
+    ("127.0.0.1", "loopback", True),
+    ("192.168.1.1", "private", True),
+    ("93.184.216.34", "public", False),
+])
+def test_special_host_names_are_classified_from_dns(monkeypatch, local_guard, address, classification, allowed):
+    import socket
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(None, None, None, None, (address, 0))])
+    decision = local_guard.check("http://host.docker.internal/api", RunMode.LOCAL)
+    assert decision.classification == classification
+    assert decision.allowed is allowed
+
+
+@pytest.mark.asyncio
+async def test_private_docker_host_requires_session_ownership_attestation(monkeypatch):
+    import socket
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from bson import ObjectId
+    from fastapi import BackgroundTasks, HTTPException
+    from app.api.routes import sessions
+    from app.db.repositories import spec_repository
+    import app.config as config
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(None, None, None, None, ("192.168.1.1", 0))])
+    monkeypatch.setattr(config, "get_settings", lambda: SimpleNamespace(
+        owned_host_allowlist=["host.docker.internal"], ai_snapshot=lambda: {"enabled": False},
+    ))
+    monkeypatch.setattr(spec_repository, "get_by_id", AsyncMock(return_value=SimpleNamespace(
+        status="ready", parsed_spec={"paths": {"/items": {"get": {}}}}, base_url=None,
+    )))
+    inserted = AsyncMock(return_value=SimpleNamespace(inserted_id=ObjectId()))
+    monkeypatch.setattr(sessions, "get_collection", lambda name: SimpleNamespace(insert_one=inserted))
+    body = sessions.SessionCreate(spec_id=str(ObjectId()), name="Test", base_url="http://host.docker.internal:8001")
+
+    with pytest.raises(HTTPException) as denied:
+        await sessions.create_session(body, BackgroundTasks(), ObjectId())
+    assert denied.value.status_code == 403
+    inserted.assert_not_awaited()
+
+    body.owned_host_attestation = True
+    result = await sessions.create_session(body, BackgroundTasks(), ObjectId())
+    assert result["status"] == "pending"
+    inserted.assert_awaited_once()

@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import datetime
 import json
+import hashlib
+from urllib.parse import urlsplit
 from collections.abc import AsyncGenerator
 
 import structlog
-from bson import ObjectId
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from typing import Literal
@@ -23,7 +24,7 @@ from app.api.deps import CurrentUser, CurrentUserId
 from app.api.ids import parse_object_id
 from app.core.security import encrypt_value
 from app.db.mongo import get_collection
-from app.db.repositories import provider_repository, spec_repository
+from app.db.repositories import spec_repository
 from app.safety.target_guard import TargetPolicy, TargetGuard
 
 logger = structlog.get_logger()
@@ -74,9 +75,15 @@ class PlanApproval(BaseModel):
     plan_version: int
 
 
+class SuiteApproval(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    suite_version: int
+    test_case_ids: list[str] = Field(min_length=1, max_length=10000)
+
+
 class RetryStageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    stage: Literal["generate"]
+    stage: Literal["generate", "report"]
     only_failed: bool = True
 
 
@@ -99,19 +106,28 @@ async def create_session(
     if spec.status != "ready" or not spec.parsed_spec:
         raise HTTPException(status_code=409, detail="Spec is not ready for testing")
 
-    provider_profile_id = None
     if body.provider_profile_id:
-        provider_profile_id = parse_object_id(body.provider_profile_id, "provider profile")
-        if not await provider_repository.get_by_id(provider_profile_id, user_id):
-            raise HTTPException(status_code=404, detail="Provider profile not found")
+        raise HTTPException(status_code=422, detail="Provider profiles cannot override backend/.env; remove provider_profile_id")
+    provider_profile_id = None
 
     effective_base_url = body.base_url or spec.base_url
     if not effective_base_url:
         raise HTTPException(status_code=422, detail="A target base URL is required")
-    guard = TargetGuard(mode=body.mode)
+    target = urlsplit(effective_base_url)
+    if target.scheme not in {"http", "https"} or not target.hostname or target.username or target.password or target.query or target.fragment:
+        raise HTTPException(status_code=422, detail="Target must be an HTTP(S) base URL without credentials, query, or fragment")
+    from app.config import get_settings
+    settings = get_settings()
+    guard = TargetGuard(mode=body.mode, owned_allowlist=settings.owned_host_allowlist)
     decision = guard.check(effective_base_url, body.mode, guard.owned_allowlist)
     if not decision.allowed:
         raise HTTPException(status_code=403, detail=f"Target blocked: {decision.reason}")
+    target_host = (urlsplit(effective_base_url).hostname or "").casefold()
+    allowlist = {host.casefold() for host in settings.owned_host_allowlist}
+    if body.mode == TargetPolicy.ONLINE and "security" in body.categories and target_host not in allowlist:
+        raise HTTPException(status_code=403, detail="Online security testing requires a host in OWNED_HOST_ALLOWLIST")
+    if body.mode == TargetPolicy.LOCAL and decision.classification == "private" and (not body.owned_host_attestation or target_host not in allowlist):
+        raise HTTPException(status_code=403, detail="Private targets require ownership attestation and OWNED_HOST_ALLOWLIST")
 
     try:
         auth_token_encrypted = encrypt_value(body.auth_token) if body.auth_token else None
@@ -121,6 +137,7 @@ async def create_session(
         raise HTTPException(status_code=503, detail="Session credentials could not be stored securely") from exc
 
     now = datetime.datetime.now(datetime.UTC)
+    specification_hash = hashlib.sha256(json.dumps(spec.parsed_spec, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
     doc = {
         "spec_id": spec_id,
         "user_id": user_id,
@@ -137,6 +154,8 @@ async def create_session(
         "secondary_auth_type": body.secondary_auth_type,
         "secondary_auth_token_encrypted": secondary_auth_token_encrypted,
         "provider_profile_id": provider_profile_id,
+        "specification_hash": specification_hash,
+        "ai_config_snapshot": settings.ai_snapshot(),
         "categories": body.categories,
         "intensity": body.intensity,
         "agentic": body.agentic,
@@ -146,25 +165,6 @@ async def create_session(
     }
     result = await get_collection("sessions").insert_one(doc)
     session_id = str(result.inserted_id)
-
-    state: SessionState = {
-        "session_id": session_id,
-        "spec_id": str(spec_id),
-        "user_id": str(user_id),
-        "mode": body.mode.value,
-        "base_url": effective_base_url,
-        "categories": body.categories,
-        "intensity": body.intensity,
-        "agentic": body.agentic,
-        "owned_host_attestation": body.owned_host_attestation,
-        "routing": {"provider_profile_id": str(provider_profile_id)} if provider_profile_id else {},
-        "plan": None,
-        "test_cases": [],
-        "results": [],
-        "errors": [],
-        "interrupts": [],
-        "human_input": {},
-    }
 
     background_tasks.add_task(PipelineRunner.run, session_id)
     return {"session_id": session_id, "id": session_id, "status": "pending"}
@@ -190,6 +190,7 @@ async def list_sessions(
     for d in docs:
         d.pop("auth_token_encrypted", None)
         d.pop("secondary_auth_token_encrypted", None)
+        d.pop("approved_suite_snapshot", None)
         d["id"] = str(d.pop("_id"))
         d["spec_id"] = str(d["spec_id"])
         d["user_id"] = str(d["user_id"])
@@ -213,6 +214,7 @@ async def get_session(session_id: str, user_id: CurrentUserId):
     doc["id"] = str(doc.pop("_id"))
     doc.pop("auth_token_encrypted", None)
     doc.pop("secondary_auth_token_encrypted", None)
+    doc.pop("approved_suite_snapshot", None)
     doc["spec_id"] = str(doc["spec_id"])
     doc["user_id"] = str(doc["user_id"])
     if doc.get("provider_profile_id"):
@@ -243,10 +245,13 @@ async def stream_session_events(
     # remain observable. IDs are deduplicated in the generator below.
     queue = subscribe(session_id)
     past_cursor = get_collection("agent_events").find(event_query, sort=[("_id", 1)])
-    past_events = await past_cursor.to_list(length=1000)
 
     async def generate() -> AsyncGenerator[str, None]:
         emitted_ids: set[str] = set()
+        terminal_steps = {"session_done", "session_error", "session_cancelled", "session_interrupted"}
+        terminal_for_status = {"completed": "session_done", "completed_with_errors": "session_done",
+                               "failed": "session_error", "cancelled": "session_cancelled",
+                               "interrupted": "session_interrupted"}
 
         def frame(ev: dict) -> str:
             event_id = str(ev.pop("_id", ev.get("event_id", "")))
@@ -254,11 +259,24 @@ async def stream_session_events(
             emitted_ids.add(event_id)
             return f"id: {event_id}\ndata: {json.dumps(ev, default=str)}\n\n"
 
-        for ev in past_events:
-            yield frame(ev)
-
-        # Stream live events
         try:
+            terminal_history: dict[str, dict] = {}
+            async for ev in past_cursor:
+                # A report retry can leave terminal events from an earlier
+                # attempt in history. Do not end replay at an obsolete event.
+                if ev.get("step") in terminal_steps:
+                    terminal_history[ev["step"]] = ev
+                    emitted_ids.add(str(ev.get("_id", ev.get("event_id", ""))))
+                    continue
+                yield frame(ev)
+
+            current = await get_collection("sessions").find_one({"_id": session_obj_id}, {"status": 1})
+            final_step = terminal_for_status.get((current or {}).get("status"))
+            if final_step:
+                if final_step in terminal_history:
+                    yield frame(terminal_history[final_step])
+                return
+
             while True:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=25.0)
@@ -279,7 +297,7 @@ async def stream_session_events(
                 if event_id and event_id in emitted_ids:
                     continue
                 yield frame(ev_dict)
-                if ev_dict.get("step") in ("session_done", "session_error"):
+                if ev_dict.get("step") in terminal_steps:
                     break
         finally:
             unsubscribe(session_id, queue)
@@ -295,6 +313,20 @@ async def stream_session_events(
     )
 
 
+@router.get("/{session_id}/ai-calls")
+async def list_ai_calls(session_id: str, user_id: CurrentUserId, page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200)):
+    """Return sanitized provider telemetry only to the assessment owner."""
+    session = await get_collection("sessions").find_one({"_id": parse_object_id(session_id, "session"), "user_id": user_id})
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    collection = get_collection("ai_calls")
+    query = {"session_id": session_id}
+    rows = await collection.find(query).sort("started_at", -1).skip((page - 1) * page_size).limit(page_size).to_list(length=page_size)
+    for row in rows:
+        row["id"] = str(row.pop("_id"))
+    return {"calls": rows, "usage": session.get("ai_usage") or {}, "total": await collection.count_documents(query), "page": page, "page_size": page_size}
+
+
 @router.post("/{session_id}/approve-plan")
 async def approve_plan(
     session_id: str,
@@ -307,7 +339,7 @@ async def approve_plan(
     doc = await get_collection("sessions").find_one({"_id": session_obj_id, "user_id": user_id})
     if not doc:
         raise HTTPException(status_code=404, detail="Session not found")
-    if not doc.get("waiting_human") or doc.get("status") != "waiting_approval":
+    if not doc.get("waiting_human") or doc.get("status") != "waiting_approval" or doc.get("waiting_reason") != "plan_approval":
         raise HTTPException(status_code=409, detail="Session is not waiting for human input")
     if body.plan_version != doc.get("plan_version", 0):
         raise HTTPException(status_code=409, detail="Plan version is stale; reload the session before approving")
@@ -358,23 +390,6 @@ async def approve_plan(
     if body.approved:
         tracker = StageTracker(session_id)
         await tracker.finish("plan", "completed")
-        state: SessionState = {
-            "session_id": session_id,
-            "spec_id": str(doc["spec_id"]),
-            "user_id": str(user_id),
-            "mode": doc.get("mode", "local"),
-            "base_url": doc.get("base_url", ""),
-            "categories": doc.get("categories", ["functional", "edge", "malformed", "security"]),
-            "intensity": doc.get("intensity", "standard"),
-            "owned_host_attestation": doc.get("owned_host_attestation", False),
-            "routing": {"provider_profile_id": str(doc["provider_profile_id"])} if doc.get("provider_profile_id") else {},
-            "plan": {**(doc.get("plan") or {}), "endpoints": approved_plan},
-            "test_cases": [],
-            "results": [],
-            "errors": [],
-            "interrupts": [],
-            "human_input": {"plan_approved": True},
-        }
         background_tasks.add_task(PipelineRunner.run, session_id, "generate")
     else:
         tracker = StageTracker(session_id)
@@ -382,6 +397,106 @@ async def approve_plan(
         await emit_terminal(session_id, "session_cancelled", "Plan rejected; session cancelled")
 
     return {"status": "ok", "approved": body.approved}
+
+
+@router.get("/{session_id}/suite")
+async def review_suite(session_id: str, user_id: CurrentUserId):
+    from app.agents.suite_review import suite_lock
+    async with suite_lock(session_id):
+        return await _review_suite_locked(session_id, user_id)
+
+
+async def _review_suite_locked(session_id: str, user_id):
+    from app.agents.suite_review import identity_availability, redact_sensitive, validate_case, within_plan
+    from app.db.repositories import test_case_repository
+    from app.executor.workflows import validate_workflow_suite
+    from app.parsers import extract_endpoints
+
+    doc = await get_collection("sessions").find_one({"_id": parse_object_id(session_id, "session"), "user_id": user_id})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if "suite_write_pending" in doc:
+        raise HTTPException(status_code=409, detail="Suite is being edited; reload before continuing")
+    spec = await spec_repository.get_by_id(doc["spec_id"], user_id)
+    endpoints = {ep["endpoint_id"]: ep for ep in extract_endpoints(spec.parsed_spec)} if spec and spec.parsed_spec else {}
+    identities = identity_availability(doc, spec)
+    cases = await test_case_repository.list_by_session(session_id, limit=10000)
+    raw_cases = [{**tc.model_dump(exclude={"id"}), "id": str(tc.id)} for tc in cases]
+    workflow_errors = validate_workflow_suite(raw_cases)
+    suite = []
+    for tc, case in zip(cases, raw_cases):
+        case.pop("spec_id", None)
+        case.pop("created_at", None)
+        errors = validate_case(case, endpoints.get(tc.endpoint_id), doc.get("intensity", "standard"), identities)
+        errors.extend(workflow_errors.get(case["id"], []))
+        if not within_plan(case, doc.get("plan") or {}):
+            errors.append("Case is outside the approved plan")
+        suite.append({**redact_sensitive(case), "validation_status": "invalid" if errors else "valid",
+                      "validation_errors": errors, "validation_warnings": [], "execution_eligible": not errors,
+                      "requires_fixture": any("fixture" in error.lower() for error in errors), "requires_review": bool(errors)})
+    unchanged = await get_collection("sessions").find_one(
+        {"_id": doc["_id"], "user_id": user_id, "suite_version": doc.get("suite_version", 0),
+         "suite_write_pending": {"$exists": False}}, {"_id": 1},
+    )
+    if not unchanged:
+        raise HTTPException(status_code=409, detail="Suite changed during review; reload before continuing")
+    return {"suite_version": doc.get("suite_version", 0), "cases": suite}
+
+
+@router.post("/{session_id}/approve-suite")
+async def approve_suite(session_id: str, body: SuiteApproval, background_tasks: BackgroundTasks, user_id: CurrentUserId):
+    from app.agents.suite_review import suite_lock
+    async with suite_lock(session_id):
+        return await _approve_suite_locked(session_id, body, background_tasks, user_id)
+
+
+async def _approve_suite_locked(session_id: str, body: SuiteApproval, background_tasks: BackgroundTasks, user_id):
+    from app.agents.suite_review import identity_availability, suite_hash, validate_case, within_plan
+    from app.db.repositories import test_case_repository
+    from app.executor.workflows import validate_workflow_suite
+    from app.parsers import extract_endpoints
+
+    obj_id = parse_object_id(session_id, "session")
+    doc = await get_collection("sessions").find_one({"_id": obj_id, "user_id": user_id})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if doc.get("status") != "waiting_approval" or doc.get("waiting_reason") != "suite_approval" or doc.get("suite_version") != body.suite_version or "suite_write_pending" in doc:
+        raise HTTPException(status_code=409, detail="Suite approval is stale or unavailable")
+    ids = set(body.test_case_ids)
+    if len(ids) != len(body.test_case_ids):
+        raise HTTPException(status_code=422, detail="Duplicate test case IDs")
+    cases = await test_case_repository.list_by_session(session_id, limit=10000)
+    selected = [tc for tc in cases if str(tc.id) in ids]
+    if len(selected) != len(ids):
+        raise HTTPException(status_code=422, detail="Selected cases do not belong to this suite")
+    spec = await spec_repository.get_by_id(doc["spec_id"], user_id)
+    endpoints = {ep["endpoint_id"]: ep for ep in extract_endpoints(spec.parsed_spec)} if spec and spec.parsed_spec else {}
+    identities = identity_availability(doc, spec)
+    suite = [{**tc.model_dump(exclude={"id"}), "id": str(tc.id)} for tc in selected]
+    workflow_errors = validate_workflow_suite(suite)
+    if len(json.dumps(suite, default=str).encode()) > 8 * 1024 * 1024:
+        raise HTTPException(status_code=422, detail="Selected suite is too large to freeze safely; select fewer cases")
+    invalid = {}
+    for case in suite:
+        errors = validate_case(case, endpoints.get(case["endpoint_id"]), doc.get("intensity", "standard"), identities)
+        errors.extend(workflow_errors.get(case["id"], []))
+        if not within_plan(case, doc.get("plan") or {}):
+            errors.append("Case is outside the approved plan")
+        if errors:
+            invalid[case["id"]] = errors
+    if invalid:
+        raise HTTPException(status_code=422, detail={"message": "Selected cases require correction", "cases": invalid})
+    updated = await get_collection("sessions").update_one(
+        {"_id": obj_id, "user_id": user_id, "status": "waiting_approval", "waiting_reason": "suite_approval", "suite_version": body.suite_version,
+         "suite_write_pending": {"$exists": False}},
+        {"$set": {"suite_approved": True, "approved_test_case_ids": sorted(ids), "approved_suite_hash": suite_hash(suite),
+                   "approved_suite_snapshot": [tc.model_dump(by_alias=True) for tc in selected],
+                   "waiting_human": False, "waiting_reason": None, "status": "running"}},
+    )
+    if updated.modified_count != 1:
+        raise HTTPException(status_code=409, detail="Suite approval was already processed")
+    background_tasks.add_task(PipelineRunner.run, session_id, "execute")
+    return {"status": "approved", "count": len(ids)}
 
 
 @router.post("/{session_id}/provide-auth")
@@ -465,6 +580,18 @@ async def retry_session_stage(
     doc = await get_collection("sessions").find_one({"_id": session_obj_id, "user_id": user_id})
     if not doc:
         raise HTTPException(status_code=404, detail="Session not found")
+    if body.stage == "report":
+        report_status = ((doc.get("stages") or {}).get("report") or {}).get("status")
+        if doc.get("status") not in {"completed_with_errors", "failed", "interrupted"} or report_status != "failed" or not doc.get("run_id"):
+            raise HTTPException(status_code=409, detail="Session has no failed report stage to retry")
+        update = await get_collection("sessions").update_one(
+            {"_id": session_obj_id, "user_id": user_id, "status": doc["status"], "stages.report.status": "failed"},
+            {"$set": {"status": "running", "current_stage": "report", "waiting_human": False, "waiting_reason": None, "error": None}, "$unset": {"terminal_event": ""}},
+        )
+        if update.modified_count != 1:
+            raise HTTPException(status_code=409, detail="Session state changed; reload and retry")
+        background_tasks.add_task(PipelineRunner.run, session_id, "report")
+        return {"status": "resuming", "stage": "report"}
     if doc.get("waiting_reason") != "generation_partial" or doc.get("status") != "waiting_approval":
         raise HTTPException(status_code=409, detail="Session is not waiting on partial generation")
     update = await get_collection("sessions").update_one(

@@ -10,6 +10,7 @@ class FakeProvider(AIProvider):
         self._provider_name = name
         self.failures = list(failures or [])
         self.calls = 0
+        self.requests = []
 
     @property
     def name(self):
@@ -25,6 +26,7 @@ class FakeProvider(AIProvider):
 
     async def generate(self, request):
         self.calls += 1
+        self.requests.append(request)
         if self.failures:
             code = self.failures.pop(0)
             raise ProviderError(self.name, code, code)
@@ -93,6 +95,22 @@ async def test_config_error_does_not_count_toward_provider_breaker():
     assert orchestrator._circuits[ProviderName.NVIDIA_NIM]["failures"] == 0
 
 
+@pytest.mark.asyncio
+async def test_fallback_uses_its_own_model_and_unmodified_response_format():
+    primary = FakeProvider(ProviderName.NVIDIA_NIM, ["unsupported_response_format", "config_error"])
+    fallback = FakeProvider(ProviderName.OPENROUTER)
+    orchestrator = AIOrchestrator(primary, fallback, max_retries_per_provider=1)
+    request = GenerationRequest(prompt="test", model=primary.default_model, response_format="json_object")
+
+    await orchestrator.generate(request)
+
+    assert [item.response_format for item in primary.requests] == ["json_object", "text"]
+    assert fallback.requests[0].response_format == "json_object"
+    assert fallback.requests[0].model == fallback.default_model
+    assert request.model == primary.default_model
+    assert request.response_format == "json_object"
+
+
 def test_partial_coverage_policy_continues_when_above_threshold():
     decision = coverage_decision(total=8, succeeded=7, failed=1, threshold=0.8)
     assert decision.coverage == 0.875
@@ -102,3 +120,21 @@ def test_partial_coverage_policy_continues_when_above_threshold():
 def test_partial_coverage_policy_waits_below_threshold():
     decision = coverage_decision(total=8, succeeded=6, failed=2, threshold=0.8)
     assert decision.status == "waiting"
+
+
+@pytest.mark.parametrize("status,detail,category", [
+    (401, "bad secret", "invalid_credentials"),
+    (404, "missing model", "invalid_model"),
+    (400, "response_format unsupported", "unsupported_response_format"),
+    (429, "slow down", "rate_limit"),
+    (503, "server failure", "server_error"),
+])
+def test_provider_error_categories_do_not_leak_provider_message(status, detail, category):
+    from app.ai.providers.openai_compat import OpenAICompatProvider
+    provider = OpenAICompatProvider(name="nim", base_url="http://localhost:9999/v1", api_key=None, default_model="fixture")
+    error = Exception(detail)
+    error.status_code = status
+    with pytest.raises(ProviderError) as caught:
+        provider._raise_provider_error(error, 0)
+    assert caught.value.code == category
+    assert detail not in str(caught.value)

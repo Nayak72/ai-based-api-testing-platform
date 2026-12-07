@@ -1,0 +1,53 @@
+"""Assertions evaluate local evidence without fetching untrusted schemas."""
+from unittest.mock import Mock
+
+import pytest
+
+from app.db.models import Assertion
+from app.executor.assertions import evaluate_assertions
+
+
+@pytest.mark.parametrize("reference_key", ["$ref", "$dynamicRef", "$recursiveRef"])
+def test_external_schema_reference_is_not_evaluable_and_never_fetched(monkeypatch, reference_key):
+    import urllib.request
+
+    fetch = Mock(side_effect=AssertionError("schema retrieval must not occur"))
+    monkeypatch.setattr(urllib.request, "urlopen", fetch)
+    schema = {"properties": {"item": {reference_key: "https://untrusted.example/schema.json"}}}
+    result = evaluate_assertions([], 200, {}, '{"item": 1}', response_schema=schema)
+    assert len(result) == 1 and result[0].outcome == "not_evaluable"
+    fetch.assert_not_called()
+
+
+@pytest.mark.parametrize("body,expected", [('3', 'passed'), ('"text"', 'failed')])
+def test_local_schema_reference_still_validates(body, expected):
+    schema = {"$defs": {"number": {"type": "integer"}}, "$ref": "#/$defs/number"}
+    result = evaluate_assertions([], 200, {}, body, response_schema=schema)
+    assert result[0].outcome == expected
+
+
+def test_explicit_empty_schema_is_evaluated():
+    result = evaluate_assertions([], 200, {}, '{"ok": true}', response_schema={})
+    assert len(result) == 1 and result[0].outcome == "passed"
+
+
+@pytest.mark.parametrize("operator,value", [("gt", 1), ("matches", "[")])
+def test_jsonpath_comparison_errors_are_not_api_failures(operator, value):
+    assertion = Assertion(type="json_path", path="$.item", operator=operator, value=value)
+    result = evaluate_assertions([assertion], 200, {}, '{"item": "text"}')
+    assert result[0].outcome == "not_evaluable"
+
+
+@pytest.mark.parametrize("schema", [
+    {"type": "string", "pattern": "(a+)+$"},
+    {"type": "object", "patternProperties": {"(a+)+$": {"type": "integer"}}},
+])
+def test_unbounded_schema_regex_is_not_evaluated(schema):
+    result = evaluate_assertions([], 200, {}, '"aaaaa"', response_schema=schema)
+    assert result[0].outcome == "not_evaluable"
+
+
+def test_regex_assertions_are_not_evaluable():
+    assertion = Assertion(type="header", path="X-Value", operator="matches", value="(a+)+$")
+    result = evaluate_assertions([assertion], 200, {"X-Value": "a" * 100}, None)
+    assert result[0].outcome == "not_evaluable"

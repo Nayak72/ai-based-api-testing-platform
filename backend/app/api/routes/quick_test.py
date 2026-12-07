@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
@@ -29,6 +30,7 @@ class QuickTestRequest(BaseModel):
     auth_type: str | None = None
     auth_token: str | None = None
     mode: RunMode = RunMode.LOCAL
+    owned_host_attestation: bool = False
     timeout_seconds: float = 15.0
 
 
@@ -62,26 +64,32 @@ async def quick_test(body: QuickTestRequest, _user_id: CurrentUserId):
         else:
             target_url = f"https://{target_url}"
 
-    guard = TargetGuard(mode=body.mode, owned_allowlist=[])
-    allowed, reason = guard.check_url(target_url)
-    if not allowed:
-        raise HTTPException(status_code=403, detail=f"Target blocked: {reason}")
+    from app.config import get_settings
+    settings = get_settings()
+    guard = TargetGuard(mode=body.mode, owned_allowlist=settings.owned_host_allowlist)
+    decision = guard.check(target_url, body.mode, guard.owned_allowlist)
+    if not decision.allowed:
+        raise HTTPException(status_code=403, detail=f"Target blocked: {decision.reason}")
+    host = (urlsplit(target_url).hostname or "").casefold()
+    allowed_hosts = {name.casefold() for name in settings.owned_host_allowlist}
+    if (body.mode == RunMode.ONLINE or decision.classification == "private") and (not body.owned_host_attestation or host not in allowed_hosts):
+        raise HTTPException(status_code=403, detail="This target requires ownership attestation and OWNED_HOST_ALLOWLIST")
 
     # Build request headers
     req_headers: dict[str, str] = {str(k): str(v) for k, v in body.headers.items()}
+    if any(key.casefold() in {"host", "proxy-authorization"} for key in req_headers):
+        raise HTTPException(status_code=422, detail="Host and proxy authorization headers cannot be overridden")
     if body.auth_type == "bearer" and body.auth_token:
         req_headers["Authorization"] = f"Bearer {body.auth_token.strip()}"
     elif body.auth_type == "api_key" and body.auth_token:
         req_headers["X-API-Key"] = body.auth_token.strip()
 
-    from app.config import get_settings
-
-    max_body = get_settings().max_response_body_bytes
+    max_body = settings.max_response_body_bytes
     start = time.monotonic()
     try:
         method = body.method.upper()
         send_json = body.body if (body.body is not None and method in ("POST", "PUT", "PATCH", "DELETE")) else None
-        async with httpx.AsyncClient(timeout=body.timeout_seconds, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=body.timeout_seconds, follow_redirects=False, trust_env=False) as client:
             async with client.stream(
                 method=method,
                 url=target_url,

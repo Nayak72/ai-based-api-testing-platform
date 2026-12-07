@@ -59,3 +59,24 @@ def test_run_config_round_trip_preserves_safety_fields():
         auth_secret_ref="session",
     )
     assert RunConfig(**config.model_dump()) == config
+
+
+async def test_fractional_rate_limit_spaces_requests(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from app.executor import engine
+
+    now = [0.0]
+    waits = []
+
+    async def advance(delay):
+        waits.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(engine, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(engine, "asyncio", SimpleNamespace(Lock=asyncio.Lock, sleep=advance))
+    bucket = engine.TokenBucket(0.5)
+    await bucket.acquire()
+    await bucket.acquire()
+    await bucket.acquire()
+    assert waits == [2.0, 2.0]

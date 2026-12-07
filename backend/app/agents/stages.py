@@ -13,7 +13,7 @@ from app.db.mongo import get_collection
 
 STAGE_IDS = ("ingest", "plan", "generate", "execute", "triage", "report")
 StageStatus = Literal[
-    "pending", "running", "waiting", "completed", "completed_with_errors", "failed", "skipped", "cancelled"
+    "pending", "running", "waiting", "completed", "completed_with_errors", "failed", "skipped", "cancelled", "interrupted"
 ]
 
 
@@ -43,8 +43,15 @@ class StageTracker:
     def collection(self):
         return get_collection("sessions")
 
-    async def _write_and_publish(self, update: dict, *, stage: str, message: str) -> None:
-        await self.collection.update_one({"_id": self._id}, update)
+    async def _write_and_publish(self, update: dict, *, stage: str, message: str, cancelled: bool = False) -> None:
+        # A worker that finishes after cancellation must not overwrite the
+        # cancelled stage or publish stale progress. The cancellation handler
+        # alone may mark the active stage cancelled after changing session state.
+        query = {"_id": self._id, "status": "cancelled" if cancelled else {"$in": ["pending", "running"]}}
+        result = await self.collection.update_one(query, update)
+        if not result.matched_count:
+            await self.close()
+            raise asyncio.CancelledError("Session cannot be restarted from a terminal or waiting state")
         session = await self.collection.find_one({"_id": self._id}, {"stages": 1})
         await publish(
             AgentEvent(
@@ -134,6 +141,7 @@ class StageTracker:
             {"$set": fields},
             stage=stage,
             message=f"{stage} stage {status}" + (f": {error}" if error else ""),
+            cancelled=status == "cancelled",
         )
         session = await self.collection.find_one({"_id": self._id}, {"stages": 1})
         active = any((session or {}).get("stages", {}).get(s, {}).get("status") == "running" for s in STAGE_IDS)
@@ -157,7 +165,12 @@ class StageTracker:
             update["$set"].update(details)
         if stage == "plan":
             update["$inc"] = {"plan_version": 1}
-        result = await self.collection.update_one({"_id": self._id}, update)
+        elif details and details.get("waiting_reason") == "suite_approval":
+            update["$inc"] = {"suite_version": 1}
+        result = await self.collection.update_one({"_id": self._id, "status": "running"}, update)
+        if not result.matched_count:
+            await self.close()
+            raise asyncio.CancelledError("Session is no longer running")
         session = await self.collection.find_one({"_id": self._id}, {"stages": 1, "plan_version": 1})
         await publish(
             AgentEvent(
@@ -206,8 +219,11 @@ async def emit_terminal(session_id: str, outcome: str, message: str, *, error: s
     collection = get_collection("sessions")
     status = {"session_done": "completed", "session_error": "failed", "session_cancelled": "cancelled"}[outcome]
     now = datetime.now(UTC)
+    query = {"_id": ObjectId(session_id), "terminal_event": {"$exists": False}}
+    if outcome == "session_error":
+        query["status"] = {"$nin": ["cancelled", "completed", "completed_with_errors"]}
     result = await collection.update_one(
-        {"_id": ObjectId(session_id), "terminal_event": {"$exists": False}},
+        query,
         {"$set": {"status": status, "terminal_event": outcome, "error": error, "updated_at": now}},
     )
     if result.modified_count:

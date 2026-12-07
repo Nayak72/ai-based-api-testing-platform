@@ -40,6 +40,8 @@ export function Settings() {
   const [loadingProfiles, setLoadingProfiles] = useState(false)
   const [modalOpen, setModalOpen] = useState(false)
   const [testingId, setTestingId] = useState<string | null>(null)
+  const [activeProvider, setActiveProvider] = useState<Awaited<ReturnType<typeof providersApi.active>>['data'] | null>(null)
+  const [testingActive, setTestingActive] = useState(false)
 
   // Profile Create Form
   const [newProfileName, setNewProfileName] = useState('')
@@ -67,6 +69,7 @@ export function Settings() {
 
   useEffect(() => {
     fetchProfiles()
+    void providersApi.active().then((res) => setActiveProvider(res.data)).catch(() => toast.error('Failed to load active provider'))
     void providersApi.presets().then((res) => {
       const presets = res.data.presets
       setProviderPresets(presets)
@@ -311,13 +314,30 @@ export function Settings() {
             </Card>
           )}
 
-          {activeTab === 'ai' && (
+          {activeTab === 'ai' && (<>
+            <Card>
+              <CardHeader><CardTitle>Active AI configuration</CardTitle><CardDescription>Edit backend/.env and restart the backend to switch providers. Saved profiles do not override this configuration.</CardDescription></CardHeader>
+              <CardContent className="space-y-3">
+                {activeProvider ? <>
+                  <p>AI: {activeProvider.enabled ? 'Enabled' : 'Disabled (deterministic)'}</p>
+                  <p>Provider: {activeProvider.provider || '—'} · Model: {activeProvider.model || '—'} · Inference: {activeProvider.inference || '—'}</p>
+                  <p>API key configured: {activeProvider.key_configured ? 'Yes' : 'No'} · Fallback: {activeProvider.fallback_enabled ? activeProvider.fallback_provider : 'Disabled'}</p>
+                  <p>Health: {activeProvider.health} · Last success: {activeProvider.last_success || 'None since restart'}</p>
+                  <p>Timeout: {activeProvider.timeout}s · Failure policy: {activeProvider.failure_policy}</p>
+                  <Button disabled={!activeProvider.enabled} loading={testingActive} onClick={async () => {
+                    setTestingActive(true)
+                    try { const result = await providersApi.testActive(); result.data.ok ? toast.success('Provider connection succeeded') : toast.error(result.data.error || 'Connection failed'); setActiveProvider((await providersApi.active()).data) }
+                    catch { toast.error('Connection test failed') } finally { setTestingActive(false) }
+                  }}>Test connection</Button>
+                </> : <p>Loading active configuration…</p>}
+              </CardContent>
+            </Card>
             <Card>
               <CardHeader className="flex flex-row items-center justify-between">
                 <div>
-                  <CardTitle>AI Provider Profiles</CardTitle>
+                  <CardTitle>Saved legacy profiles</CardTitle>
                   <CardDescription>
-                    Runtime provider defaults are loaded from the server configuration. Profile keys, when used, are encrypted server-side and never stored in localStorage.
+                    These profiles do not control assessment provider selection.
                   </CardDescription>
                 </div>
                 <Button size="sm" onClick={() => setModalOpen(true)}>
@@ -387,7 +407,7 @@ export function Settings() {
                 </div>
               </CardContent>
             </Card>
-          )}
+          </>)}
 
           {activeTab === 'execution' && (
             <Card>

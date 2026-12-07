@@ -19,9 +19,10 @@ class TestCaseRepository:
 
     async def upsert(self, test_case: TestCaseCreate) -> TestCaseInDB:
         doc = test_case.model_dump(by_alias=True)
+        doc["spec_id"] = test_case.spec_id
         request_hash = doc["metadata"]["request_hash"]
         filter_query = {
-            "spec_id": doc["spec_id"],
+            "spec_id": {"$in": [doc["spec_id"], str(doc["spec_id"])]},
             "endpoint_id": doc["endpoint_id"],
             "category": doc["category"],
             "subcategory": doc["subcategory"],
@@ -45,9 +46,10 @@ class TestCaseRepository:
         operations = []
         for tc in test_cases:
             doc = tc.model_dump(by_alias=True)
+            doc["spec_id"] = tc.spec_id
             request_hash = doc["metadata"]["request_hash"]
             filter_query = {
-                "spec_id": doc["spec_id"],
+                "spec_id": {"$in": [doc["spec_id"], str(doc["spec_id"])]},
                 "endpoint_id": doc["endpoint_id"],
                 "category": doc["category"],
                 "subcategory": doc["subcategory"],
@@ -77,7 +79,7 @@ class TestCaseRepository:
         skip: int = 0,
         limit: int = 50,
     ) -> list[TestCaseInDB]:
-        query = {"spec_id": spec_id}
+        query = {"spec_id": {"$in": [spec_id, str(spec_id)]}}
         if endpoint_id:
             query["endpoint_id"] = endpoint_id
         if category:
@@ -99,7 +101,7 @@ class TestCaseRepository:
     async def count_by_spec(
         self, spec_id: ObjectId, endpoint_id: str | None = None, category: str | None = None
     ) -> int:
-        query = {"spec_id": spec_id}
+        query = {"spec_id": {"$in": [spec_id, str(spec_id)]}}
         if endpoint_id:
             query["endpoint_id"] = endpoint_id
         if category:
@@ -111,7 +113,7 @@ class TestCaseRepository:
         return result.deleted_count > 0
 
     async def delete_by_spec(self, spec_id: ObjectId) -> int:
-        result = await self.collection.delete_many({"spec_id": spec_id})
+        result = await self.collection.delete_many({"spec_id": {"$in": [spec_id, str(spec_id)]}})
         return result.deleted_count
 
 

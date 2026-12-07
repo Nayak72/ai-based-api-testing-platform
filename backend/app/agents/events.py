@@ -20,11 +20,11 @@ class AgentEvent:
     session_id: str
     agent: str
     step: str
-    status: Literal["started", "progress", "completed", "completed_with_errors", "failed", "waiting_human"]
+    status: Literal["started", "progress", "completed", "completed_with_errors", "failed", "waiting_human", "cancelled", "interrupted"]
     message: str
     ts: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     data: Any = None
-    tokens: int = 0
+    tokens: int | None = None
     latency_ms: int = 0
     provider: str | None = None
     model: str | None = None

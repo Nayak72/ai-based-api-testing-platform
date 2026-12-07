@@ -5,7 +5,6 @@ import { Card, Button, Input, ErrorState, Skeleton } from '../components/ui'
 import {
   specsApi,
   catalogApi,
-  providersApi,
   sessionsApi,
 } from '../api/endpoints'
 import {
@@ -45,7 +44,6 @@ export function NewSession() {
   const [ownedAttestation, setOwnedAttestation] = useState(false)
 
   // Step 4: AI & Routing
-  const [selectedProviderId, setSelectedProviderId] = useState<string>('')
   const agentic = true
 
   // Step 5: Scope & Intensity
@@ -59,17 +57,10 @@ export function NewSession() {
   const firstInvalidRef = useRef<HTMLDivElement>(null)
   const specsQuery = useQuery({ queryKey: ['specs', 'session-picker'], queryFn: () => specsApi.list({ page_size: 100 }) })
   const catalogQuery = useQuery({ queryKey: ['catalog'], queryFn: () => catalogApi.list() })
-  const providersQuery = useQuery({ queryKey: ['providers'], queryFn: () => providersApi.list() })
   const specs = useMemo(() => specsQuery.data?.data.specs ?? [], [specsQuery.data])
   const catalogItems = useMemo(() => catalogQuery.data?.data.entries ?? [], [catalogQuery.data])
-  const providers = useMemo(() => providersQuery.data?.data.providers ?? [], [providersQuery.data])
-  const optionLoading = specsQuery.isLoading || catalogQuery.isLoading || providersQuery.isLoading
-  const optionError = specsQuery.isError || catalogQuery.isError || providersQuery.isError
-
-  useEffect(() => {
-    const defaultProvider = providers.find((provider) => provider.is_default)
-    if (!selectedProviderId && defaultProvider) setSelectedProviderId(defaultProvider.id)
-  }, [providers, selectedProviderId])
+  const optionLoading = specsQuery.isLoading || catalogQuery.isLoading
+  const optionError = specsQuery.isError || catalogQuery.isError
 
   useEffect(() => {
     if (Object.keys(stepErrors).length) firstInvalidRef.current?.focus()
@@ -200,7 +191,6 @@ export function NewSession() {
         auth_token: authToken || undefined,
         secondary_auth_type: secondaryAuthType === 'none' ? undefined : secondaryAuthType,
         secondary_auth_token: secondaryAuthToken || undefined,
-        provider_profile_id: selectedProviderId || undefined,
         categories,
         intensity,
         owned_host_attestation: ownedAttestation,
@@ -229,7 +219,7 @@ export function NewSession() {
         </p></div><div className="hidden rounded-lg border bg-[var(--app-surface)] px-3 py-2 text-xs text-[var(--app-text-muted)] lg:block"><span className="font-mono text-brand-600">STEP {step}/5</span><span className="mx-2 text-[#c0c6d0]">·</span>{step === 5 ? 'Ready to launch' : 'Configuration in progress'}</div>
       </div>
 
-      {optionError && <ErrorState title="Session options could not be loaded" description="Specifications, catalog entries, or provider profiles may be unavailable. Retry before configuring a dependent option." onRetry={() => { void specsQuery.refetch(); void catalogQuery.refetch(); void providersQuery.refetch() }} />}
+      {optionError && <ErrorState title="Session options could not be loaded" description="Specifications or catalog entries may be unavailable." onRetry={() => { void specsQuery.refetch(); void catalogQuery.refetch() }} />}
 
       {/* Stepper Progress */}
       <ol className="grid grid-cols-5 gap-2 rounded-xl border bg-[var(--app-surface)] p-3 shadow-[var(--app-shadow)]" aria-label="Session setup progress">
@@ -573,24 +563,7 @@ export function NewSession() {
         <Card className="p-6 space-y-5">
           <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">AI Engine & Test Scope</h2>
 
-          {/* Provider Profile */}
-          <div className="space-y-2">
-            <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400">
-              AI Provider Profile
-            </label>
-            <select
-              value={selectedProviderId}
-              onChange={(e) => setSelectedProviderId(e.target.value)}
-              className="w-full rounded-12 border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500/20"
-            >
-              <option value="">Default Cloud (From Server .env)</option>
-              {providers.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.preset ?? p.provider_type} — {p.model ?? p.default_model})
-                </option>
-              ))}
-            </select>
-          </div>
+          <p className="text-sm">AI provider selection comes from backend/.env. Restart the backend after changing it.</p>
 
           {/* Agentic mode toggle */}
           <div className="p-4 rounded-12 border border-brand-200 dark:border-brand-800 bg-brand-50/40 dark:bg-brand-950/20 flex items-start justify-between gap-4">

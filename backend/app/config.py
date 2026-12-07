@@ -54,28 +54,38 @@ class Settings(BaseSettings):
 
     # OpenRouter
     openrouter_api_key: str | None = None
-    openrouter_base_url: str = ""
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_default_model: str = ""
     openrouter_site_url: str = ""
     openrouter_site_name: str = ""
 
     # NVIDIA NIM
     nim_api_key: str | None = None
-    nim_base_url: str = ""
+    nim_base_url: str = "https://integrate.api.nvidia.com/v1"
     nim_default_model: str = ""
 
     # AI Orchestrator
-    ai_primary_provider: str = ""
+    ai_enabled: bool = True
+    ai_provider: str = ""
+    ai_primary_provider: str = ""  # legacy migration alias
+    ai_enable_fallback: bool = False
     ai_fallback_provider: str = ""
-    ai_max_retries_per_provider: int = 2
+    ai_failure_policy: str = "deterministic"
+    ai_max_retries_per_provider: int = 1
     ai_request_timeout: float = 60.0
     ai_max_output_tokens: int = 4096
+    ai_max_calls_per_session: int = 60
+    ai_max_tokens_per_session: int = 50000
+    compatible_api_key: str | None = None
+    compatible_base_url: str = ""
+    compatible_model: str = ""
     provider_circuit_failures: int = 3
     provider_circuit_cooldown_seconds: float = 30.0
     max_tests_per_call: int = 20
     generation_concurrency: int = 3
     unit_deadline_seconds: float = 120.0
     resume_sessions_on_startup: bool = True
+    max_active_sessions: int = Field(default=1, ge=1, le=32)
     triage_max_tokens_per_session: int = 12000
     min_generation_coverage: float = 0.8
 
@@ -90,7 +100,7 @@ class Settings(BaseSettings):
 
     # Reports
     reports_dir: str = "./data/reports"
-    report_disclaimer: str = "AI-assisted testing, not a certified security audit"
+    report_disclaimer: str = "AI-assisted API assessment. Findings are limited to the tested scope, available evidence and configured checks. This report is not a certified security audit."
 
     # Secrets Encryption
     secrets_encryption_key: str | None = None
@@ -104,14 +114,16 @@ class Settings(BaseSettings):
 
     # RAG / Vector Store
     vector_dir: str = "./data/chroma"
+    rag_enabled: bool = True
+    rag_top_k: int = 4
     embedding_provider: str = "sentence_transformers"
-    embedding_model: str = ""
+    embedding_model: str = "all-MiniLM-L6-v2"
 
     # Agentic Mode
     agentic_mode: bool = False
-    local_llm_base_url: str = ""
+    local_llm_base_url: str = "http://localhost:11434/v1"
     local_llm_model: str = ""
-    local_llm_timeout: float = 600.0
+    local_llm_timeout: float = 120.0
 
     # Target Safety
     owned_host_allowlist: str | list[str] = []
@@ -162,24 +174,43 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_provider_configuration(self) -> "Settings":
         """Provider credentials, URLs, and models must come from the environment."""
-        supported = {"nim", "openrouter", "ollama"}
-        if self.ai_primary_provider not in supported:
-            raise ValueError("AI_PRIMARY_PROVIDER must be one of: nim, openrouter, ollama")
-        # The fallback is optional so a single local Ollama model can run alone.
-        if self.ai_fallback_provider and self.ai_fallback_provider not in supported:
-            raise ValueError("AI_FALLBACK_PROVIDER must be empty or one of: nim, openrouter, ollama")
-        if self.ai_primary_provider == self.ai_fallback_provider:
-            raise ValueError("AI_PRIMARY_PROVIDER and AI_FALLBACK_PROVIDER must be different")
+        supported = {"nim", "openrouter", "ollama", "compatible"}
+        if self.ai_provider and self.ai_primary_provider and self.ai_provider != self.ai_primary_provider:
+            raise ValueError("AI_PROVIDER conflicts with legacy AI_PRIMARY_PROVIDER; remove the old setting")
+        self.ai_provider = self.ai_provider or self.ai_primary_provider or "nim"
+        self.ai_primary_provider = self.ai_provider
+        if self.ai_failure_policy not in {"deterministic", "fail"}:
+            raise ValueError("AI_FAILURE_POLICY must be deterministic or fail")
+        if self.ai_max_retries_per_provider < 0 or self.ai_max_calls_per_session < 1 or self.ai_max_tokens_per_session < 1 or self.ai_max_output_tokens < 1:
+            raise ValueError("AI budgets and retry limits must be positive")
+        if not self.ai_enabled:
+            return self
+        if self.ai_provider not in supported:
+            raise ValueError("AI_PROVIDER must be one of: nim, openrouter, ollama, compatible")
+        if self.ai_enable_fallback and self.ai_fallback_provider not in supported:
+            raise ValueError("AI_ENABLE_FALLBACK requires a supported AI_FALLBACK_PROVIDER")
+        if self.ai_enable_fallback and self.ai_provider == self.ai_fallback_provider:
+            raise ValueError("AI_PROVIDER and AI_FALLBACK_PROVIDER must be different")
         configured = {
             "nim": (self.nim_api_key, self.nim_base_url, self.nim_default_model),
             "openrouter": (self.openrouter_api_key, self.openrouter_base_url, self.openrouter_default_model),
             "ollama": (self.local_llm_base_url, self.local_llm_model),
+            "compatible": (self.compatible_base_url, self.compatible_model),
         }
-        for provider in {self.ai_primary_provider, self.ai_fallback_provider} - {""}:
+        selected = {self.ai_provider}
+        if self.ai_enable_fallback:
+            selected.add(self.ai_fallback_provider)
+        for provider in selected:
             if not all(configured[provider]):
                 if provider == "ollama":
                     raise ValueError("ollama requires LOCAL_LLM_BASE_URL and LOCAL_LLM_MODEL in .env")
-                raise ValueError(f"{provider} requires API key, base URL, and default model in .env")
+                raise ValueError(f"{provider} requires its configured URL, model, and required credentials in backend/.env")
+            from urllib.parse import urlsplit
+            url = {"nim": self.nim_base_url, "openrouter": self.openrouter_base_url,
+                   "ollama": self.local_llm_base_url, "compatible": self.compatible_base_url}[provider]
+            parsed = urlsplit(url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+                raise ValueError(f"{provider} base URL must be an HTTP(S) URL without credentials, query, or fragment")
         return self
 
     def default_model_for(self, provider: str) -> str:
@@ -187,7 +218,23 @@ class Settings(BaseSettings):
             "nim": self.nim_default_model,
             "openrouter": self.openrouter_default_model,
             "ollama": self.local_llm_model,
+            "compatible": self.compatible_model,
         }.get(provider, "")
+
+    def ai_snapshot(self) -> dict:
+        """Non-secret settings relevant to the behavior of a session."""
+        urls = {"nim": self.nim_base_url, "openrouter": self.openrouter_base_url,
+                "ollama": self.local_llm_base_url, "compatible": self.compatible_base_url}
+        fallback = self.ai_fallback_provider if self.ai_enabled and self.ai_enable_fallback else None
+        return {"enabled": self.ai_enabled, "provider": self.ai_provider if self.ai_enabled else None,
+                "model": self.default_model_for(self.ai_provider) if self.ai_enabled else None,
+                "base_url": urls.get(self.ai_provider) if self.ai_enabled else None,
+                "fallback_provider": fallback, "fallback_model": self.default_model_for(fallback) if fallback else None,
+                "fallback_base_url": urls.get(fallback) if fallback else None,
+                "failure_policy": self.ai_failure_policy, "timeout": self.ai_request_timeout,
+                "max_calls": self.ai_max_calls_per_session, "max_tokens": self.ai_max_tokens_per_session,
+                "max_output_tokens": self.ai_max_output_tokens, "max_retries": self.ai_max_retries_per_provider,
+                "rag_enabled": self.rag_enabled, "rag_top_k": self.rag_top_k, "embedding_model": self.embedding_model}
 
 
 @lru_cache

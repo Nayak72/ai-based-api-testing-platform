@@ -1,6 +1,7 @@
 @page {
     size: A4;
     margin: 2cm;
+    @bottom-right { content: "Page " counter(page) " of " counter(pages); font-size: 8pt; color: #64748b; }
 }
 
 body {
@@ -120,6 +121,7 @@ code { font-family: "SFMono-Regular", Consolas, monospace; color: #1e3a8a; font-
     padding: 0.5rem 0.75rem;
     text-align: left;
     border-bottom: 1px solid #e5e7eb;
+    overflow-wrap: anywhere;
 }
 
 .results-table th {
@@ -184,6 +186,15 @@ code { font-family: "SFMono-Regular", Consolas, monospace; color: #1e3a8a; font-
     margin-top: 0.25rem;
     font-size: 0.7rem;
     font-family: "SF Mono", "Monaco", "Inconsolata", monospace;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+@media print {
+    .results-table thead { display: table-header-group; }
+    .results-table tr { break-inside: avoid; }
+    .section { page-break-inside: auto; break-inside: auto; }
+    .container { padding: 0; }
 }
 
 .disclaimer {

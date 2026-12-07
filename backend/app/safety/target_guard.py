@@ -36,7 +36,12 @@ class TargetGuard:
     ONLINE: allows public IPs only; blocks loopback, private, link-local, metadata.
     """
 
-    SAFE_LOCAL_HOSTS = {"host.docker.internal", "localhost"}
+    PRIVATE_NETWORKS = (
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+        ipaddress.ip_network("fc00::/7"),
+    )
 
     def __init__(
         self,
@@ -124,8 +129,6 @@ class TargetGuard:
         return GuardDecision(False, "Unknown policy", "invalid")
 
     def _classify_host(self, host: str) -> str:
-        if host in self.SAFE_LOCAL_HOSTS:
-            return "loopback"
         try:
             # Attempt direct IP parse first (no DNS)
             ip = ipaddress.ip_address(host)
@@ -168,9 +171,11 @@ class TargetGuard:
             return "metadata" if str(ip).startswith("169.254.") else "link_local"
         if ip.is_loopback:
             return "loopback"
-        if ip.is_private:
-            return "private"
         if ip.is_multicast or ip.is_unspecified or ip.is_reserved or not ip.is_global:
+            # is_private also includes unspecified, documentation and reserved
+            # ranges, so only the explicitly supported private networks qualify.
+            if any(ip.version == network.version and ip in network for network in self.PRIVATE_NETWORKS):
+                return "private"
             return "invalid"
         return "public"
 

@@ -184,17 +184,64 @@ async def update_test_case(spec_id: str, test_case_id: str, user_id: CurrentUser
     if not tc or tc.spec_id != spec_obj_id:
         raise HTTPException(status_code=404, detail="Test case not found")
 
-    update_data = request.model_dump(exclude_unset=True)
+    if tc.session_id:
+        from app.agents.suite_review import reserve_suite_write, suite_lock
+        async with suite_lock(tc.session_id):
+            async with reserve_suite_write(tc.session_id, user_id) as reservation:
+                return await _update_case_locked(spec_obj_id, tc_obj_id, user_id, request, spec, reservation)
+    return await _update_case_locked(spec_obj_id, tc_obj_id, user_id, request, spec)
+
+
+async def _update_case_locked(spec_obj_id, tc_obj_id, user_id, request, spec, reservation=None):
+    import hashlib
+    import json
+    from app.agents.suite_review import identity_availability, validate_case, within_plan
+    from app.executor.workflows import validate_workflow_suite
+    from app.parsers import extract_endpoints
+
+    tc = await test_case_repository.get_by_id(tc_obj_id)
+    if not tc or tc.spec_id != spec_obj_id:
+        raise HTTPException(status_code=404, detail="Test case not found")
+    update_data = request.model_dump(exclude_unset=True, exclude_none=True)
+    session = None
+    if tc.session_id:
+        session = await get_collection("sessions").find_one({"_id": ObjectId(tc.session_id), "user_id": user_id})
+        if not session or session.get("suite_approved") or session.get("status") != "waiting_approval" or session.get("waiting_reason") != "suite_approval":
+            raise HTTPException(status_code=409, detail="Session cases can only be edited while the suite is awaiting review")
     if not update_data:
         raise HTTPException(status_code=400, detail="No fields to update")
 
     from datetime import datetime
 
+    metadata = tc.metadata.model_dump()
+    metadata.update(update_data.pop("metadata", {}))
+    candidate = {**tc.model_dump(exclude={"id"}), **update_data, "metadata": metadata, "id": str(tc.id)}
+    fingerprint = {key: candidate.get(key) for key in ("endpoint_id", "category", "subcategory", "title", "description", "request", "expected")}
+    fingerprint["identity"] = metadata.get("identity")
+    fingerprint["depends_on"] = metadata.get("depends_on")
+    fingerprint["extract"] = metadata.get("extract")
+    metadata["request_hash"] = "sha256:" + hashlib.sha256(json.dumps(fingerprint, sort_keys=True, default=str).encode()).hexdigest()
+    update_data["metadata"] = metadata
     update_data["updated_at"] = datetime.now()
 
+    validation_errors = []
+    if session:
+        endpoints = {ep["endpoint_id"]: ep for ep in extract_endpoints(spec.parsed_spec or {})}
+        validation_errors.extend(validate_case(candidate, endpoints.get(tc.endpoint_id), session.get("intensity", "standard"), identity_availability(session, spec)))
+        if not within_plan(candidate, session.get("plan") or {}):
+            validation_errors.append("Case is outside the approved plan")
+        siblings = await test_case_repository.list_by_session(tc.session_id, limit=10000)
+        cases = [{**sibling.model_dump(exclude={"id"}), "id": str(sibling.id)} for sibling in siblings if sibling.id != tc.id]
+        validation_errors.extend(validate_workflow_suite([*cases, candidate]).get(str(tc.id), []))
+    if reservation:
+        reservation.begin_write()
     result = await test_case_repository.collection.find_one_and_update(
         {"_id": tc_obj_id}, {"$set": update_data}, return_document=True
     )
+    if reservation:
+        reservation.complete_write()
+    if not result:
+        raise HTTPException(status_code=404, detail="Test case not found")
 
     return TestCaseResponse(
         id=str(result["_id"]),
@@ -208,6 +255,8 @@ async def update_test_case(spec_id: str, test_case_id: str, user_id: CurrentUser
         expected=result["expected"],
         metadata=result["metadata"],
         created_at=result["created_at"],
+        validation_status="invalid" if validation_errors else "valid" if session else None,
+        validation_errors=validation_errors,
     )
 
 
@@ -227,5 +276,13 @@ async def delete_test_case(spec_id: str, test_case_id: str, user_id: CurrentUser
     if not tc or tc.spec_id != spec_obj_id:
         raise HTTPException(status_code=404, detail="Test case not found")
 
-    await test_case_repository.delete(tc_obj_id)
+    if tc.session_id:
+        from app.agents.suite_review import reserve_suite_write, suite_lock
+        async with suite_lock(tc.session_id):
+            async with reserve_suite_write(tc.session_id, user_id) as reservation:
+                reservation.begin_write()
+                await test_case_repository.delete(tc_obj_id)
+                reservation.complete_write()
+    else:
+        await test_case_repository.delete(tc_obj_id)
     logger.info("Test case deleted", test_case_id=test_case_id, user_id=str(user_id))

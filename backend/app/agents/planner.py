@@ -42,16 +42,33 @@ class PlannerAgent(BaseAgent):
             # Build plan (deterministic default + optional LLM enhancement)
             plan_endpoints = []
             for ep in endpoints:
+                parameters = ep.get("parameters") or []
+                schema = ep.get("request_schema") or {}
+                applicable = []
+                if "functional" in categories:
+                    applicable.append("functional")
+                if "edge" in categories and any(p.get("schema", {}).get("type") in {"integer", "number", "string", "array"} for p in parameters):
+                    applicable.append("edge")
+                if "malformed" in categories and (any(p.get("required") for p in parameters) or schema.get("required")):
+                    applicable.append("malformed")
+                if "security" in categories and (ep.get("security_requirements") or ep.get("path_parameters") or ep.get("is_state_changing")):
+                    applicable.append("security")
+                if state.get("intensity") == "safe" and ep.get("is_state_changing"):
+                    applicable = []
+                if not applicable:
+                    continue
                 plan_endpoints.append(
                     {
                         "endpoint_id": ep["endpoint_id"],
                         "method": ep["method"],
                         "path": ep["path"],
-                        "categories": categories,
+                        "categories": applicable,
                         "priority": "medium",
-                        "needs_auth": bool(ep.get("operation", {}).get("security")),
+                        "needs_auth": bool(ep.get("security_requirements")),
                         "depends_on": [],
-                        "notes": "",
+                        "state_changing": ep.get("is_state_changing", False),
+                        "required_parameters": [p.get("name") for p in parameters if p.get("required")],
+                        "notes": "Categories selected from documented parameters, security requirements and method; fixtures may still be required.",
                     }
                 )
 

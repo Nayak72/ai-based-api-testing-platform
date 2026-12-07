@@ -16,6 +16,7 @@ from app.api.schemas.runs import (
 )
 from app.db.repositories import result_repository, run_repository, spec_repository
 from app.executor.runner import RunOrchestrator
+from app.safety.redaction import redact, redact_result, redact_url
 
 logger = structlog.get_logger()
 
@@ -23,9 +24,17 @@ router = APIRouter()
 
 
 def _run_response(run) -> RunResponse:
+    config = redact(run.config.model_dump())
+    for field in ("auth_override", "auth_secondary", "spec_auth_config"):
+        auth = config.get(field)
+        if auth is not None:
+            config[field] = {key: auth[key] for key in ("type", "token_env_var") if key in auth}
+    for field in ("base_url_override", "spec_base_url"):
+        if config.get(field):
+            config[field] = redact_url(config[field])
     return RunResponse(
         id=str(run.id), spec_id=str(run.spec_id), user_id=str(run.user_id), name=run.name,
-        trigger=run.trigger, status=run.status, config=RunConfigSchema(**run.config.model_dump()),
+        trigger=run.trigger, status=run.status, config=RunConfigSchema(**config),
         summary=RunSummarySchema(**run.summary.model_dump()),
         result_integrity=ResultStorageIntegritySchema(**run.result_integrity.model_dump()),
         owasp_coverage=[OwaspCoverageAssessmentSchema(**item.model_dump()) for item in run.owasp_coverage],
@@ -35,6 +44,14 @@ def _run_response(run) -> RunResponse:
         analysis_error=run.analysis_error, analysis_started_at=run.analysis_started_at,
         analysis_completed_at=run.analysis_completed_at,
     )
+
+
+def _result_response(result) -> ResultResponse:
+    data = redact_result(result.model_dump(mode="json"))
+    data["id"] = str(result.id)
+    data["run_id"] = str(result.run_id)
+    data["test_case_id"] = str(result.test_case_id)
+    return ResultResponse(**data)
 
 
 @router.post("", response_model=RunResponse, status_code=status.HTTP_201_CREATED)
@@ -63,20 +80,9 @@ async def create_run(
         )
 
     config = request.config or RunConfigSchema()
-    run_create = RunCreateRequest(
-        spec_id=request.spec_id,
-        name=request.name,
-        config=config,
-    )
-
-    run = await run_repository.create(run_create, user_id)
-
-    orchestrator = RunOrchestrator()
-    background_tasks.add_task(orchestrator.execute_run, str(run.id), str(user_id))
-
-    logger.info("Run created", run_id=str(run.id), user_id=str(user_id), spec_id=request.spec_id)
-
-    return _run_response(run)
+    if config.session_id:
+        raise HTTPException(status_code=422, detail="Session runs must be started through suite approval")
+    raise HTTPException(status_code=409, detail="Manual run creation is unavailable until suite approval is supported; use an assessment session")
 
 
 @router.get("", response_model=RunListResponse)
@@ -137,25 +143,7 @@ async def list_results(
     total = await result_repository.count_by_run(run_obj_id, status_filter, category)
 
     return ResultListResponse(
-        results=[
-            ResultResponse(
-                id=str(r.id),
-                run_id=str(r.run_id),
-                test_case_id=str(r.test_case_id),
-                endpoint_id=r.endpoint_id,
-                category=r.category,
-                status=r.status,
-                request_sent=r.request_sent.model_dump(),
-                response=r.response.model_dump(),
-                assertions=[a.model_dump() for a in r.assertions],
-                error=r.error,
-                llm_analysis=r.llm_analysis.model_dump() if r.llm_analysis else None,
-                retried=r.retried,
-                attempt=r.attempt,
-                created_at=r.created_at,
-            )
-            for r in results
-        ],
+        results=[_result_response(r) for r in results],
         total=total,
         page=page,
         page_size=page_size,
@@ -178,22 +166,7 @@ async def get_result(run_id: str, result_id: str, user_id: CurrentUserId):
     if not result or result.run_id != run_obj_id:
         raise HTTPException(status_code=404, detail="Result not found")
 
-    return ResultResponse(
-        id=str(result.id),
-        run_id=str(result.run_id),
-        test_case_id=str(result.test_case_id),
-        endpoint_id=result.endpoint_id,
-        category=result.category,
-        status=result.status,
-        request_sent=result.request_sent.model_dump(),
-        response=result.response.model_dump(),
-        assertions=[a.model_dump() for a in result.assertions],
-        error=result.error,
-        llm_analysis=result.llm_analysis.model_dump() if result.llm_analysis else None,
-        retried=result.retried,
-        attempt=result.attempt,
-        created_at=result.created_at,
-    )
+    return _result_response(result)
 
 
 @router.post("/{run_id}/cancel", response_model=RunResponse)
@@ -223,27 +196,14 @@ async def retry_failed(
     user_id: CurrentUserId,
     background_tasks: BackgroundTasks,
 ):
-    try:
-        obj_id = ObjectId(run_id)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid run ID")
-
-    run = await run_repository.get_by_id(obj_id, user_id)
-    if not run:
-        raise HTTPException(status_code=404, detail="Run not found")
-
-    if run.status not in ("completed", "completed_with_errors", "failed", "cancelled"):
-        raise HTTPException(status_code=400, detail=f"Cannot retry run in status: {run.status}")
-
-    orchestrator = RunOrchestrator()
-    background_tasks.add_task(orchestrator.retry_failed, obj_id)
-
-    run = await run_repository.get_by_id(obj_id, user_id)
-    return _run_response(run)
+    raise HTTPException(status_code=409, detail="Retry is unavailable until attempts and request budgets are persisted safely; start a new reviewed assessment")
 
 
 @router.post("/{run_id}/analyze", status_code=status.HTTP_202_ACCEPTED)
 async def analyze_run(run_id: str, user_id: CurrentUserId, background_tasks: BackgroundTasks):
+    from app.config import get_settings
+    if not get_settings().ai_enabled:
+        raise HTTPException(status_code=409, detail="AI analysis is unavailable while AI is disabled")
     try:
         obj_id = ObjectId(run_id)
     except Exception:
@@ -258,22 +218,21 @@ async def analyze_run(run_id: str, user_id: CurrentUserId, background_tasks: Bac
     if run.analysis_status == "running":
         return {"message": "Analysis is already running", "run_id": run_id}
 
+    from app.analyzer.engine import ANALYSIS_MAX_RESULTS, ResultAnalyzer
     results = await result_repository.list_by_run(obj_id, limit=10000)
-    eligible = [r for r in results if r.status in {"passed", "failed"}]
+    eligible = [r for r in results if r.status == "failed" and not r.llm_analysis][:ANALYSIS_MAX_RESULTS]
     if not eligible:
-        raise HTTPException(status_code=409, detail="This run has no persisted results to analyze")
+        raise HTTPException(status_code=409, detail="This run has no unanalyzed failed results")
 
     from datetime import UTC, datetime
     from app.db.mongo import get_collection
-    from app.analyzer.engine import ResultAnalyzer
-
-    analyzer = ResultAnalyzer()
+    analyzer = ResultAnalyzer(session_id=run.config.session_id)
 
     await get_collection("test_runs").update_one(
         {"_id": obj_id, "user_id": user_id},
         {"$set": {
             "analysis_status": "running",
-            "analysis_total": sum(not r.llm_analysis for r in eligible),
+            "analysis_total": len(eligible),
             "analysis_completed": 0,
             "analysis_error_count": 0,
             "analysis_error": None,

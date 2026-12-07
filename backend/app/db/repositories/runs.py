@@ -21,6 +21,7 @@ class RunRepository:
         now = datetime.now(UTC)
         doc = {
             **run.model_dump(),
+            "spec_id": ObjectId(str(run.spec_id)),
             "user_id": user_id,
             "status": "pending",
             "summary": RunSummary().model_dump(),
@@ -48,7 +49,7 @@ class RunRepository:
     ) -> list[TestRunInDB]:
         query = {"user_id": user_id}
         if spec_id:
-            query["spec_id"] = spec_id
+            query["spec_id"] = {"$in": [spec_id, str(spec_id)]}
         if status:
             query["status"] = status
         cursor = self.collection.find(query).sort("created_at", -1).skip(skip).limit(limit)
@@ -57,7 +58,7 @@ class RunRepository:
     async def count_by_user(self, user_id: ObjectId, spec_id: ObjectId | None = None, status: str | None = None) -> int:
         query = {"user_id": user_id}
         if spec_id:
-            query["spec_id"] = spec_id
+            query["spec_id"] = {"$in": [spec_id, str(spec_id)]}
         if status:
             query["status"] = status
         return await self.collection.count_documents(query)
@@ -91,12 +92,13 @@ class RunRepository:
         summary_count: int,
         insertion_errors: int = 0,
         last_error: str | None = None,
+        missing_count: int = 0,
     ) -> None:
         if insertion_errors and persisted_count == 0:
             integrity_status = "failed"
         elif insertion_errors or persisted_count < executed_count:
             integrity_status = "partially_persisted"
-        elif persisted_count != summary_count:
+        elif missing_count or persisted_count != selected_count or persisted_count != summary_count:
             integrity_status = "inconsistent"
         else:
             integrity_status = "valid"

@@ -52,7 +52,7 @@
     <div class="section-heading"><h2>Technical execution scope</h2><span class="badge badge-running">{{ run.config.mode }} mode</span></div>
     <table class="facts-table"><tbody>
         <tr><td>Target</td><td>{{ run.config.base_url_override or run.config.spec_base_url or 'Not recorded' }}</td><td>Concurrency</td><td>{{ run.config.concurrency }}</td></tr>
-        <tr><td>Timeout</td><td>{{ run.config.timeout_seconds }} seconds</td><td>Retry policy</td><td>{{ run.config.retry_failed }} attempt(s)</td></tr>
+        <tr><td>Timeout</td><td>{{ run.config.timeout_seconds }} seconds</td><td>Retry policy</td><td>Automatic retries disabled</td></tr>
         <tr><td>Categories</td><td colspan="3">{{ run.config.categories|join(', ') }}</td></tr>
         <tr><td>Recorded results</td><td>{{ persisted_result_count }}</td><td>Run status</td><td>{{ run.status|replace('_', ' ')|title }}</td></tr>
     </tbody></table>
@@ -62,21 +62,23 @@
     <div class="section-heading"><h2>Result storage integrity</h2><span class="badge badge-{{ 'passed' if result_integrity.status == 'valid' else 'error' }}">{{ result_integrity.status|replace('_', ' ') }}</span></div>
     <div class="integrity-grid"><div><span>Selected</span><strong>{{ result_integrity.selected_count }}</strong></div><div><span>Executed</span><strong>{{ result_integrity.executed_count }}</strong></div><div><span>Persisted</span><strong>{{ result_integrity.persisted_count }}</strong></div><div><span>Summary</span><strong>{{ result_integrity.summary_count }}</strong></div></div>
     {% if result_integrity.last_error %}<p><strong>Last persistence error:</strong> {{ result_integrity.last_error }}</p>{% endif %}
+    {% if summary.persisted_summary_mismatch %}<p>Stored run summary differs from persisted results. The outcome totals in this report are calculated from persisted results.</p>{% endif %}
 </div>
 
 <div class="section">
-    <div class="section-heading"><h2>Execution outcome</h2><strong class="pass-rate">{{ "%.1f"|format(summary.pass_rate) }}% pass rate</strong></div>
+    <div class="section-heading"><h2>Execution outcome</h2><strong class="pass-rate">{% if summary.pass_rate is none %}N/A{% else %}{{ "%.1f"|format(summary.pass_rate) }}%{% endif %} pass rate</strong></div>
+    <p>Pass rate excludes errors, skipped, blocked, inconclusive and cancelled cases. Assertion pass rate: {% if summary.assertion_pass_rate is none %}N/A{% else %}{{ "%.1f"|format(summary.assertion_pass_rate) }}%{% endif %} ({{ summary.assertions_passed }}/{{ summary.assertions_evaluable }} evaluable assertions).</p>
 </div>
 
 <div class="section">
     <div class="section-heading"><h2>Endpoint execution matrix</h2><span class="muted-note">Aggregated persisted evidence</span></div>
     <table class="results-table"><thead><tr><th>Endpoint</th><th>Tests</th><th>Passed</th><th>Failed</th><th>Errors</th><th>Blocked</th><th>Avg latency</th></tr></thead><tbody>
-    {% for row in endpoint_rows %}<tr><td><code>{{ row.endpoint }}</code></td><td>{{ row.total }}</td><td>{{ row.passed }}</td><td>{{ row.failed }}</td><td>{{ row.errors }}</td><td>{{ row.blocked }}</td><td>{{ row.avg_duration_ms }} ms</td></tr>{% else %}<tr><td colspan="7">No persisted results are available. The summary is retained, but endpoint-level evidence could not be rendered.</td></tr>{% endfor %}
+    {% for row in endpoint_rows %}<tr><td><code>{{ row.endpoint }}</code></td><td>{{ row.total }}</td><td>{{ row.passed }}</td><td>{{ row.failed }}</td><td>{{ row.errors }}</td><td>{{ row.blocked }}</td><td>{% if row.avg_duration_ms is none %}N/A{% else %}{{ row.avg_duration_ms }} ms{% endif %}</td></tr>{% else %}<tr><td colspan="7">No persisted results are available.</td></tr>{% endfor %}
     </tbody></table>
 </div>
 
 <div class="section">
-    <div class="section-heading"><h2>Findings requiring attention</h2><span class="muted-note">Failed, error, and blocked outcomes</span></div>
+    <div class="section-heading"><h2>Test outcomes requiring attention</h2><span class="muted-note">Failed, error, and blocked outcomes are not automatically findings</span></div>
     <table class="results-table"><thead><tr><th>Endpoint</th><th>Category</th><th>Outcome</th><th>HTTP</th><th>Diagnostic</th></tr></thead><tbody>
     {% for result in attention_results %}<tr><td><code>{{ result.endpoint_id }}</code></td><td>{{ result.category }}</td><td><span class="badge badge-{{ result.status }}">{{ result.status }}</span></td><td>{{ result.response.status_code or '—' }}</td><td>{{ result.error or (result.llm_analysis.summary if result.llm_analysis else 'Assertion or expected-response mismatch') }}</td></tr>{% else %}<tr><td colspan="5">No failed, error, or blocked persisted results were found.</td></tr>{% endfor %}
     </tbody></table>
@@ -112,7 +114,7 @@
                 <th>Subcategory</th>
                 <th>Status</th>
                 <th>Duration</th>
-                <th>Risk Level</th>
+                <th>AI-suggested risk</th>
             </tr>
         </thead>
         <tbody>
@@ -161,19 +163,19 @@
             <strong>Assertions:</strong>
             <ul>
             {% for assertion in result.assertions %}
-                <li><strong>{{ assertion.name or assertion.assertion.type }}</strong>: {{ 'passed' if assertion.result else 'failed' }}{% if assertion.message %} — {{ assertion.message }}{% endif %}</li>
+                <li><strong>{{ assertion.name or assertion.assertion.type }}</strong>: {{ assertion.outcome or ('passed' if assertion.result else 'failed') }}{% if assertion.message %} — {{ assertion.message }}{% endif %}</li>
             {% endfor %}
             </ul>
             {% endif %}
             {% if result.llm_analysis %}
-            <strong>LLM Analysis:</strong>
+            <strong>Unverified AI analysis:</strong>
             <div style="margin-top: 0.5rem;">
-                <strong>Risk Level:</strong> <span class="badge badge-{{ result.llm_analysis.risk_level }}">{{ result.llm_analysis.risk_level }}</span>
+                <strong>AI-suggested risk (unverified):</strong> <span class="badge badge-{{ result.llm_analysis.risk_level }}">{{ result.llm_analysis.risk_level }}</span>
                 <br>
                 <strong>Summary:</strong> {{ result.llm_analysis.summary }}
                 <br>
                 {% if result.llm_analysis.findings %}
-                <strong>Findings:</strong>
+                <strong>Unverified AI suggestions:</strong>
                 <ul>
                     {% for finding in result.llm_analysis.findings %}
                     <li>[{{ finding.type }}] {{ finding.description }} - Evidence: {{ finding.evidence }}</li>
@@ -199,6 +201,14 @@
 </div>
 {% endfor %}
 
+<div class="section">
+    <h2>Persisted observations</h2>
+    <p>Confirmed: {{ finding_summary.confirmed }} · Suspected: {{ finding_summary.suspected }} · Inconclusive: {{ finding_summary.inconclusive }} · Dismissed: {{ finding_summary.dismissed }}</p>
+    <p>A failed test or unverified AI suggestion is not a confirmed security finding.</p>
+    {% if findings %}
+    <ul>{% for finding in findings %}<li><strong>{{ finding.endpoint_id }}</strong> — {{ finding.category }}, {{ finding.confirmation_status or 'inconclusive' }}: {{ finding.confidence_reason or finding.verdict }}. {{ finding.recommendation }}</li>{% endfor %}</ul>
+    {% else %}<p>No persisted observations for this run.</p>{% endif %}
+</div>
 <div class="disclaimer">
     <strong>Disclaimer:</strong> {{ disclaimer }}
 </div>

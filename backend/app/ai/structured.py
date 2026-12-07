@@ -6,6 +6,7 @@ import json
 
 import structlog
 from pydantic import BaseModel, ValidationError
+from app.safety.redaction import redact_text
 
 logger = structlog.get_logger()
 
@@ -65,6 +66,7 @@ async def generate_structured(
     model_cls: type[BaseModel],
     max_repairs: int = 2,
     model: str | None = None,
+    stage: str = "unspecified",
 ) -> BaseModel:
     """
     Generate and parse a Pydantic model from an LLM response.
@@ -99,11 +101,12 @@ async def generate_structured(
             max_tokens=4096,
             response_format="json_object",
             model=model,
+            stage=stage,
         )
 
         response = await ai_orchestrator.generate(request)
         content = response.content
-        last_content = content
+        last_content = redact_text(content)
 
         # Step 1: try json_repair
         data = None
@@ -138,8 +141,9 @@ async def generate_structured(
                 logger.info("Structured output succeeded after repairs", repairs_used=repairs_used)
             return result
         except ValidationError as e:
-            last_error = str(e)
-            logger.warning("Pydantic validation failed", attempt=attempt, error=last_error[:300])
+            error_types = sorted({item["type"] for item in e.errors(include_input=False, include_url=False)})
+            last_error = f"Validation failed: {', '.join(error_types)}"
+            logger.warning("Pydantic validation failed", attempt=attempt, error_types=error_types)
             continue
 
     raise StructuredOutputError(

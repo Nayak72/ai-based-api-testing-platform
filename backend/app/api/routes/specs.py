@@ -23,6 +23,7 @@ from app.safety.target_guard import RunMode, TargetGuard
 logger = structlog.get_logger()
 
 router = APIRouter()
+MAX_SPEC_BYTES = 5 * 1024 * 1024
 
 
 class SpecUrlImportRequest(BaseModel):
@@ -52,8 +53,13 @@ async def upload_spec(
     if source_format not in ("yaml", "json"):
         raise HTTPException(status_code=400, detail="source_format must be 'yaml' or 'json'")
 
-    content = await file.read()
-    raw_content = content.decode("utf-8")
+    content = await file.read(MAX_SPEC_BYTES + 1)
+    if len(content) > MAX_SPEC_BYTES:
+        raise HTTPException(status_code=413, detail="Spec file too large (max 5 MB)")
+    try:
+        raw_content = content.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=422, detail="Spec file must be UTF-8") from exc
     spec_hash = compute_spec_hash(raw_content)
 
     auth_config = None
@@ -288,19 +294,28 @@ async def import_spec_from_url(
         raise HTTPException(status_code=403, detail=f"Target blocked: {reason}")
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
-            resp = await client.get(url, headers={"Accept": "application/json, application/yaml, text/plain"})
-            resp.raise_for_status()
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, trust_env=False) as client:
+            async with client.stream("GET", url, headers={"Accept": "application/json, application/yaml, text/plain"}) as resp:
+                resp.raise_for_status()
+                parts = []
+                size = 0
+                async for part in resp.aiter_bytes():
+                    size += len(part)
+                    if size > MAX_SPEC_BYTES:
+                        raise HTTPException(status_code=413, detail="Spec file too large (max 5 MB)")
+                    parts.append(part)
+                response_headers = dict(resp.headers)
     except httpx.HTTPStatusError:
         raise HTTPException(status_code=400, detail="The specification URL returned an error")
     except httpx.RequestError:
         raise HTTPException(status_code=400, detail="The specification URL could not be fetched")
 
-    content = resp.text
-    if len(content.encode("utf-8")) > 5 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Spec file too large (max 5 MB)")
+    try:
+        content = b"".join(parts).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=422, detail="Spec file must be UTF-8") from exc
 
-    ct = resp.headers.get("content-type", "")
+    ct = response_headers.get("content-type", "")
     if "yaml" in ct or url.endswith(".yaml") or url.endswith(".yml"):
         source_format = "yaml"
     else:

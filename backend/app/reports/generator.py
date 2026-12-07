@@ -1,5 +1,4 @@
 import asyncio
-from datetime import datetime
 from pathlib import Path
 
 import structlog
@@ -7,8 +6,9 @@ from bson import ObjectId
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from app.config import get_settings
-from app.db.models import ReportBase, TestResultInDB, TestRunInDB
+from app.db.models import ReportBase, TestRunInDB
 from app.db.repositories import report_repository, result_repository, run_repository
+from app.reports.data import ReportData, make_report_data
 
 logger = structlog.get_logger()
 
@@ -27,33 +27,21 @@ class ReportGenerator:
             lstrip_blocks=True,
         )
 
-    async def generate(self, run_id: ObjectId, user_id: ObjectId, format: str = "html") -> None:
-        run = await run_repository.get_by_id(run_id, user_id)
-        if not run:
-            logger.error("Run not found for report", run_id=str(run_id))
-            return
-
-        results = await result_repository.list_by_run(run_id, limit=10000)
-        spec = run.spec_id
+    async def generate(self, run_id: ObjectId, user_id: ObjectId, format: str = "html") -> dict:
+        report = await self.collect_data(run_id, user_id)
+        run = report.run
 
         html_path = None
         pdf_path = None
 
-        if format in ("html", "both"):
-            html_path = await self._generate_html(run, results, spec)
+        if format in ("html", "both", "pdf"):
+            html_path = await self._generate_html(report)
 
         if format in ("pdf", "both"):
-            if html_path:
-                try:
-                    pdf_path = await asyncio.to_thread(self._generate_pdf_sync, html_path, run)
-                except Exception as exc:
-                    logger.warning("PDF generation failed; retaining HTML report", error=type(exc).__name__)
-            else:
-                html_path = await self._generate_html(run, results, spec)
-                try:
-                    pdf_path = await asyncio.to_thread(self._generate_pdf_sync, html_path, run)
-                except Exception as exc:
-                    logger.warning("PDF generation failed; retaining HTML report", error=type(exc).__name__)
+            try:
+                pdf_path = await asyncio.to_thread(self._generate_pdf_sync, html_path, run)
+            except Exception as exc:
+                logger.warning("PDF generation failed; retaining HTML report", error=type(exc).__name__)
 
         file_size = 0
         if html_path and Path(html_path).exists():
@@ -70,24 +58,28 @@ class ReportGenerator:
         )
 
         logger.info("Report generated", run_id=str(run_id), html=html_path, pdf=pdf_path)
+        return {"html_available": bool(html_path), "pdf_available": bool(pdf_path)}
 
-    async def _generate_html(self, run: TestRunInDB, results: list[TestResultInDB], spec_id: ObjectId) -> str:
+    async def collect_data(self, run_id: ObjectId, user_id: ObjectId) -> ReportData:
+        """Build the same owner-scoped data model for each report format."""
+        run = await run_repository.get_by_id(run_id, user_id)
+        if not run:
+            logger.error("Run not found for report", run_id=str(run_id))
+            raise ValueError("Run not found")
+
+        results = await result_repository.list_by_run(run_id, limit=10000)
+        from app.db.mongo import get_collection
+        findings = await get_collection("assessment_findings").find({"run_id": str(run.id), "user_id": str(user_id)}).to_list(length=10000)
+        return make_report_data(run, results, findings, self.settings.report_disclaimer)
+
+    async def _generate_html(self, report: ReportData) -> str:
         template = self.jinja_env.get_template("report.html")
-
-        summary = {
-            "total": run.summary.total,
-            "passed": run.summary.passed,
-            "failed": run.summary.failed,
-            "errors": run.summary.errors,
-            "skipped": run.summary.skipped,
-            "blocked": run.summary.blocked,
-            "duration_seconds": run.summary.duration_seconds,
-            "pass_rate": (run.summary.passed / run.summary.total * 100) if run.summary.total > 0 else 0,
-        }
+        run, results = report.run, report.results
+        summary = report.summary
 
         results_by_category = {}
         endpoint_summary: dict[str, dict] = {}
-        attention_results: list[TestResultInDB] = []
+        attention_results = []
         for r in results:
             cat = r.category
             if cat not in results_by_category:
@@ -106,10 +98,12 @@ class ReportGenerator:
 
             endpoint = endpoint_summary.setdefault(r.endpoint_id, {
                 "total": 0, "passed": 0, "failed": 0, "errors": 0,
-                "blocked": 0, "duration_ms": 0,
+                "blocked": 0, "duration_ms": 0, "response_count": 0,
             })
             endpoint["total"] += 1
-            endpoint["duration_ms"] += r.response.duration_ms or 0
+            if r.response.status_code:
+                endpoint["duration_ms"] += r.response.duration_ms or 0
+                endpoint["response_count"] += 1
             if r.status == "passed":
                 endpoint["passed"] += 1
             elif r.status == "failed":
@@ -122,7 +116,7 @@ class ReportGenerator:
                 attention_results.append(r)
 
         endpoint_rows = [
-            {"endpoint": endpoint, **data, "avg_duration_ms": round(data["duration_ms"] / data["total"], 1) if data["total"] else 0}
+            {"endpoint": endpoint, **data, "avg_duration_ms": round(data["duration_ms"] / data["response_count"], 1) if data["response_count"] else None}
             for endpoint, data in endpoint_summary.items()
         ]
         endpoint_rows.sort(key=lambda item: (item["failed"] + item["errors"], item["blocked"]), reverse=True)
@@ -132,12 +126,14 @@ class ReportGenerator:
             summary=summary,
             results_by_category=results_by_category,
             endpoint_rows=endpoint_rows,
-            attention_results=attention_results[:50],
+            attention_results=attention_results,
             persisted_result_count=len(results),
             result_integrity=run.result_integrity,
             owasp_coverage=run.owasp_coverage,
-            disclaimer=self.settings.report_disclaimer,
-            generated_at=datetime.now().isoformat(),
+            disclaimer=report.disclaimer,
+            findings=report.findings,
+            finding_summary=report.finding_summary,
+            generated_at=report.generated_at.isoformat(),
             # Embed the stylesheet so downloaded HTML is self-contained and
             # renders identically outside the server's filesystem.
             report_css=(Path(__file__).parent / "styles" / "report.css").read_text(encoding="utf-8"),
@@ -164,7 +160,10 @@ class ReportGenerator:
         css_path = Path(__file__).parent / "styles" / "report.css"
         css = CSS(filename=str(css_path)) if css_path.exists() else None
 
-        html_doc = HTML(filename=html_path)
+        def deny_external_resources(url):
+            raise ValueError("External report resources are disabled")
+
+        html_doc = HTML(filename=html_path, url_fetcher=deny_external_resources)
         html_doc.write_pdf(str(pdf_path), stylesheets=[css] if css else None)
 
         return str(pdf_path)

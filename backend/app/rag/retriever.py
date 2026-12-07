@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import structlog
+from functools import lru_cache
 
 from app.rag.embeddings import Embedder
 from app.rag.store import RetrievedChunk, VectorStore
 
 logger = structlog.get_logger()
+
+
+@lru_cache(maxsize=1)
+def get_retriever():
+    """Reuse lazy local embeddings and vector store throughout the process."""
+    from app.config import get_settings
+    from app.rag.embeddings import SentenceTransformerEmbedder
+    from app.rag.store import ChromaStore
+    settings = get_settings()
+    return Retriever(ChromaStore(settings.vector_dir), SentenceTransformerEmbedder(settings.embedding_model))
 
 
 class Retriever:

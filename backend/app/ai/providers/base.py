@@ -14,6 +14,7 @@ class ProviderName(StrEnum):
     LMSTUDIO = "lmstudio"
     LLAMACPP = "llamacpp"
     OPENAI_COMPATIBLE = "openai_compatible"
+    COMPATIBLE = "compatible"
 
 
 @dataclass
@@ -28,6 +29,7 @@ class GenerationRequest:
     timeout: float | None = None
     # For liveness probes: a completion cut off by max_tokens still proves the model works.
     allow_truncated: bool = False
+    stage: str = "unspecified"
 
 
 @dataclass
@@ -35,11 +37,11 @@ class GenerationResponse:
     content: str
     provider: ProviderName
     model: str
-    tokens_used: int
+    tokens_used: int | None
     latency_ms: int
     raw_response: dict
     finish_reason: str | None = None
-    completion_tokens: int = 0
+    completion_tokens: int | None = None
     content_len: int = 0
     reasoning_present: bool = False
 

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 import structlog
+from app.safety.redaction import redact, redact_assertion, redact_text, redact_url
 
 from app.db.models import (
     RequestSent,
@@ -19,7 +20,7 @@ if TYPE_CHECKING:
 logger = structlog.get_logger()
 
 _SENSITIVE_HEADERS = {"authorization", "proxy-authorization", "x-api-key", "cookie", "set-cookie"}
-_IDEMPOTENT_METHODS = {"GET", "HEAD", "OPTIONS", "PUT", "DELETE"}
+_IDEMPOTENT_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
 def redact_headers(headers: dict[str, str]) -> dict[str, str]:
@@ -33,7 +34,10 @@ def redact_headers(headers: dict[str, str]) -> dict[str, str]:
 class TokenBucket:
     def __init__(self, rate: float):
         self.rate = rate
-        self.tokens = rate
+        # A request consumes one token even when the configured rate is below
+        # one request per second. The bucket must be able to hold that token.
+        self.capacity = max(1.0, rate)
+        self.tokens = self.capacity
         self.last_update = time.monotonic()
         self.lock = asyncio.Lock()
 
@@ -41,7 +45,7 @@ class TokenBucket:
         async with self.lock:
             now = time.monotonic()
             elapsed = now - self.last_update
-            self.tokens = min(self.rate, self.tokens + elapsed * self.rate)
+            self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
             self.last_update = now
 
             if self.tokens >= tokens:
@@ -74,6 +78,7 @@ class TestExecutor:
             # Redirects are an SSRF boundary. They are blocked unless each hop
             # is explicitly revalidated by a future redirect-aware transport.
             follow_redirects=False,
+            trust_env=False,
         )
 
     async def execute_test_case(self, test_case: TestCaseInDB, run_context: "RunContext") -> TestResultBase:
@@ -121,7 +126,7 @@ class TestExecutor:
                     endpoint_id=test_case.endpoint_id,
                     category=test_case.category,
                     status="blocked",
-                    request_sent=RequestSent(method=test_case.request.method, url=url, headers={}),
+                    request_sent=RequestSent(method=test_case.request.method, url=redact_url(url), headers={}),
                     response=ResponseReceived(status_code=0, duration_ms=0),
                     error=f"Blocked by TargetGuard: {decision.reason}",
                 )
@@ -133,34 +138,91 @@ class TestExecutor:
                 endpoint_id=test_case.endpoint_id,
                 category=test_case.category,
                 status="blocked",
-                request_sent=RequestSent(method=test_case.request.method, url=url, headers={}),
+                request_sent=RequestSent(method=test_case.request.method, url=redact_url(url), headers={}),
                 response=ResponseReceived(status_code=0, duration_ms=0),
                 error="Target validation could not be completed",
             )
         headers = dict(test_case.request.headers)
         query_params = dict(test_case.request.query_params)
 
+        content_type_headers = [value for key, value in headers.items() if key.casefold() == "content-type"]
+        if len(content_type_headers) > 1:
+            return TestResultBase(
+                run_id=run_context.run_id, test_case_id=test_case.id, endpoint_id=test_case.endpoint_id,
+                category=test_case.category, status="blocked",
+                request_sent=RequestSent(method=test_case.request.method, url="", headers={}),
+                response=ResponseReceived(status_code=0, duration_ms=0), error="Duplicate request content types",
+            )
+        header_type = content_type_headers[0] if content_type_headers else ""
+        declared_type = test_case.request.content_type or header_type
+        content_type = declared_type.split(";", 1)[0].strip().lower()
+        header_media_type = header_type.split(";", 1)[0].strip().lower()
+        if test_case.request.content_type and header_type and content_type != header_media_type:
+            return TestResultBase(
+                run_id=run_context.run_id, test_case_id=test_case.id, endpoint_id=test_case.endpoint_id,
+                category=test_case.category, status="blocked",
+                request_sent=RequestSent(method=test_case.request.method, url="", headers={}),
+                response=ResponseReceived(status_code=0, duration_ms=0), error="Conflicting request content types",
+            )
+        if test_case.request.raw_body is None and content_type and content_type != "application/json" and not (content_type.startswith("application/") and content_type.endswith("+json")):
+            return TestResultBase(
+                run_id=run_context.run_id, test_case_id=test_case.id, endpoint_id=test_case.endpoint_id,
+                category=test_case.category, status="blocked",
+                request_sent=RequestSent(method=test_case.request.method, url="", headers={}),
+                response=ResponseReceived(status_code=0, duration_ms=0),
+                error="Unsupported request content type; only JSON or explicitly supplied raw bodies are supported",
+            )
+
         # Security cases can explicitly select the second supplied identity.
         # This is only meaningful where the test plan has controlled fixtures;
         # arbitrary identifiers are never treated as proof of cross-user access.
-        use_secondary_identity = test_case.metadata.agent == "secondary" or headers.pop("x-test-identity", "").lower() == "secondary"
-        auth_config = (
-            run_context.config.auth_secondary if use_secondary_identity and run_context.config.auth_secondary
-            else run_context.config.auth_override or run_context.config.spec_auth_config
-        )
+        identity_header = next((key for key in headers if key.casefold() == "x-test-identity"), None)
+        if identity_header:
+            headers.pop(identity_header)
+        identity = test_case.metadata.identity
+        if identity == "primary" and test_case.metadata.agent in {"anonymous", "secondary"}:
+            identity = test_case.metadata.agent
+        if identity == "secondary" and not run_context.config.auth_secondary:
+            return TestResultBase(
+                run_id=run_context.run_id,
+                test_case_id=test_case.id,
+                endpoint_id=test_case.endpoint_id,
+                category=test_case.category,
+                status="skipped",
+                request_sent=RequestSent(method=test_case.request.method, url=redact_url(url), headers={}),
+                response=ResponseReceived(status_code=0, duration_ms=0),
+                error="Secondary identity is required but not configured",
+            )
+        if identity == "anonymous":
+            # Remove any embedded credentials as well as skipping configured auth.
+            headers = {key: value for key, value in headers.items() if key.casefold() not in _SENSITIVE_HEADERS}
+            auth_config = None
+        elif identity == "secondary":
+            auth_config = run_context.config.auth_secondary
+        else:
+            auth_config = run_context.config.auth_override or run_context.config.spec_auth_config
         if auth_config:
             token = auth_config.token
             if not token and auth_config.token_env_var:
                 import os
 
                 token = os.environ.get(auth_config.token_env_var)
+            if identity == "secondary" and not token:
+                return TestResultBase(
+                    run_id=run_context.run_id, test_case_id=test_case.id,
+                    endpoint_id=test_case.endpoint_id, category=test_case.category,
+                    status="skipped", request_sent=RequestSent(method=test_case.request.method, url=redact_url(url), headers={}),
+                    response=ResponseReceived(status_code=0, duration_ms=0),
+                    error="Secondary identity credentials are unavailable",
+                )
             if token:
                 if auth_config.type == "bearer":
                     headers["Authorization"] = f"Bearer {token}"
                 elif auth_config.type == "api_key":
                     headers["X-API-Key"] = token
 
-        masked_headers = redact_headers(headers)
+        secrets = [token] if auth_config and token else []
+        masked_headers = redact(redact_headers(headers), secrets)
 
         last_error = None
         retryable = test_case.request.method.upper() in _IDEMPOTENT_METHODS
@@ -173,9 +235,13 @@ class TestExecutor:
                 if test_case.request.raw_body is not None:
                     content = test_case.request.raw_body
                     if test_case.request.content_type:
+                        headers = {key: value for key, value in headers.items() if key.casefold() != "content-type"}
                         headers["Content-Type"] = test_case.request.content_type
                     request_kwargs = {"content": content}
                 else:
+                    if test_case.request.content_type:
+                        headers = {key: value for key, value in headers.items() if key.casefold() != "content-type"}
+                        headers["Content-Type"] = test_case.request.content_type
                     request_kwargs = {"json": test_case.request.body if test_case.request.body is not None else None}
 
                 async with self.client.stream(
@@ -187,17 +253,21 @@ class TestExecutor:
                 ) as response:
                     chunks: list[bytes] = []
                     received = 0
+                    truncated = False
                     async for chunk in response.aiter_bytes():
                         remaining = self.max_response_body_bytes - received
                         if remaining <= 0:
+                            truncated = True
                             break
                         chunks.append(chunk[:remaining])
                         received += len(chunks[-1])
                         if len(chunk) > remaining:
+                            truncated = True
                             break
-                    body_truncated = response.headers.get("content-length", "0").isdigit() and int(response.headers.get("content-length", "0")) > received
+                    body_truncated = truncated or (response.headers.get("content-length", "0").isdigit() and int(response.headers.get("content-length", "0")) > received)
                     response_body = b"".join(chunks)
-                    response_headers = redact_headers(dict(response.headers))
+                    actual_response_headers = dict(response.headers)
+                    response_headers = redact(redact_headers(actual_response_headers), secrets)
                     response_status = response.status_code
                     response_url = str(response.url)
                 duration_ms = int((time.perf_counter() - start) * 1000)
@@ -212,14 +282,18 @@ class TestExecutor:
                 assertions = evaluate_assertions(
                     test_case.expected.assertions,
                     response_status,
-                    response_headers,
+                    actual_response_headers,
                     response_data,
                     test_case.expected.response_schema,
                     test_case.expected.status_code,
                     duration_ms,
+                    body_truncated,
                 )
 
-                status = "passed" if all(a.result for a in assertions) else "failed"
+                status = "error" if any(a.outcome == "not_evaluable" for a in assertions) else "passed" if all(a.result for a in assertions) else "failed"
+                safe_assertions = []
+                for assertion in assertions:
+                    safe_assertions.append(redact_assertion(assertion.model_dump(), secrets))
 
                 return TestResultBase(
                     run_id=run_context.run_id,
@@ -229,21 +303,21 @@ class TestExecutor:
                     status=status,
                     request_sent=RequestSent(
                         method=test_case.request.method,
-                        url=response_url,
+                        url=redact_url(response_url, secrets),
                         headers=masked_headers,
-                        body=test_case.request.raw_body
+                        body=redact_text(test_case.request.raw_body, secrets)
                         if test_case.request.raw_body is not None
-                        else test_case.request.body,
+                        else redact(test_case.request.body, secrets),
                     ),
                     response=ResponseReceived(
                         status_code=response_status,
                         headers=response_headers,
-                        body=response_data,
+                        body=redact_text(response_data, secrets),
                         body_truncated=body_truncated,
                         body_hash=body_hash,
                         duration_ms=duration_ms,
                     ),
-                    assertions=assertions,
+                    assertions=safe_assertions,
                     attempt=attempt + 1,
                 )
 
@@ -269,12 +343,12 @@ class TestExecutor:
             status="error",
             request_sent=RequestSent(
                 method=test_case.request.method,
-                url=url,
+                url=redact_url(url, secrets),
                 headers=masked_headers,
-                body=test_case.request.raw_body if test_case.request.raw_body is not None else test_case.request.body,
+                body=redact_text(test_case.request.raw_body, secrets) if test_case.request.raw_body is not None else redact(test_case.request.body, secrets),
             ),
             response=ResponseReceived(status_code=0, duration_ms=0),
-            error=str(last_error),
+            error=type(last_error).__name__ if last_error else "Request failed",
             attempt=attempt + 1,
         )
 

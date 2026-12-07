@@ -62,6 +62,8 @@ export interface TestCase {
     headers: Record<string, string>
     query_params: Record<string, any>
     body: any
+    raw_body?: string | null
+    content_type?: string | null
   }
   expected: {
     status_code: number
@@ -73,7 +75,7 @@ export interface TestCase {
     severity: string
     generated_by: string
     generation_prompt_hash: string
-    tokens_used: number
+    tokens_used: number | null
     request_hash: string
   }
   created_at: string
@@ -161,6 +163,7 @@ export interface Result {
   assertions: Array<{
     assertion: any
     result: boolean
+    outcome?: 'passed' | 'failed' | 'not_evaluable' | null
     name?: string | null
     assertion_type?: string | null
     path?: string | null
@@ -230,6 +233,8 @@ export const testCasesApi = {
     api.get<{ test_cases: TestCase[]; total: number; page: number; page_size: number; generation_status?: string | null; generation_error?: string | null }>(`/specs/${specId}/test-cases`, { params }),
   get: (specId: string, testCaseId: string) => api.get<TestCase>(`/specs/${specId}/test-cases/${testCaseId}`),
   update: (specId: string, testCaseId: string, data: Partial<TestCase>) => api.patch<TestCase>(`/specs/${specId}/test-cases/${testCaseId}`, data),
+  editForReview: (specId: string, testCaseId: string, data: { title?: string; description?: string; request?: TestCase['request']; expected?: TestCase['expected']; metadata?: { identity?: 'primary' | 'secondary' | 'anonymous'; fixture_confirmed?: boolean; depends_on?: string[]; extract?: Array<{ name: string; path: string }> } }) =>
+    api.patch<TestCase>(`/specs/${specId}/test-cases/${testCaseId}`, data),
   delete: (specId: string, testCaseId: string) => api.delete(`/specs/${specId}/test-cases/${testCaseId}`),
 }
 
@@ -248,6 +253,12 @@ export const runsApi = {
 }
 
 // Reports
+export interface ReportData {
+  summary: { total: number; passed: number; failed: number; errors: number; skipped: number; blocked: number; inconclusive: number; pass_rate: number | null; assertion_pass_rate: number | null; persisted_summary_mismatch: boolean }
+  finding_summary: { confirmed: number; suspected: number; inconclusive: number; dismissed: number }
+  findings: Array<{ finding_id: string; endpoint_id: string; confirmation_status?: string; title?: string; confidence_reason?: string }>
+}
+
 export const reportsApi = {
   generate: (runId: string, format: 'html' | 'pdf' | 'both') => api.post('/reports', { run_id: runId, format }),
   list: (params?: { page?: number; page_size?: number }) =>
@@ -255,6 +266,7 @@ export const reportsApi = {
   get: (reportId: string) => api.get<Report>(`/reports/${reportId}`),
   download: (reportId: string, format: 'html' | 'pdf') => api.get(`/reports/${reportId}/download`, { params: { format }, responseType: 'blob' }),
   getByRun: (runId: string) => api.get<Report>(`/reports/runs/${runId}`),
+  exportJson: (runId: string) => api.get<ReportData>(`/reports/runs/${runId}/json`),
 }
 
 // Provider Profiles
@@ -283,6 +295,8 @@ export interface ProviderPreset {
 }
 
 export const providersApi = {
+  active: () => api.get<{ enabled: boolean; provider: string | null; model: string | null; inference: string | null; key_configured: boolean; fallback_enabled: boolean; fallback_provider: string | null; timeout: number; failure_policy: string; health: string; last_success: string | null }>('/providers/active'),
+  testActive: () => api.post<{ ok: boolean; provider: string; model: string; latency_ms?: number; error?: string }>('/providers/active/test'),
   list: () => api.get<ProvidersListResponse>('/providers'),
   create: (data: { name: string; provider_type: string; base_url: string; default_model: string; api_key?: string }) =>
     api.post<ProviderProfile>('/providers', data),
@@ -313,12 +327,28 @@ export const catalogApi = {
 }
 
 // Sessions & Agent Events
+export interface AICall {
+  id: string
+  stage: string
+  requested_provider: string
+  actual_provider: string
+  requested_model: string
+  actual_model: string | null
+  retry_count: number
+  fallback: boolean
+  duration_ms: number | null
+  tokens_used: number | null
+  error_category: string | null
+  status: string
+}
+
 export interface Session {
   id: string
   spec_id: string
   user_id: string
   name: string
-  status: 'pending' | 'waiting_approval' | 'running' | 'completed' | 'completed_with_errors' | 'failed' | 'cancelled'
+  status: 'pending' | 'waiting_approval' | 'running' | 'completed' | 'completed_with_errors' | 'failed' | 'cancelled' | 'interrupted'
+  ai_usage?: { attempts?: number; actual_tokens?: number; reserved_tokens?: number; unknown_usage_attempts?: number }
   current_stage?: 'ingest' | 'plan' | 'generate' | 'execute' | 'triage' | 'report'
   heartbeat_at?: string
   plan_version: number
@@ -365,7 +395,7 @@ export interface AgentEvent {
   message: string
   ts: string
   data?: any
-  tokens?: number
+  tokens?: number | null
   latency_ms?: number
   provider?: string
   model?: string
@@ -393,12 +423,16 @@ export const sessionsApi = {
   list: (params?: { page?: number; page_size?: number }) =>
     api.get<{ sessions: Session[]; total: number; page: number; page_size: number }>('/sessions', { params }),
   get: (sessionId: string) => api.get<Session>(`/sessions/${sessionId}`),
+  aiCalls: (sessionId: string) => api.get<{ calls: AICall[]; total: number; usage: Record<string, number> }>(`/sessions/${sessionId}/ai-calls`, { params: { page_size: 10 } }),
   approvePlan: (sessionId: string, approved: boolean, plan_version: number, modified_plan?: any[]) =>
     api.post(`/sessions/${sessionId}/approve-plan`, { approved, plan_version, modified_plan }),
+  suite: (sessionId: string) => api.get<{ suite_version: number; cases: Array<{ id: string; title: string; category: string; endpoint_id: string; request: any; expected: any; metadata: any; execution_eligible: boolean; validation_errors: string[] }> }>(`/sessions/${sessionId}/suite`),
+  approveSuite: (sessionId: string, suite_version: number, test_case_ids: string[]) =>
+    api.post(`/sessions/${sessionId}/approve-suite`, { suite_version, test_case_ids }),
   provideAuth: (sessionId: string, token: string) =>
     api.post(`/sessions/${sessionId}/provide-auth`, { token }),
   cancel: (sessionId: string) => api.post(`/sessions/${sessionId}/cancel`),
-  retryStage: (sessionId: string, stage: 'generate' = 'generate', only_failed = true) =>
+  retryStage: (sessionId: string, stage: 'generate' | 'report' = 'generate', only_failed = true) =>
     api.post(`/sessions/${sessionId}/retry-stage`, { stage, only_failed }),
   continuePartial: (sessionId: string) => api.post(`/sessions/${sessionId}/continue-partial`),
 }
