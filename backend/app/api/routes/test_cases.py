@@ -195,9 +195,8 @@ async def update_test_case(spec_id: str, test_case_id: str, user_id: CurrentUser
 async def _update_case_locked(spec_obj_id, tc_obj_id, user_id, request, spec, reservation=None):
     import hashlib
     import json
-    from app.agents.suite_review import identity_availability, validate_case, within_plan
+    from app.agents.suite_review import ValidationContext
     from app.executor.workflows import validate_workflow_suite
-    from app.parsers import extract_endpoints
 
     tc = await test_case_repository.get_by_id(tc_obj_id)
     if not tc or tc.spec_id != spec_obj_id:
@@ -226,10 +225,8 @@ async def _update_case_locked(spec_obj_id, tc_obj_id, user_id, request, spec, re
 
     validation_errors = []
     if session:
-        endpoints = {ep["endpoint_id"]: ep for ep in extract_endpoints(spec.parsed_spec or {})}
-        validation_errors.extend(validate_case(candidate, endpoints.get(tc.endpoint_id), session.get("intensity", "standard"), identity_availability(session, spec)))
-        if not within_plan(candidate, session.get("plan") or {}):
-            validation_errors.append("Case is outside the approved plan")
+        # Manual edits use the same shared validation context as generation and approval.
+        validation_errors.extend(ValidationContext.from_session(session, spec).validate(candidate))
         siblings = await test_case_repository.list_by_session(tc.session_id, limit=10000)
         cases = [{**sibling.model_dump(exclude={"id"}), "id": str(sibling.id)} for sibling in siblings if sibling.id != tc.id]
         validation_errors.extend(validate_workflow_suite([*cases, candidate]).get(str(tc.id), []))

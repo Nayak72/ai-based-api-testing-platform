@@ -11,6 +11,32 @@ from app.db.models import Assertion, AssertionResult
 logger = structlog.get_logger()
 
 
+_VALID_OPERATORS = {"eq", "ne", "gt", "gte", "lt", "lte", "contains", "startswith", "endswith", "exists", "is_array",
+                    "is_object", "is_null", "not_null", "in"}
+
+
+def definition_problem(assertion: Assertion | dict) -> str | None:
+    """Return why an assertion *definition* is invalid, independent of any response."""
+    data = assertion.model_dump() if isinstance(assertion, Assertion) else dict(assertion or {})
+    kind, operator = data.get("type"), data.get("operator")
+    if kind not in {"status_code", "header", "json_path", "schema", "response_time"}:
+        return "Unsupported assertion type"
+    if kind == "schema":
+        return None if operator in {None, "valid"} else "Unsupported schema assertion operator"
+    if operator not in _VALID_OPERATORS:
+        return "Unsupported assertion operator"
+    if operator == "in" and not isinstance(data.get("value"), list):
+        return "The 'in' operator requires a list"
+    if kind == "json_path":
+        try:
+            jsonpath_parse(str(data.get("path") or ""))
+        except Exception:
+            return "Invalid JSONPath expression"
+    if kind == "header" and not data.get("path"):
+        return "A header assertion requires a header name"
+    return None
+
+
 def evaluate_assertions(
     assertions: list[Assertion],
     status_code: int,
@@ -20,17 +46,33 @@ def evaluate_assertions(
     expected_status_code: int | None = None,
     duration_ms: int | None = None,
     response_truncated: bool = False,
+    *,
+    allowed_status_codes: list[int] | None = None,
 ) -> list[AssertionResult]:
     # HTTP field names are case-insensitive, including for direct callers.
     headers = {str(name).lower(): value for name, value in headers.items()}
     results = []
 
-    # Always evaluate status code if expected_status_code is provided
-    if expected_status_code is not None:
-        status_assertion = Assertion(type="status_code", path="", operator="eq", value=expected_status_code)
+    # Scenario-specific documented statuses: one of the allowed codes passes.
+    allowed = [code for code in (allowed_status_codes or []) if isinstance(code, int)]
+    if len(allowed) > 1:
+        status_assertion = Assertion(type="status_code", path="", operator="in", value=allowed, origin="contract")
+        results.append(_build_result(status_assertion, status_code, headers, body, response_schema, duration_ms))
+    elif expected_status_code is not None or allowed:
+        value = allowed[0] if allowed else expected_status_code
+        status_assertion = Assertion(type="status_code", path="", operator="eq", value=value)
         results.append(_build_result(status_assertion, status_code, headers, body, response_schema, duration_ms))
 
     for assertion in assertions:
+        problem = definition_problem(assertion)
+        if problem:
+            # A broken test definition is a test defect, never a target defect.
+            results.append(AssertionResult(
+                assertion=assertion, result=False, outcome="invalid_definition", name=_assertion_name(assertion),
+                assertion_type=assertion.type, path=assertion.path, operator=assertion.operator,
+                expected=assertion.value, actual=None, message=f"Invalid assertion definition: {problem}",
+            ))
+            continue
         try:
             _validate_definition(assertion, body, response_schema, duration_ms, response_truncated)
             results.append(_build_result(assertion, status_code, headers, body, response_schema, duration_ms))
@@ -57,10 +99,9 @@ def evaluate_assertions(
 
 
 def _validate_definition(assertion: Assertion, body: str | None, response_schema: dict | None, duration_ms: int | None, truncated: bool) -> None:
-    valid_operators = {"eq", "ne", "gt", "gte", "lt", "lte", "contains", "startswith", "endswith", "exists", "is_array", "is_object", "is_null", "not_null"}
     if assertion.type not in {"status_code", "header", "json_path", "schema", "response_time"}:
         raise ValueError("Unsupported assertion type")
-    if assertion.type != "schema" and assertion.operator not in valid_operators:
+    if assertion.type != "schema" and assertion.operator not in _VALID_OPERATORS:
         raise ValueError("Unsupported assertion operator")
     if assertion.type in {"json_path", "schema"}:
         if truncated or body is None:
@@ -78,6 +119,8 @@ def _validate_definition(assertion: Assertion, body: str | None, response_schema
 
 
 def _assertion_name(assertion: Assertion) -> str:
+    if assertion.type == "status_code" and assertion.operator == "in":
+        return "Response status is one of the documented expected statuses"
     if assertion.type == "status_code":
         return "Response status matches expected outcome"
     if assertion.type == "header":
@@ -191,6 +234,8 @@ def _evaluate_single_assertion(
 
 
 def _compare(actual: Any, operator: str, expected: Any) -> bool:
+    if operator == "in":
+        return isinstance(expected, list) and actual in expected
     if operator == "eq":
         return actual == expected
     if operator == "ne":

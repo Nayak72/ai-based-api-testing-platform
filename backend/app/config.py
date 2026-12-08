@@ -10,6 +10,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # still take precedence, so containers and hosted deployments can override it.
 _env_file = Path(__file__).resolve().parents[1] / ".env"
 
+# ``legacy_category`` reproduces the pre-V2.2 one-call-per-category behaviour for
+# benchmarks only; ``gap_based`` is the default endpoint-centric strategy.
+GENERATION_STRATEGIES = ("deterministic_only", "gap_based", "comprehensive", "legacy_category")
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -115,9 +119,32 @@ class Settings(BaseSettings):
     # RAG / Vector Store
     vector_dir: str = "./data/chroma"
     rag_enabled: bool = True
-    rag_top_k: int = 4
+    rag_top_k: int = Field(default=4, ge=1, le=10)
+    # Estimated tokens (whitespace words / 0.75) per knowledge chunk and overlap.
+    rag_chunk_size: int = Field(default=450, ge=100, le=1000)
+    rag_chunk_overlap: int = Field(default=60, ge=0, le=200)
+    rag_spec_context_enabled: bool = False
+    rag_lexical_fallback_enabled: bool = True
+    rag_cache_enabled: bool = True
+    rag_cache_max_entries: int = Field(default=256, ge=1, le=10000)
+    rag_cache_ttl_seconds: float = Field(default=1800, ge=1, le=86400)
     embedding_provider: str = "sentence_transformers"
     embedding_model: str = "all-MiniLM-L6-v2"
+
+    # Generation strategy and cache
+    ai_generation_strategy: str = "gap_based"
+    ai_max_calls_per_endpoint: int = Field(default=2, ge=0, le=5)
+    ai_max_additional_cases_per_endpoint: int = Field(default=6, ge=0, le=20)
+    generation_cache_enabled: bool = True
+    generation_cache_ttl_seconds: int = Field(default=604800, ge=60, le=7776000)
+
+    # Post-run analysis
+    ai_triage_enabled: bool = True
+    ai_max_triage_calls_per_session: int = Field(default=5, ge=0, le=20)
+    ai_triage_batch_size: int = Field(default=4, ge=1, le=10)
+
+    # Instrumentation
+    pipeline_timing_enabled: bool = True
 
     # Agentic Mode
     agentic_mode: bool = False
@@ -165,6 +192,12 @@ class Settings(BaseSettings):
             raise ValueError("AI_FAILURE_POLICY must be deterministic or fail")
         if self.ai_max_retries_per_provider < 0 or self.ai_max_calls_per_session < 1 or self.ai_max_tokens_per_session < 1 or self.ai_max_output_tokens < 1:
             raise ValueError("AI budgets and retry limits must be positive")
+        if self.ai_generation_strategy not in GENERATION_STRATEGIES:
+            raise ValueError("AI_GENERATION_STRATEGY must be one of: " + ", ".join(GENERATION_STRATEGIES))
+        if self.embedding_provider not in {"sentence_transformers", "none"}:
+            raise ValueError("EMBEDDING_PROVIDER must be sentence_transformers or none (lexical retrieval only)")
+        if self.rag_chunk_overlap * 2 > self.rag_chunk_size:
+            raise ValueError("RAG_CHUNK_OVERLAP must be at most half of RAG_CHUNK_SIZE")
         if not self.ai_enabled:
             return self
         if self.ai_provider not in supported:
@@ -216,7 +249,22 @@ class Settings(BaseSettings):
                 "failure_policy": self.ai_failure_policy, "timeout": self.ai_request_timeout,
                 "max_calls": self.ai_max_calls_per_session, "max_tokens": self.ai_max_tokens_per_session,
                 "max_output_tokens": self.ai_max_output_tokens, "max_retries": self.ai_max_retries_per_provider,
-                "rag_enabled": self.rag_enabled, "rag_top_k": self.rag_top_k, "embedding_model": self.embedding_model}
+                "rag_enabled": self.rag_enabled, "rag_top_k": self.rag_top_k, "embedding_model": self.embedding_model,
+                "embedding_provider": self.embedding_provider, "generation_strategy": self.ai_generation_strategy,
+                "max_calls_per_endpoint": self.ai_max_calls_per_endpoint,
+                "max_additional_cases_per_endpoint": self.ai_max_additional_cases_per_endpoint}
+
+    def effective_configuration(self) -> dict:
+        """Read-only, secret-free view of the environment configuration for the UI."""
+        return {**self.ai_snapshot(), "rag_lexical_fallback_enabled": self.rag_lexical_fallback_enabled,
+                "rag_spec_context_enabled": self.rag_spec_context_enabled, "rag_chunk_size": self.rag_chunk_size,
+                "rag_chunk_overlap": self.rag_chunk_overlap, "rag_cache_enabled": self.rag_cache_enabled,
+                "rag_cache_max_entries": self.rag_cache_max_entries, "rag_cache_ttl_seconds": self.rag_cache_ttl_seconds,
+                "generation_cache_enabled": self.generation_cache_enabled,
+                "generation_cache_ttl_seconds": self.generation_cache_ttl_seconds,
+                "generation_concurrency": self.generation_concurrency, "ai_triage_enabled": self.ai_triage_enabled,
+                "ai_max_triage_calls_per_session": self.ai_max_triage_calls_per_session,
+                "ai_triage_batch_size": self.ai_triage_batch_size, "pipeline_timing_enabled": self.pipeline_timing_enabled}
 
 
 @lru_cache

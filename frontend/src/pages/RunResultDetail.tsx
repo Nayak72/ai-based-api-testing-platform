@@ -69,7 +69,7 @@ export function RunResultDetail() {
           <CardHeader><CardTitle>Response</CardTitle><CardDescription>{response ? `HTTP ${response.status_code}` : 'No HTTP response recorded'}</CardDescription></CardHeader>
           <CardContent className="space-y-3">
             <Tabs tabs={['Overview', 'Headers', 'Body', 'Assertions', 'Attempt history']} current={responseTab} select={setResponseTab} />
-            {responseTab === 'Attempt history' ? (result.attempt_history || []).map(item => <p key={item.id}><Link to={`/runs/${runId}/results/${item.id}`} className="text-brand-600">{item.created_at} · {item.status}</Link></p>)
+            {responseTab === 'Attempt history' ? (result.attempt_history || []).map(item => <p key={item.id}><Link to={`/runs/${runId}/results/${item.id}`} className="text-brand-600">{item.created_at} · {item.status}{item.dispatch_state ? ` · ${item.dispatch_state.replace(/_/g, ' ')}` : ''}{item.journaled ? ' · journaled before dispatch' : ''}{item.status === 'in_progress' ? ' · awaiting outcome' : ''}{item.dispatch_state === 'outcome_unknown' ? ' · target receipt unknown; not replayed' : ''}</Link></p>)
               : responseTab === 'Assertions' ? <Json value={result.assertions} />
               : !response ? <p>{result.error || 'Response evidence unavailable.'} {result.dispatch_attempted && 'Server receipt is unknown.'}</p>
               : responseTab === 'Body' ? response.body_evidence ? <Body info={response.body_evidence} /> : <Json value={response.body} />

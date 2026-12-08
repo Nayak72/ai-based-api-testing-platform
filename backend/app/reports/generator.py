@@ -90,19 +90,33 @@ class ReportGenerator:
             session = await get_collection("sessions").find_one(
                 {"_id": ObjectId(session_id), "user_id": user_id},
                 {"specification_hash": 1, "suite_version": 1, "approved_suite_hash": 1,
-                 "ai_config_snapshot": 1, "stages": 1})
+                 "ai_config_snapshot": 1, "stages": 1, "generation_metrics": 1, "generation_strategy": 1,
+                 "plan.knowledge_version": 1, "plan.retrieval_activity": 1, "plan.planning_metrics": 1,
+                 "approved_execution_requirements": 1, "assessment_context.knowledge_version": 1})
             if session:
                 snapshot = session.get("ai_config_snapshot") or {}
                 calls = await get_collection("ai_calls").find({"session_id": session_id},
                     {"_id": 0, "stage": 1, "actual_provider": 1, "actual_model": 1, "duration_ms": 1,
                      "tokens_used": 1, "fallback": 1, "status": 1}).to_list(length=10000)
                 units = await get_collection("generation_units").find({"session_id": session_id},
-                    {"_id": 0, "endpoint_id": 1, "category": 1, "status": 1, "retrieval_activity": 1, "validation": 1, "ai_selected": 1}).to_list(length=10000)
+                    {"_id": 0, "endpoint_id": 1, "category": 1, "status": 1, "retrieval_activity": 1, "validation": 1,
+                     "ai_selected": 1, "coverage": 1, "timings": 1, "ai_calls": 1, "provider": 1, "model": 1,
+                     "generation_cache_hits": 1, "generation_cache_lookups": 1, "retrieval_cache_hits": 1,
+                     "retrieval_operations": 1, "workflows": 1, "strategy": 1, "error": 1}).to_list(length=10000)
+                plan = session.get("plan") or {}
                 data.assessment = redact({
                     "session_id": session_id, "specification_hash": session.get("specification_hash"),
                     "suite_version": session.get("suite_version"), "approved_suite_hash": session.get("approved_suite_hash"),
                     "approved_case_ids": run.config.test_case_ids, "ai_calls": calls, "generation_units": units,
                     "rag_enabled": snapshot.get("rag_enabled"), "embedding_model": snapshot.get("embedding_model"),
+                    "generation_strategy": session.get("generation_strategy") or snapshot.get("generation_strategy"),
+                    "configured_provider": snapshot.get("provider"), "configured_model": snapshot.get("model"),
+                    "generation_metrics": session.get("generation_metrics"),
+                    "knowledge_version": (session.get("assessment_context") or {}).get("knowledge_version")
+                    or plan.get("knowledge_version"),
+                    "planning_retrieval": plan.get("retrieval_activity") or [],
+                    "planning_metrics": plan.get("planning_metrics"),
+                    "execution_requirements": session.get("approved_execution_requirements") or [],
                     "stages": {key: {field: stage.get(field) for field in ("status", "started_at", "finished_at")}
                                for key, stage in (session.get("stages") or {}).items() if isinstance(stage, dict)},
                 })
@@ -173,6 +187,8 @@ class ReportGenerator:
             generation_metrics=report.generation_metrics, assessment=report.assessment, retrieval_activity=report.retrieval_activity,
             findings=report.findings,
             finding_summary=report.finding_summary,
+            check_coverage=report.check_coverage, knowledge_usage=report.knowledge_usage,
+            correlation=report.correlation, interpretation_summary=report.interpretation_summary,
             generated_at=report.generated_at.isoformat(),
             # Embed the stylesheet so downloaded HTML is self-contained and
             # renders identically outside the server's filesystem.

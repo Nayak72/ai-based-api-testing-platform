@@ -113,18 +113,17 @@ def _schema_errors(value, schema: dict, location: str, depth: int = 0) -> list[t
         return [(location, "Schema nesting exceeds the validation limit")]
     if not isinstance(schema, dict):
         return [(location, f"{location} has an unsupported schema")]
-    unsupported = {
-        "$ref", "$dynamicRef", "$recursiveRef", "oneOf", "anyOf", "allOf", "not", "if", "then", "else",
-        "pattern", "patternProperties", "propertyNames", "dependentRequired", "dependentSchemas", "dependencies",
-        "minProperties", "maxProperties", "unevaluatedProperties", "unevaluatedItems", "uniqueItems",
-        "contains", "minContains", "maxContains", "prefixItems", "const", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
-    }.intersection(schema)
+    # ``pattern`` stays unsupported: evaluating untrusted regular expressions has unbounded runtime.
+    unsupported = UNSUPPORTED_SCHEMA_KEYWORDS.intersection(schema)
     if unsupported:
         return [(location, f"Cannot automatically validate {location}: unsupported schema constraints {', '.join(sorted(unsupported))}")]
     if isinstance(value, str) and re.fullmatch(r"\{\{[A-Za-z_][A-Za-z0-9_]*\}\}", value):
         return []  # the workflow validator verifies provenance and dependency
     if value is None and schema.get("nullable"):
         return []
+    composition = _composition_errors(value, schema, location, depth)
+    if composition is not None:
+        return composition
     kind = schema.get("type")
     types = {"object": dict, "array": list, "string": str, "integer": int, "number": (int, float), "boolean": bool}
     if kind is not None and (not isinstance(kind, str) or kind not in types):
@@ -134,7 +133,12 @@ def _schema_errors(value, schema: dict, location: str, depth: int = 0) -> list[t
     errors = []
     if "enum" in schema and (not isinstance(schema["enum"], list) or value not in schema["enum"]):
         errors.append((location, f"{location} is outside the documented enum"))
+    if "const" in schema and value != schema["const"]:
+        errors.append((location, f"{location} differs from the documented constant"))
     if isinstance(value, dict):
+        for bound, relation in (("minProperties", lambda n, b: n < b), ("maxProperties", lambda n, b: n > b)):
+            if bound in schema and (not isinstance(schema[bound], int) or relation(len(value), schema[bound])):
+                errors.append((location, f"{location} violates {bound}"))
         properties = schema.get("properties") or {}
         required = schema.get("required") or []
         additional = schema.get("additionalProperties", True)
@@ -156,6 +160,10 @@ def _schema_errors(value, schema: dict, location: str, depth: int = 0) -> list[t
         for bound, relation in (("minItems", lambda n, b: n < b), ("maxItems", lambda n, b: n > b)):
             if bound in schema and (not isinstance(schema[bound], int) or relation(len(value), schema[bound])):
                 errors.append((location, f"{location} violates {bound}"))
+        if schema.get("uniqueItems") is True:
+            encoded = [json.dumps(item, sort_keys=True, default=str) for item in value[:1000]]
+            if len(set(encoded)) != len(encoded):
+                errors.append((location, f"{location} violates uniqueItems"))
         items_schema = schema.get("items", {})
         if not isinstance(items_schema, dict):
             return [(location, f"Cannot automatically validate {location}: unsupported array items schema")]
@@ -194,6 +202,63 @@ def _schema_errors(value, schema: dict, location: str, depth: int = 0) -> list[t
             errors.append((location, f"{location} is below the documented minimum"))
         if "maximum" in schema and (not isinstance(schema["maximum"], (int, float)) or value > schema["maximum"]):
             errors.append((location, f"{location} is above the documented maximum"))
+        low, low_exclusive = exclusive_bound(schema, "minimum", "exclusiveMinimum")
+        high, high_exclusive = exclusive_bound(schema, "maximum", "exclusiveMaximum")
+        if low is not None and low_exclusive and value <= low:
+            errors.append((location, f"{location} is not above the documented exclusive minimum"))
+        if high is not None and high_exclusive and value >= high:
+            errors.append((location, f"{location} is not below the documented exclusive maximum"))
+        multiple = schema.get("multipleOf")
+        if multiple is not None:
+            if not isinstance(multiple, (int, float)) or isinstance(multiple, bool) or multiple <= 0:
+                return [(location, f"Cannot automatically validate {location}: malformed multipleOf")]
+            quotient = value / multiple
+            if abs(quotient - round(quotient)) > 1e-9:
+                errors.append((location, f"{location} is not a multiple of {multiple}"))
+    return errors
+
+
+UNSUPPORTED_SCHEMA_KEYWORDS = frozenset({
+    "$ref", "$dynamicRef", "$recursiveRef", "not", "if", "then", "else", "pattern", "patternProperties",
+    "propertyNames", "dependentRequired", "dependentSchemas", "dependencies", "unevaluatedProperties",
+    "unevaluatedItems", "contains", "minContains", "maxContains", "prefixItems",
+})
+
+
+def exclusive_bound(schema: dict, inclusive: str, exclusive: str):
+    """Return ``(bound, is_exclusive)`` for OpenAPI 3.0 boolean and 3.1 numeric exclusive bounds."""
+    flag = schema.get(exclusive)
+    if isinstance(flag, (int, float)) and not isinstance(flag, bool):
+        return flag, True
+    bound = schema.get(inclusive)
+    if isinstance(bound, (int, float)) and not isinstance(bound, bool):
+        return bound, flag is True
+    return None, False
+
+
+def _composition_errors(value, schema: dict, location: str, depth: int):
+    """Evaluate allOf/anyOf/oneOf; ``None`` when the schema has no composition keyword."""
+    keys = [key for key in ("allOf", "anyOf", "oneOf") if key in schema]
+    if not keys:
+        return None
+    base = {key: item for key, item in schema.items() if key not in {"allOf", "anyOf", "oneOf"}}
+    errors = _schema_errors(value, base, location, depth + 1) if base else []
+    for key in keys:
+        branches = schema[key]
+        if not isinstance(branches, list) or not branches or not all(isinstance(b, dict) for b in branches):
+            return [(location, f"Cannot automatically validate {location}: malformed {key}")]
+        results = [_schema_errors(value, branch, location, depth + 1) for branch in branches]
+        unknown = [e for result in results for e in result if e[1].startswith("Cannot automatically validate")]
+        if key == "allOf":
+            errors.extend(e for result in results for e in result)
+            continue
+        valid = sum(not result for result in results)
+        if unknown and not valid:
+            errors.extend(unknown[:1])
+        elif key == "anyOf" and not valid:
+            errors.append((location, f"{location} matches none of the documented alternatives"))
+        elif key == "oneOf" and valid != 1:
+            errors.append((location, f"{location} must match exactly one documented alternative"))
     return errors
 
 
@@ -211,7 +276,54 @@ def _parameter_value(value, schema):
     return value
 
 
-def validate_case(case: dict, endpoint: dict | None, intensity: str, identities: dict[str, bool] | None = None, *, resolved_path_fixtures: set[str] | None = None) -> list[str]:
+NEGATIVE_INTENTS = frozenset({"negative.missing_required", "negative.type_mismatch", "negative.invalid_enum",
+                              "negative.boundary_violation", "security.mass_assignment"})
+
+
+class ValidationContext:
+    """One validation context shared by generation, review, approval, editing and execution.
+
+    It is built from the same session record and specification at every stage, so
+    a case accepted during generation is judged identically at approval unless the
+    context itself (identities, fixtures, plan) changed.
+    """
+
+    def __init__(self, *, endpoints: dict[str, dict], intensity: str = "standard",
+                 identities: dict[str, bool] | None = None, plan: dict | None = None,
+                 declared_fixtures: dict[str, str] | None = None) -> None:
+        self.endpoints = endpoints
+        self.intensity = intensity
+        self.identities = identities
+        self.plan = plan
+        self.declared_fixtures = dict(declared_fixtures or {})
+
+    @classmethod
+    def from_session(cls, session: dict, spec, *, endpoints: dict[str, dict] | None = None) -> ValidationContext:
+        if endpoints is None:
+            from app.parsers import extract_endpoints
+            endpoints = {ep["endpoint_id"]: ep for ep in extract_endpoints(spec.parsed_spec)} \
+                if spec is not None and getattr(spec, "parsed_spec", None) else {}
+        return cls(endpoints=endpoints, intensity=session.get("intensity", "standard"),
+                   identities=identity_availability(session, spec), plan=session.get("plan") or {},
+                   declared_fixtures=session.get("path_fixtures") or {})
+
+    def validate(self, case: dict, *, check_plan: bool = True, resolved_path_fixtures: set[str] | None = None) -> list[str]:
+        errors = validate_case(case, self.endpoints.get(case.get("endpoint_id")), self.intensity, self.identities,
+                               resolved_path_fixtures=resolved_path_fixtures, declared_fixtures=self.declared_fixtures)
+        if check_plan and self.plan is not None and not within_plan(case, self.plan):
+            errors.append("Case is outside the approved plan")
+        return errors
+
+    def fingerprint(self) -> str:
+        """Changes whenever an input that affects validation changes."""
+        material = {"intensity": self.intensity, "identities": self.identities, "plan": self.plan,
+                    "fixtures": sorted(self.declared_fixtures), "endpoints": sorted(self.endpoints)}
+        return hashlib.sha256(json.dumps(material, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def validate_case(case: dict, endpoint: dict | None, intensity: str, identities: dict[str, bool] | None = None, *,
+                  resolved_path_fixtures: set[str] | None = None,
+                  declared_fixtures: dict[str, str] | None = None) -> list[str]:
     errors = []
     violations = []
     request = case.get("request") or {}
@@ -257,7 +369,9 @@ def validate_case(case: dict, endpoint: dict | None, intensity: str, identities:
             is_workflow = bool(actual and re.fullmatch(r"\{\{[A-Za-z_][A-Za-z0-9_]*\}\}", actual) and (case.get("metadata") or {}).get("depends_on"))
             examples = ([str(schema["example"])] if schema.get("example") is not None else []) + [str(value) for value in (schema.get("enum") or [])]
             confirmed = (case.get("metadata") or {}).get("fixture_confirmed") is True
-            if not (is_workflow or name in (resolved_path_fixtures or set()) or confirmed or (actual is not None and actual in examples)):
+            declared = (declared_fixtures or {}).get(name)
+            declared_match = declared is not None and actual is not None and actual == str(declared)
+            if not (is_workflow or declared_match or name in (resolved_path_fixtures or set()) or confirmed or (actual is not None and actual in examples)):
                 errors.append(f"A verified fixture is required for path parameter {name}")
             if actual is not None:
                 violations.extend(_schema_errors(_parameter_value(actual, schema), schema, name))
@@ -276,10 +390,20 @@ def validate_case(case: dict, endpoint: dict | None, intensity: str, identities:
         if authentication_required and identity != "anonymous" and identities is not None and not identities.get(identity):
             errors.append(f"{identity.title()} identity credentials are required")
 
-        expected = (case.get("expected") or {}).get("status_code")
+        expected_data = case.get("expected") or {}
+        expected = expected_data.get("status_code")
+        allowed = expected_data.get("allowed_status_codes") or [expected]
         documented = {str(code).upper() for code in (endpoint.get("responses") or {})}
-        if case.get("category") in {"functional", "edge"} and str(expected) not in documented and f"{str(expected)[:1]}XX" not in documented:
+        undocumented = [code for code in allowed if str(code) not in documented and f"{str(code)[:1]}XX" not in documented]
+        if case.get("category") in {"functional", "edge"} and undocumented:
             errors.append("Expected status is not documented for the operation")
+        intent_value = (case.get("metadata") or {}).get("scenario_intent") or expected_data.get("scenario_intent")
+        if intent_value and isinstance(intent_value, str):
+            success = all(isinstance(code, int) and 200 <= code < 300 for code in allowed)
+            if intent_value.startswith("negative.") and any(isinstance(code, int) and 200 <= code < 300 for code in allowed):
+                errors.append("A negative scenario cannot accept a success status")
+            if intent_value.startswith("positive.") and not success:
+                errors.append("A positive scenario must expect documented success statuses only")
 
         query = request.get("query_params") or {}
         headers_lower = {str(key).casefold(): value for key, value in (request.get("headers") or {}).items()}
@@ -315,10 +439,21 @@ def validate_case(case: dict, endpoint: dict | None, intensity: str, identities:
                 violations.extend(_schema_errors(body, endpoint["request_schema"], "body"))
         if raw_body is not None and case.get("category") not in {"malformed", "security"}:
             violations.append(("body", "Raw request bodies require an explicit negative scenario"))
+        metadata = case.get("metadata") or {}
+        structured_intent = metadata.get("scenario_intent")
+        negative_target = metadata.get("negative_target")
         intent = f"{case.get('title', '')} {case.get('description', '')} {case.get('subcategory', '')}".casefold()
-        negative = case.get("category") in {"malformed", "security"}
+        negative = case.get("category") in {"malformed", "security"} or structured_intent in NEGATIVE_INTENTS
         for field, message in violations:
-            if message.startswith("Cannot automatically validate") or not negative or str(field).casefold() not in intent or len(violations) != 1:
+            if structured_intent in NEGATIVE_INTENTS and negative_target:
+                # Structured intent: exactly one deliberate violation, on the declared input.
+                # Nested targets are named ``parent.child``; the validator reports the leaf name.
+                deliberate = len(violations) == 1 and str(field) in {str(negative_target),
+                                                                       str(negative_target).rsplit(".", 1)[-1]}
+            else:
+                # Historical cases: fall back to matching the field name in the description.
+                deliberate = negative and str(field).casefold() in intent and len(violations) == 1
+            if message.startswith("Cannot automatically validate") or not deliberate:
                 errors.append(message)
     if intensity == "safe" and method not in {"GET", "HEAD", "OPTIONS"}:
         errors.append("Safe intensity permits read-only requests only")
@@ -334,13 +469,16 @@ def validate_case(case: dict, endpoint: dict | None, intensity: str, identities:
     encoded = json.dumps(request, default=str)
     if len(encoded.encode()) > 65536:
         errors.append("Request exceeds the 64 KiB review limit")
-    status = (case.get("expected") or {}).get("status_code")
-    if not isinstance(status, int) or isinstance(status, bool) or not 100 <= status <= 599:
+    expected_data = case.get("expected") or {}
+    statuses = [expected_data.get("status_code")] + list(expected_data.get("allowed_status_codes") or [])
+    if any(not isinstance(status, int) or isinstance(status, bool) or not 100 <= status <= 599 for status in statuses):
         errors.append("Expected HTTP status is invalid")
+    elif len(set(statuses)) > 6:
+        errors.append("A scenario may allow at most six documented status codes")
     numeric_ops = {"eq", "ne", "gt", "gte", "lt", "lte"}
     string_ops = {"eq", "ne", "contains", "startswith", "endswith"}
     type_operators = {
-        "status_code": numeric_ops,
+        "status_code": numeric_ops | {"in"},
         "header": string_ops | {"exists"},
         "json_path": numeric_ops | string_ops | {"exists", "is_array", "is_object", "is_null", "not_null"},
         "schema": {"valid"},
@@ -350,6 +488,12 @@ def validate_case(case: dict, endpoint: dict | None, intensity: str, identities:
         if assertion.get("operator") not in type_operators.get(assertion.get("type"), set()):
             errors.append("Assertion type or operator is unsupported")
     return errors
+
+
+def assertion_definition_errors(assertion: dict) -> list[str]:
+    """Validate one assertion definition with the evaluator's supported grammar."""
+    from app.executor.assertions import definition_problem
+    return [problem] if (problem := definition_problem(assertion)) else []
 
 
 def suite_hash(cases: list[dict]) -> str:
@@ -362,3 +506,34 @@ def suite_hash(cases: list[dict]) -> str:
     relevant.sort(key=lambda item: item["id"])
     encoded = json.dumps(relevant, sort_keys=True, separators=(",", ":"), default=str).encode()
     return hashlib.sha256(encoded).hexdigest()
+
+
+def execution_requirements(cases) -> list[dict]:
+    """Validated execution metadata frozen at approval (no credentials, no runtime values)."""
+    rows = []
+    for case in cases:
+        metadata, expected = case.metadata, case.expected
+        rows.append({
+            "test_case_id": str(case.id), "endpoint_id": case.endpoint_id,
+            "scenario_intent": metadata.scenario_intent or expected.scenario_intent,
+            "coverage_check_ids": list(metadata.coverage_check_ids), "allowed_status_codes": expected.accepted_statuses(),
+            "contract_references": list(expected.response_contract_references),
+            "evidence_requirements": list(metadata.evidence_requirements),
+            "required_fixtures": list(metadata.required_fixtures), "identity_reference": metadata.identity,
+            "depends_on": list(metadata.depends_on), "workflow_id": metadata.workflow_id,
+            "knowledge_references": [source.get("id") for source in metadata.rag_sources if isinstance(source, dict)],
+            "validated_knowledge_references": list((metadata.generation or {}).get("validated_reference_ids") or []),
+            "generation_source": metadata.generated_by,
+        })
+    return rows
+
+
+async def suite_coverage(session_id: str) -> dict:
+    """Check-level coverage for the generated suite, read from persisted generation units."""
+    from app.db.repositories import generation_unit_repository
+    from app.generators.coverage import summarize
+
+    units = await generation_unit_repository.list_for_session(session_id)
+    entries = [entry for unit in units for entry in unit.get("coverage") or []]
+    return {"summary": summarize(entries) if entries else None, "entries": entries,
+            "complete": bool(units) and all("coverage" in unit for unit in units)}

@@ -1,8 +1,12 @@
+from typing import Literal
+
 import structlog
 from bson import ObjectId
+from pydantic import BaseModel, Field
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, status
 
 from app.api.deps import CurrentUserId
+from app.api.ids import parse_object_id
 from app.api.schemas.runs import (
     ResultListResponse,
     ResultResponse,
@@ -229,3 +233,31 @@ async def analyze_run(run_id: str, user_id: CurrentUserId, background_tasks: Bac
     if claimed.modified_count:
         background_tasks.add_task(manual_review, obj_id, user_id)
     return {"message": "Analysis started", "run_id": run_id}
+
+
+class FindingReview(BaseModel):
+    decision: Literal["confirmed", "dismissed", "reopened"]
+    note: str | None = Field(default=None, max_length=2000)
+
+
+@router.post("/{run_id}/findings/{finding_id}/review")
+async def review_finding(run_id: str, finding_id: str, body: FindingReview, user_id: CurrentUserId):
+    """Record an explicit human review decision; automated re-analysis never overwrites it."""
+    from datetime import UTC, datetime
+    from app.db.mongo import get_collection
+
+    obj_id = parse_object_id(run_id, "run")
+    run = await run_repository.get_by_id(obj_id, user_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    reopened = body.decision == "reopened"
+    fields = {"review_state": "unreviewed" if reopened else "reviewed", "reviewer_note": body.note,
+              "reviewed_at": datetime.now(UTC)}
+    if not reopened:
+        fields.update(confirmation_status=body.decision, status=body.decision)
+    updated = await get_collection("assessment_findings").find_one_and_update(
+        {"run_id": str(obj_id), "user_id": str(user_id), "finding_id": finding_id}, {"$set": fields},
+        projection={"_id": 0}, return_document=True)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Finding not found")
+    return updated

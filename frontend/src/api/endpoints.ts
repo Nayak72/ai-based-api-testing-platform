@@ -174,7 +174,7 @@ export interface Result {
   evidence_version: number
   attempt_id: string | null
   duration_ms: number | null
-  attempt_history?: Array<{ id: string; status: string; created_at: string }>
+  attempt_history?: Array<{ id: string; status: string; created_at: string; dispatch_state?: string | null; journaled?: boolean; finalized_at?: string | null }>
   request_sent: null | {
     method: string
     url: string
@@ -282,24 +282,62 @@ export const runsApi = {
   cancel: (runId: string) => api.post<Run>(`/runs/${runId}/cancel`),
   retryFailed: (runId: string) => api.post<Run>(`/runs/${runId}/retry-failed`),
   analyze: (runId: string) => api.post(`/runs/${runId}/analyze`),
+  reviewFinding: (runId: string, findingId: string, decision: 'confirmed' | 'dismissed' | 'reopened', note?: string) =>
+    api.post<Finding>(`/runs/${runId}/findings/${findingId}/review`, { decision, note }),
 }
 
 // Reports
-interface RetrievalActivity {
-  stage: string; endpoint_id?: string; status: string; method: string; duration_ms?: number
+export interface RetrievalActivity {
+  stage: string; endpoint_id?: string; status: string; method: string; duration_ms?: number; purpose?: string
   cache_hit?: boolean | null; sources_queried?: string[]; knowledge_version?: string; warnings?: string[]; warning?: string
-  passages?: Array<{ id: string; text?: string }>
+  passages?: Array<{ id: string; text?: string; excerpt?: string }>; references?: string[]; reused_context?: boolean
+  retrieval_method?: string; fallback_from?: string; fallback_reason?: string; check_id?: string; finding_id?: string
+}
+
+export interface CoverageSummary {
+  evaluated_checks: number; applicable_checks: number; executable_checks: number; blocked_checks: number
+  deterministically_covered_checks: number; ai_enhanced_checks: number; validated_checks: number
+  approved_checks?: number; executed_checks?: number
+  baseline_check_coverage: number | null; overall_generation_coverage: number | null
+  ai_enhancement_coverage: number | null; applicable_check_coverage: number | null
+}
+
+export interface CoverageEntry {
+  check_id: string; endpoint_id: string; category: string; applicability_status: string; prerequisite_status: string
+  reason?: string; state?: string; deterministic_case_ids?: string[]; ai_case_ids?: string[]; validated_case_ids?: string[]
+}
+
+export interface GenerationMetrics extends Partial<CoverageSummary> {
+  strategy?: string; generated_cases?: number; validated_cases?: number | null; rejected_cases?: number | null
+  validation_acceptance_rate?: number | null; duplicate_cases?: number; ai_calls?: number
+  retrieval_operations?: number; retrieval_cache_hits?: number; retrieval_cache_hit_rate?: number | null
+  generation_cache_hits?: number; generation_cache_lookups?: number; generation_cache_hit_rate?: number | null
+  tokens_total?: number | null; prompt_tokens?: number | null; completion_tokens?: number | null
+  timings_ms?: Record<string, number>; baseline_unit_coverage?: number | null; validated_unit_coverage?: number | null
+}
+
+export interface Finding {
+  finding_id: string; endpoint_id: string; confirmation_status?: string; title?: string; confidence_reason?: string
+  finding_type?: string; interpretation?: string; severity?: string; category?: string; recommendation?: string
+  evidence_result_ids?: string[]; supporting_case_ids?: string[]; occurrences?: number; identities?: string[]
+  contract_constraint_reference?: string; observed_mismatch?: string; review_state?: string; requires_review?: boolean
+  rag_sources?: Array<{ id: string; text?: string; method?: string; title?: string; section?: string }>
+  recommendation_detail?: { technical_guidance: string; knowledge_method?: string }
+  knowledge_activity?: RetrievalActivity[]
+  ai_explanation?: { plain_language: string; technical_interpretation?: string; root_cause_hypotheses?: string[]; remediation?: string[]; limitations?: string[]; model?: string; provider?: string; note?: string }
 }
 
 export interface ReportData {
-  generation_metrics?: { validated_cases: number | null; rejected_cases: number | null; baseline_unit_coverage: number | null; validated_unit_coverage: number | null }
+  generation_metrics?: GenerationMetrics
   retrieval_activity?: RetrievalActivity[]
+  check_coverage?: { complete: boolean; summary: CoverageSummary | null; entries: CoverageEntry[] }
+  knowledge_usage?: Record<string, Record<string, number>>
+  correlation?: { findings: number; correlated_findings: number; supporting_records: number }
+  interpretation_summary?: Record<string, number>
+  assessment?: { generation_strategy?: string; knowledge_version?: string; configured_provider?: string; configured_model?: string; [key: string]: any }
   summary: { prepared_cases?: number; dispatched_cases?: number; responses_received?: number; total: number; passed: number; failed: number; errors: number; skipped: number; blocked: number; inconclusive: number; pass_rate: number | null; assertion_pass_rate: number | null; persisted_summary_mismatch: boolean }
   finding_summary: { confirmed: number; suspected: number; inconclusive: number; dismissed: number }
-  findings: Array<{ finding_id: string; endpoint_id: string; confirmation_status?: string; title?: string; confidence_reason?: string
-    finding_type?: string; severity?: string; category?: string; recommendation?: string
-    evidence_result_ids?: string[]; rag_sources?: Array<{ id: string; text?: string }>
-    recommendation_detail?: { technical_guidance: string } }>
+  findings: Finding[]
 }
 
 export const reportsApi = {
@@ -339,6 +377,7 @@ export interface ProviderPreset {
 }
 
 export const providersApi = {
+  effectiveConfig: () => api.get<Record<string, unknown>>('/providers/effective-config'),
   active: () => api.get<{ enabled: boolean; provider: string | null; model: string | null; inference: string | null; key_configured: boolean; fallback_enabled: boolean; fallback_provider: string | null; timeout: number; failure_policy: string; health: string; last_success: string | null }>('/providers/active'),
   testActive: () => api.post<{ ok: boolean; provider: string; model: string; latency_ms?: number; error?: string }>('/providers/active/test'),
   list: () => api.get<ProvidersListResponse>('/providers'),
@@ -421,8 +460,16 @@ export interface Session {
       categories: string[]
       priority: string
       needs_auth: boolean
+      blocked_checks?: number
+      depends_on?: string[]
+      checks?: Array<{ check_id: string; category: string; status: string; reason: string; required_fixtures: string[]; required_identity: string; knowledge_refs?: string[] }>
     }>
+    knowledge?: Record<string, { status: string; method: string; references: Array<{ id: string; title?: string; section?: string; excerpt?: string }> }>
+    estimated_work?: { endpoints: number; estimated_cases: number; blocked_checks: number }
+    planning_metrics?: { planning_ms: number; retrieval_ms: number; retrieval_operations: number; retrieval_cache_hits: number }
   }
+  generation_metrics?: GenerationMetrics | null
+  generation_strategy?: string
   run_id?: string
   error?: string
   created_at: string
@@ -463,6 +510,7 @@ export const sessionsApi = {
     intensity?: 'safe' | 'standard' | 'aggressive'
     owned_host_attestation?: boolean
     agentic?: true
+    path_fixtures?: Record<string, string>
   }) => api.post<{ session_id: string; id: string; status: string }>('/sessions', data),
   list: (params?: { page?: number; page_size?: number }) =>
     api.get<{ sessions: Session[]; total: number; page: number; page_size: number }>('/sessions', { params }),
@@ -470,7 +518,12 @@ export const sessionsApi = {
   aiCalls: (sessionId: string) => api.get<{ calls: AICall[]; total: number; usage: Record<string, number> }>(`/sessions/${sessionId}/ai-calls`, { params: { page_size: 10 } }),
   approvePlan: (sessionId: string, approved: boolean, plan_version: number, modified_plan?: any[]) =>
     api.post(`/sessions/${sessionId}/approve-plan`, { approved, plan_version, modified_plan }),
-  suite: (sessionId: string) => api.get<{ suite_version: number; cases: Array<{ id: string; title: string; category: string; endpoint_id: string; request: any; expected: any; metadata: any; execution_eligible: boolean; validation_errors: string[] }> }>(`/sessions/${sessionId}/suite`),
+  suite: (sessionId: string) => api.get<{
+    suite_version: number
+    cases: Array<{ id: string; title: string; category: string; endpoint_id: string; request: any; expected: any; metadata: any; execution_eligible: boolean; validation_errors: string[]; validation_warnings?: string[]; requires_fixture?: boolean }>
+    coverage?: { summary: CoverageSummary | null; entries: CoverageEntry[]; complete: boolean }
+    generation_metrics?: GenerationMetrics | null
+  }>(`/sessions/${sessionId}/suite`),
   approveSuite: (sessionId: string, suite_version: number, test_case_ids: string[]) =>
     api.post(`/sessions/${sessionId}/approve-suite`, { suite_version, test_case_ids }),
   provideAuth: (sessionId: string, token: string) =>
@@ -483,17 +536,33 @@ export const sessionsApi = {
 
 // Knowledge Base
 export interface KBStatus {
-  owasp_count: number
-  http_kb_count: number
-  spec_chunks_count: number
-  total: number
+  owasp_count: number | null
+  http_kb_count: number | null
+  spec_chunks_count: number | null
+  total: number | null
+  rag_enabled?: boolean
+  embedding_provider?: string
+  embedding_model?: string | null
+  knowledge_version?: string | null
+  indexed_knowledge_version?: string | null
+  index_current?: boolean
+  lexical_fallback_enabled?: boolean
+  collection_errors?: Record<string, string>
+  manifest?: { documents: number; chunks: number; statuses: Record<string, number>; updated_at?: string | null }
+  cache?: { entries: number; hits: number; misses: number; hit_rate: number | null }
+}
+
+export interface KBSearchResponse {
+  query: string; status: string; method: string; knowledge_version?: string | null; cache_hit?: boolean | null
+  duration_ms?: number; warnings?: string[]
+  results: Array<{ id: string; collection: string; text: string; score: number; vector_similarity?: number | null; lexical_score?: number | null; metadata: any }>
 }
 
 export const kbApi = {
   status: () => api.get<KBStatus>('/kb/status'),
   reindex: () => api.post<{ status: string }>('/kb/reindex'),
   search: (q: string, specId?: string, limit?: number) =>
-    api.get<{ results: any[]; query: string }>('/kb/search', { params: { q, spec_id: specId, limit } }),
+    api.get<KBSearchResponse>('/kb/search', { params: { q, spec_id: specId, limit } }),
 }
 
 // Quick Test

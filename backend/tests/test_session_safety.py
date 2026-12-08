@@ -134,6 +134,7 @@ async def test_deterministic_generation_does_not_call_ai(monkeypatch):
     }})))
     generator = generation.GenerationOrchestrator()
     generator.generators["functional"].generate_for_endpoint = AsyncMock(side_effect=AssertionError("AI must not be called"))
+    generator.enhancer.enhance = AsyncMock(side_effect=AssertionError("AI must not be called"))
     messages = []
     async def progress(category, status, message, metrics):
         messages.append(message)
@@ -153,19 +154,23 @@ async def test_ai_failure_does_not_report_successful_generation(monkeypatch):
     from app.config import Settings
     import app.generators.orchestrator as generation
 
-    settings = Settings(_env_file=None, ai_enabled=False, rag_enabled=False)
+    settings = Settings(_env_file=None, ai_enabled=False, rag_enabled=False, ai_generation_strategy="comprehensive")
     settings.ai_enabled = True
     monkeypatch.setattr(generation, "get_settings", lambda: settings)
-    monkeypatch.setattr(spec_repository, "get_by_id", AsyncMock(return_value=SimpleNamespace(parsed_spec={"paths": {
-        "/users": {"get": {"responses": {"200": {"description": "OK"}}}}
-    }})))
+    monkeypatch.setattr(spec_repository, "get_by_id", AsyncMock(return_value=SimpleNamespace(parsed_spec={"paths": {"/items": {"get": {
+        "parameters": [{"name": "limit", "in": "query", "required": True,
+                        "schema": {"type": "integer", "minimum": 1, "maximum": 100}}],
+        "responses": {"200": {"description": "OK"}, "400": {"description": "Invalid"}}}}}})))
     generator = generation.GenerationOrchestrator()
-    generator.generators["functional"].generate_for_endpoint = AsyncMock(side_effect=ProviderError(ProviderName.NVIDIA_NIM, "timeout", "unavailable"))
+    generator.enhancer.enhance = AsyncMock(side_effect=ProviderError(ProviderName.NVIDIA_NIM, "timeout", "unavailable"))
     try:
-        outcome = await generator.generate_for_spec(str(ObjectId()), str(ObjectId()), ["functional"], dry_run=True)
+        outcome = await generator.generate_for_spec(str(ObjectId()), str(ObjectId()), ["functional", "malformed"], dry_run=True)
     finally:
         await generator.close()
-    assert outcome["failed"] == 1 and outcome["done"] == 0
+    # A failed enhancement is reported as degraded; it never marks the validated baseline unusable,
+    # and it is never reported as a successful AI generation.
+    generator.enhancer.enhance.assert_awaited()
+    assert outcome["degraded"] == 1 and outcome["failed"] == 0 and outcome["metrics"]["ai_calls"] == 0
     assert "deterministic cases retained" in outcome["errors"][0]
 
 
@@ -197,7 +202,8 @@ async def test_disabled_provider_endpoint_requires_auth_and_does_not_probe(monke
 def test_invalid_assertions_and_truncated_responses_are_inconclusive():
     invalid = Assertion(type="json_path", path="$.items[", operator="eq", value=1)
     result = evaluate_assertions([invalid], 200, {}, '{"items": [1]}')
-    assert result[0].outcome == "not_evaluable"
+    # A malformed JSONPath is a test-definition defect, never a target failure.
+    assert result[0].outcome == "invalid_definition" and result[0].result is False
 
 
 @pytest.mark.asyncio

@@ -76,7 +76,8 @@ test('inspect prepared and planned evidence, visit attempt history, and download
     await page.getByRole('button', { name: 'Overview', exact: true }).last().click()
     await page.getByText('Missing fixture').waitFor()
     await page.goto(base + '/reports/run')
-    await page.getByText('triage · fixture · disabled').waitFor()
+    // V2.2 labels the recorded method; a disabled activity is shown as no retrieval.
+    await page.getByText('triage · fixture · No retrieval · disabled').waitFor()
     const download = page.waitForEvent('download')
     await page.getByRole('button', { name: 'Download JSON' }).click()
     assert.equal((await download).suggestedFilename(), 'report_v2.json')

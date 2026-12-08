@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import structlog
 from functools import lru_cache
+
+import structlog
 
 from app.rag.embeddings import Embedder
 from app.rag.store import RetrievedChunk, VectorStore

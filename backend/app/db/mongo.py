@@ -100,6 +100,14 @@ async def create_indexes() -> None:
         unique=True,
     )
 
+    # V2.2 generation cache: owner-scoped validated templates with expiry.
+    await db.generation_cache_v2.create_index([("key", 1), ("owner", 1)], unique=True)
+    await db.generation_cache_v2.create_index("expires_at", expireAfterSeconds=0)
+
+    # Correlated findings: lookups by stable finding identifier and owner.
+    await db.assessment_findings.create_index([("run_id", 1), ("user_id", 1), ("finding_id", 1)])
+    await db.assessment_findings.create_index([("session_id", 1), ("confirmation_status", 1)])
+
     await db.generation_units.create_index(
         [("session_id", 1), ("endpoint_id", 1), ("category", 1), ("subcategory", 1)], unique=True
     )

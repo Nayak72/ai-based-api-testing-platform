@@ -1,0 +1,21 @@
+{
+  "description": "Reviewed ground truth for the in-process ContractShop fixture. Never supplied to generation or triage. Each defect lists the interpretations that count as a correct detection and the observed-mismatch prefix that identifies it.",
+  "fixtures": {"productId": "p-1", "orderId": "o-1"},
+  "defects": [
+    {"id": "GT-1", "endpoint_id": "get_products_{productId}", "kind": "functional", "level": "confirmed",
+     "accepted_interpretations": ["confirmed_contract_violation"], "mismatch_prefix": "type:price",
+     "description": "price is returned as a string; the contract documents a number"},
+    {"id": "GT-2", "endpoint_id": "get_products_{productId}", "kind": "functional", "level": "confirmed",
+     "accepted_interpretations": ["confirmed_contract_violation"], "mismatch_prefix": "missing_header:x-request-id",
+     "description": "the documented required X-Request-Id response header is absent"},
+    {"id": "GT-3", "endpoint_id": "get_products", "kind": "functional", "level": "suspected",
+     "accepted_interpretations": ["suspected_defect"], "mismatch_prefix": "accepted_invalid_input",
+     "description": "limit outside the documented 1..50 range is accepted"},
+    {"id": "GT-4", "endpoint_id": "get_orders_{orderId}", "kind": "functional", "level": "confirmed",
+     "accepted_interpretations": ["confirmed_contract_violation"], "mismatch_prefix": "constraint:state:enum",
+     "description": "order state 'shipped' is outside the documented enum"},
+    {"id": "GT-5", "endpoint_id": "post_orders", "kind": "functional", "level": "suspected",
+     "accepted_interpretations": ["suspected_defect"], "mismatch_prefix": "status:500",
+     "description": "a wrong-type quantity causes an undocumented 500 instead of 422"}
+  ]
+}

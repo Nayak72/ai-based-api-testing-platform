@@ -1,4 +1,15 @@
-"""Classify persisted observations and look up review guidance without contacting a target."""
+"""Classify persisted observations and attach knowledge-grounded review guidance.
+
+Guidance sources, recorded per finding with their method:
+
+* ``contract_lookup``   – the normalized contract constraint the observation refers to;
+* ``vector_retrieval`` / ``lexical_retrieval`` – passages from the central RAG service
+  (``hybrid`` ranking is reported as vector retrieval with lexical re-ranking);
+* ``section_lookup``    – the bundled ``review_guidance.md`` section, used as a cheap
+  deterministic fallback when semantic retrieval is unavailable or finds nothing.
+
+Knowledge is supporting context for remediation; it is never evidence that a defect exists.
+"""
 
 from __future__ import annotations
 
@@ -7,12 +18,13 @@ from importlib.resources import files
 from time import perf_counter
 
 from bson import ObjectId
-from pymongo.errors import DuplicateKeyError
 
 from app.analyzer.findings import classify_results
 from app.config import get_settings
 from app.db.mongo import get_collection
 from app.db.repositories import result_repository, run_repository
+
+_METHOD_LABELS = {"hybrid": "vector_retrieval", "vector": "vector_retrieval", "lexical": "lexical_retrieval"}
 
 
 def review_guidance(finding, enabled):
@@ -40,7 +52,8 @@ def review_guidance(finding, enabled):
                 title, _, passage = section.partition("\n")
                 if title.strip() != kind:
                     continue
-                source = {"id": f"{resource.name}#{kind}@{version[:12]}", "text": passage.strip()}
+                source = {"id": f"{resource.name}#{kind}@{version[:12]}", "text": passage.strip(),
+                          "method": "section_lookup"}
                 activity.update(status="references_validated", references=[source["id"]])
                 finding["rag_sources"] = [source]
                 break
@@ -50,6 +63,37 @@ def review_guidance(finding, enabled):
     return activity
 
 
+def remediation_query(finding: dict) -> str:
+    """A sanitized, structured query: no request values, bodies, identities or URLs."""
+    mismatch = str(finding.get("observed_mismatch") or "").split(":")[0].replace("_", " ")
+    status = (finding.get("observed_behaviour") or {}).get("http_status")
+    intents = " ".join(str(i).split(".")[-1].replace("_", " ") for i in finding.get("scenario_intents") or [])
+    return (f"{finding.get('interpretation', '').replace('_', ' ')} {finding.get('finding_type', '').replace('_', ' ')} "
+            f"{mismatch} HTTP {status or ''} {intents} remediation expected behaviour").strip()
+
+
+async def semantic_guidance(finding: dict, service, cache: dict) -> dict | None:
+    """Central RAG retrieval for one observation; ``None`` when it should fall back."""
+    query = remediation_query(finding)
+    if query in cache:
+        outcome = cache[query]
+        reused = True
+    else:
+        outcome = await service.retrieve(query, purpose="remediation", top_k=3)
+        cache[query] = outcome
+        reused = False
+    if outcome.status != "retrieved":
+        return {"activity": outcome.activity(stage="triage", include_passages=False, finding_id=finding["finding_id"],
+                                             method_label=outcome.method), "sources": []}
+    sources = [{**chunk.reference(500), "text": chunk.text.split("\n\n", 1)[-1][:800],
+                "method": _METHOD_LABELS.get(outcome.method, outcome.method)} for chunk in outcome.chunks]
+    activity = outcome.activity(stage="triage", include_passages=False, finding_id=finding["finding_id"])
+    activity.update(method=_METHOD_LABELS.get(outcome.method, outcome.method), retrieval_method=outcome.method,
+                    references=[source["id"] for source in sources], reused_context=reused,
+                    cache_hit=True if reused else outcome.cache_hit)
+    return {"activity": activity, "sources": sources}
+
+
 async def review_run(run_id, user_id):
     run = await run_repository.get_by_id(ObjectId(run_id), ObjectId(user_id))
     if not run:
@@ -57,49 +101,78 @@ async def review_run(run_id, user_id):
     results = await result_repository.all_by_run(run.id)
     observations = classify_results(results, user_id=str(user_id), session_id=run.config.session_id, run_id=str(run.id))
     collection = get_collection("assessment_findings")
-    enabled = get_settings().rag_enabled
-    guidance = {}
+    settings = get_settings()
+    enabled = settings.rag_enabled
+    service = None
+    if enabled:
+        from app.rag.service import get_rag_service
+        service = get_rag_service()
+    section_cache: dict[str, tuple] = {}
+    retrieval_cache: dict = {}
     for observation in observations:
-        kind = observation["finding_type"]
-        if kind in guidance:
-            start = perf_counter()
-            previous, sources = guidance[kind]
-            observation["rag_sources"] = sources
-            activity = {
-                **previous,
-                "cache_hit": True,
-                "sources_queried": [],
-                "duration_ms": (perf_counter() - start) * 1000,
-            }
+        activities = []
+        if observation["interpretation"] == "confirmed_contract_violation":
+            activities.append({"stage": "triage", "method": "contract_lookup", "purpose": "contract_interpretation",
+                               "status": "references_validated", "references": [observation["contract_constraint_reference"]],
+                               "cache_hit": None, "duration_ms": 0.0})
+        semantic = await semantic_guidance(observation, service, retrieval_cache) if service is not None else None
+        if semantic and semantic["sources"]:
+            observation["rag_sources"] = semantic["sources"]
+            activity = semantic["activity"]
         else:
-            activity = review_guidance(observation, enabled)
-            if enabled and activity["status"] == "references_validated":
-                activity["cache_hit"] = False
-                guidance[kind] = (activity, observation["rag_sources"])
+            # Deterministic fallback: never presented as semantic retrieval.
+            kind = observation["finding_type"]
+            if kind in section_cache:
+                previous, sources = section_cache[kind]
+                observation["rag_sources"] = sources
+                activity = {**previous, "cache_hit": True, "sources_queried": [], "duration_ms": 0.0}
+            else:
+                activity = review_guidance(observation, enabled)
+                if enabled and activity["status"] == "references_validated":
+                    activity["cache_hit"] = False
+                    section_cache[kind] = (activity, observation["rag_sources"])
+            if semantic:
+                activity["fallback_from"] = semantic["activity"].get("retrieval_method") or semantic["activity"].get("method")
+                activity["fallback_reason"] = semantic["activity"].get("status")
+        activities.append(activity)
         observation["retrieval_activity"] = activity
-        refs = activity["references"]
+        observation["knowledge_activity"] = activities
+        refs = activity.get("references") or []
         observation["recommendation_detail"] = {
             "recommendation_id": "rec-" + observation["finding_id"],
             "related_finding_ids": [observation["finding_id"]],
             "summary": observation["recommendation"],
-            "technical_guidance": observation["rag_sources"][0]["text"] if refs else observation["remediation"],
-            "applicability": observation["finding_type"],
+            "technical_guidance": observation["rag_sources"][0]["text"] if refs and observation["rag_sources"] else observation["remediation"],
+            "applicability": observation["interpretation"],
             "priority": "review",
             "supporting_reference_ids": refs,
-            "limitations": observation["confidence_reason"],
+            "knowledge_method": activity.get("method"),
+            "limitations": "Retrieved knowledge supports remediation guidance; it is not evidence of a defect. "
+                           + observation["confidence_reason"],
         }
-        key = {"run_id": str(run.id), "user_id": str(user_id), "result_id": observation["result_id"]}
-        # The review state is part of the write filter so re-analysis cannot race a reviewer.
-        editable = {**key, "confirmation_status": {"$nin": ["confirmed", "dismissed"]}}
-        fields = {k: v for k, v in observation.items() if k != "created_at"}
-        if await collection.find_one(key, {"_id": 1}):
-            await collection.update_one(editable, {"$set": fields})
-        else:
-            try:
-                await collection.update_one(key, {"$setOnInsert": observation}, upsert=True)
-            except DuplicateKeyError:
-                pass
+        await _persist(collection, run, user_id, observation)
+    if settings.ai_enabled and settings.ai_triage_enabled and run.config.session_id:
+        from app.analyzer.explanations import explain_findings
+        await explain_findings(run, user_id, collection, service)
     return await collection.find({"run_id": str(run.id), "user_id": str(user_id)}, {"_id": 0}).to_list(length=10000)
+
+
+async def _persist(collection, run, user_id, observation: dict) -> None:
+    """Upsert by stable finding ID without overwriting reviewer decisions."""
+    key = {"run_id": str(run.id), "user_id": str(user_id), "finding_id": observation["finding_id"]}
+    editable = {**key, "$or": [{"review_state": "unreviewed"},
+                               {"review_state": {"$exists": False}, "confirmation_status": {"$nin": ["confirmed", "dismissed"]}}]}
+    fields = {k: v for k, v in observation.items() if k not in {"created_at", "evidence_result_ids", "supporting_case_ids"}}
+    existing = await collection.find_one(key, {"_id": 1})
+    if existing:
+        await collection.update_one(editable, {"$set": fields, "$addToSet": {
+            "evidence_result_ids": {"$each": observation["evidence_result_ids"]},
+            "supporting_case_ids": {"$each": observation["supporting_case_ids"]}}})
+        # Reviewed findings still accumulate new supporting evidence, never a new verdict.
+        await collection.update_one({**key, "review_state": "reviewed"}, {"$addToSet": {
+            "evidence_result_ids": {"$each": observation["evidence_result_ids"]}}})
+    else:
+        await collection.update_one(key, {"$setOnInsert": observation}, upsert=True)
 
 
 async def manual_review(run_id, user_id):

@@ -31,11 +31,14 @@ def test_explicit_empty_schema_is_evaluated():
     assert len(result) == 1 and result[0].outcome == "passed"
 
 
-@pytest.mark.parametrize("operator,value", [("gt", 1), ("matches", "[")])
-def test_jsonpath_comparison_errors_are_not_api_failures(operator, value):
+# An unsupported operator is a broken test definition (V2.2: ``invalid_definition``); a
+# comparison that cannot be applied to the received value is ``not_evaluable``. Neither
+# is an API failure.
+@pytest.mark.parametrize("operator,value,outcome", [("gt", 1, "not_evaluable"), ("matches", "[", "invalid_definition")])
+def test_jsonpath_comparison_errors_are_not_api_failures(operator, value, outcome):
     assertion = Assertion(type="json_path", path="$.item", operator=operator, value=value)
     result = evaluate_assertions([assertion], 200, {}, '{"item": "text"}')
-    assert result[0].outcome == "not_evaluable"
+    assert result[0].outcome == outcome and result[0].result is False
 
 
 @pytest.mark.parametrize("schema", [
@@ -50,4 +53,5 @@ def test_unbounded_schema_regex_is_not_evaluated(schema):
 def test_regex_assertions_are_not_evaluable():
     assertion = Assertion(type="header", path="X-Value", operator="matches", value="(a+)+$")
     result = evaluate_assertions([assertion], 200, {"X-Value": "a" * 100}, None)
-    assert result[0].outcome == "not_evaluable"
+    # Regex operators are unsupported definitions and are never executed.
+    assert result[0].outcome == "invalid_definition" and result[0].result is False

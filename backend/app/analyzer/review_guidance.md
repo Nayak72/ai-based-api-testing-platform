@@ -14,3 +14,6 @@ Compare the intended operation, fixtures and expected response with the applicab
 
 ## security_finding
 Ask the control owner to review the recorded operation, approved identity and expected policy. An unexpected status or failed assertion alone leaves the control outcome inconclusive.
+
+## specification_drift
+The service returned a status or behavior that the published contract does not document for this operation. Confirm which revision of the specification the deployment implements, then either document the behavior or change the implementation. Drift is a contract-alignment issue; it does not by itself establish incorrect business behavior.

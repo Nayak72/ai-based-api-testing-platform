@@ -36,6 +36,14 @@ async def active_provider(user_id: CurrentUserId):
             "failure_policy": settings.ai_failure_policy, **_last_test}
 
 
+@router.get("/effective-config")
+async def effective_config(user_id: CurrentUserId):
+    """Read-only, secret-free effective configuration from backend/.env (the UI cannot override it)."""
+    from app.config import get_settings
+
+    return {"source": "environment", "editable": False, **get_settings().effective_configuration()}
+
+
 @router.post("/active/test")
 async def test_active_provider(user_id: CurrentUserId):
     from app.ai.orchestrator import create_orchestrator

@@ -1,9 +1,25 @@
+"""Test generation orchestration.
+
+Default (``AI_GENERATION_STRATEGY=gap_based``) is endpoint-centric:
+
+1. evaluate the deterministic check catalogue for the endpoint;
+2. generate and validate a contract-derived baseline and persist it;
+3. compute the check-level coverage matrix and the open, executable gaps;
+4. only if gaps remain (and AI is enabled), retrieve compact knowledge once,
+   consult the validated-template cache, and otherwise make at most
+   ``AI_MAX_CALLS_PER_ENDPOINT`` bounded structured requests;
+5. validate, de-duplicate and persist additional cases and update coverage.
+
+``legacy_category`` keeps the pre-V2.2 per-category behaviour for benchmarks.
+"""
 from __future__ import annotations
 
 import asyncio
-from time import perf_counter
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from time import perf_counter
 
 import structlog
 from bson import ObjectId
@@ -12,19 +28,82 @@ from app.ai import create_orchestrator
 from app.ai.providers.base import ProviderError
 from app.config import get_settings
 from app.db.repositories import generation_unit_repository
-from app.generators.policy import summarize_units
-from app.generators.functional import EdgeGenerator, FunctionalGenerator, MalformedGenerator, SecurityGenerator
+from app.generators.cache import GenerationCache, cache_key_fields
+from app.generators.coverage import build_matrix, coverage_gaps
 from app.generators.deterministic import DeterministicGenerator
+from app.generators.enhancer import PROMPT_VERSION, EndpointEnhancer
+from app.generators.functional import EdgeGenerator, FunctionalGenerator, MalformedGenerator, SecurityGenerator
+from app.generators.policy import summarize_units
 from app.parsers import extract_endpoints
 
 logger = structlog.get_logger()
+ENDPOINT_UNIT = "endpoint"
+TIMING_KEYS = ("specification_normalization_ms", "context_building_ms", "embedding_initialization_ms", "retrieval_ms",
+               "planning_ms", "deterministic_generation_ms", "baseline_validation_ms", "coverage_gap_analysis_ms",
+               "ai_queue_wait_ms", "ai_inference_ms", "final_validation_ms", "database_write_ms", "total_generation_ms")
+
+
+class Timings:
+    """Cumulative stage timings. Concurrent units add up, so stage sums can exceed wall time."""
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = enabled
+        self.values: dict[str, float] = defaultdict(float)
+
+    @contextmanager
+    def measure(self, name: str):
+        started = perf_counter()
+        try:
+            yield
+        finally:
+            if self.enabled:
+                self.values[name] += (perf_counter() - started) * 1000
+
+    def add(self, name: str, value_ms: float | None) -> None:
+        if self.enabled and value_ms is not None:
+            self.values[name] += value_ms
+
+    def as_dict(self) -> dict:
+        return {key: round(self.values[key], 3) for key in TIMING_KEYS if key in self.values}
+
+
+def _case_data(case) -> dict:
+    data = case.model_dump()
+    data["id"] = str(getattr(case, "id", None) or "generation-preview")
+    return data
+
+
+def _reasons(reasons: dict) -> list[dict]:
+    return [{"fingerprint": key, "errors": value[:5]} for key, value in list(reasons.items())[:50]]
+
+
+async def _race_cancel(coroutine, cancel_token):
+    """Await ``coroutine`` unless the session is cancelled first."""
+    task = asyncio.ensure_future(coroutine)
+    if cancel_token is None:
+        return await task
+    waiter = asyncio.ensure_future(cancel_token.wait())
+    try:
+        done, _ = await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        if waiter in done:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise asyncio.CancelledError
+        return task.result()
+    finally:
+        for item in (task, waiter):
+            if not item.done():
+                item.cancel()
+        await asyncio.gather(task, waiter, return_exceptions=True)
 
 
 class GenerationOrchestrator:
-    def __init__(self, primary_provider: str | None = None, model: str | None = None, api_key: str | None = None, *, session_id: str | None = None):
+    def __init__(self, primary_provider: str | None = None, model: str | None = None, api_key: str | None = None, *,
+                 session_id: str | None = None, rag_service=None, generation_cache: GenerationCache | None = None):
         self.model = model
         self.settings = get_settings()
         self.ai_orchestrator = create_orchestrator(primary_provider=primary_provider, model=model, api_key=api_key, session_id=session_id)
+        # Category generators are used only by the ``legacy_category`` benchmark strategy.
         self.generators = {
             "functional": FunctionalGenerator(self.ai_orchestrator),
             "edge": EdgeGenerator(self.ai_orchestrator),
@@ -32,8 +111,587 @@ class GenerationOrchestrator:
             "security": SecurityGenerator(self.ai_orchestrator),
         }
         self.deterministic = DeterministicGenerator()
+        self.enhancer = EndpointEnhancer(self.ai_orchestrator)
+        self._rag = rag_service
+        self.cache = generation_cache or GenerationCache(ttl_seconds=self.settings.generation_cache_ttl_seconds,
+                                                         enabled=getattr(self.settings, "generation_cache_enabled", True))
+        self.timings = Timings(getattr(self.settings, "pipeline_timing_enabled", True))
+        self.counters: Counter = Counter()
+
+    @property
+    def rag(self):
+        if self._rag is None:
+            from app.rag.service import get_rag_service
+            self._rag = get_rag_service()
+        return self._rag
+
+    @property
+    def strategy(self) -> str:
+        return getattr(self.settings, "ai_generation_strategy", "gap_based")
 
     async def generate_for_spec(
+        self,
+        spec_id: str,
+        user_id: str,
+        categories: list[str],
+        prompt_version: str = "v2",
+        dry_run: bool = False,
+        model: str | None = None,
+        progress_callback: Callable[..., Awaitable[None]] | None = None,
+        plan: dict | None = None,
+        session_id: str | None = None,
+        only_failed: bool = False,
+        cancel_token=None,
+        context=None,
+        force_regenerate: bool = False,
+    ) -> dict:
+        if self.strategy == "legacy_category":
+            return await self._generate_legacy(spec_id, user_id, categories, prompt_version=prompt_version,
+                                               dry_run=dry_run, model=model, progress_callback=progress_callback,
+                                               plan=plan, session_id=session_id, only_failed=only_failed,
+                                               cancel_token=cancel_token)
+        from app.assessment.context import build_assessment_context
+        from app.db.repositories import spec_repository
+
+        wall = perf_counter()
+        spec_obj_id = ObjectId(spec_id)
+        with self.timings.measure("specification_normalization_ms"):
+            spec = await spec_repository.get_by_id(spec_obj_id, ObjectId(user_id))
+            if not spec or not spec.parsed_spec:
+                raise ValueError("Spec not found or not parsed")
+        knowledge_version = None
+        if self.settings.rag_enabled and self.settings.ai_enabled and self.strategy != "deterministic_only":
+            try:
+                knowledge_version = await self.rag.knowledge_version()
+            except Exception as exc:
+                logger.warning("Knowledge version unavailable", error_type=type(exc).__name__)
+        with self.timings.measure("context_building_ms"):
+            if context is None:
+                session_doc = None
+                if session_id and not dry_run:
+                    from app.db.mongo import get_collection
+                    session_doc = await get_collection("sessions").find_one({"_id": ObjectId(session_id)})
+                context = build_assessment_context(session_doc, spec, user_id=str(user_id), plan=plan,
+                                                   categories=categories, knowledge_version=knowledge_version,
+                                                   settings=self.settings)
+        validation = context.validation_context()
+        endpoints = context.normalized_endpoints
+        scope = [endpoint_id for endpoint_id in context.approved_scope if endpoint_id in endpoints]
+        if not scope:
+            raise ValueError("Approved plan contains no supported generation units")
+
+        total = len(scope)
+        progress = {"done": 0, "failed": 0, "degraded": 0}
+        errors: list[str] = []
+        records: list[dict] = []
+        progress_lock = asyncio.Lock()
+        concurrency = self.settings.generation_concurrency
+        if self._mode(session_id) == "online":
+            concurrency = min(concurrency, self.settings.online_max_concurrency)
+        semaphore = asyncio.Semaphore(max(1, concurrency))
+
+        async def report(category: str, status: str, message: str, metrics: dict | None = None) -> None:
+            if progress_callback:
+                await progress_callback(category, status, message, metrics or {})
+
+        async def run_unit(endpoint_id: str) -> None:
+            record = await self._endpoint_unit(
+                endpoint=endpoints[endpoint_id], context=context, validation=validation, spec_obj_id=spec_obj_id,
+                session_id=session_id, user_id=str(user_id), dry_run=dry_run, only_failed=only_failed,
+                cancel_token=cancel_token, semaphore=semaphore, report=report, force_regenerate=force_regenerate,
+                knowledge_version=knowledge_version)
+            async with progress_lock:
+                records.append(record)
+                progress["done"] += 1
+                if record.get("status") == "failed":
+                    progress["failed"] += 1
+                if record.get("status") == "degraded":
+                    progress["degraded"] += 1
+                if record.get("error"):
+                    errors.append(f"{endpoint_id}: {record['error']}")
+                await report(ENDPOINT_UNIT, "progress", f"Generation progress {progress['done']}/{total}",
+                             {"done": progress["done"], "failed": progress["failed"], "total": total})
+
+        results = await asyncio.gather(*(run_unit(endpoint_id) for endpoint_id in scope), return_exceptions=True)
+        if any(isinstance(result, asyncio.CancelledError) for result in results):
+            raise asyncio.CancelledError
+        unexpected = next((result for result in results if isinstance(result, BaseException)), None)
+        if unexpected:
+            raise unexpected
+
+        if session_id and not dry_run and context.resource_relationships:
+            try:
+                await self._build_workflows(context=context, validation=validation, spec_obj_id=spec_obj_id,
+                                            session_id=session_id, report=report)
+            except Exception as exc:
+                errors.append(f"workflows: {type(exc).__name__}")
+                logger.warning("Workflow construction failed", error_type=type(exc).__name__)
+
+        self.timings.add("total_generation_ms", (perf_counter() - wall) * 1000)
+        if self._rag is not None and self.counters["retrieval_operations"]:
+            self.timings.add("embedding_initialization_ms", getattr(self._rag, "embedding_initialization_ms", None))
+        if session_id and not dry_run:
+            persisted = await generation_unit_repository.list_for_session(session_id)
+            units = [unit for unit in persisted if unit.get("category") == ENDPOINT_UNIT]
+        else:
+            units = records
+        summary = summarize_units(units)
+        token_values = [unit.get("tokens") for unit in units if unit.get("ai_calls")]
+        return {
+            **summary,
+            "degraded": sum(unit.get("status") == "degraded" for unit in units),
+            "tokens": None if any(value is None for value in token_values) else sum(token_values),
+            "unknown_token_units": sum(value is None for value in token_values),
+            "errors": errors, "root_cause": errors[0] if errors else None,
+            "strategy": self.strategy, "metrics": self.metrics(units),
+        }
+
+    def metrics(self, units: list[dict]) -> dict:
+        """Metrics recomputed from unit records (never accumulated across retries)."""
+        from app.generators.coverage import summarize
+        entries = [entry for unit in units for entry in unit.get("coverage") or []]
+        accepted: set = set()
+        rejected: set = set()
+        for unit in units:
+            accepted |= set((unit.get("validation") or {}).get("accepted", []))
+            rejected |= set((unit.get("validation") or {}).get("rejected", []))
+        rejected -= accepted
+        counters: Counter = Counter()
+        for unit in units:
+            counters.update({key: unit.get(key) or 0 for key in (
+                "ai_calls", "generated_cases", "duplicate_cases", "retrieval_operations", "retrieval_cache_hits",
+                "generation_cache_hits", "generation_cache_lookups")})
+        lookups = counters["generation_cache_lookups"]
+        timings: dict[str, float] = defaultdict(float)
+        for unit in units:
+            for key, value in (unit.get("timings") or {}).items():
+                timings[key] += value
+        for key, value in self.timings.as_dict().items():
+            if key in {"specification_normalization_ms", "context_building_ms", "total_generation_ms",
+                       "embedding_initialization_ms"}:
+                timings[key] = value
+        token_values = [unit.get("tokens") for unit in units if unit.get("ai_calls")]
+        prompt_tokens = [unit.get("prompt_tokens") for unit in units if unit.get("ai_calls")]
+        completion_tokens = [unit.get("completion_tokens") for unit in units if unit.get("ai_calls")]
+        retrievals = counters["retrieval_operations"]
+        return {
+            **summarize(entries), "strategy": self.strategy, "generation_units": len(units),
+            "generated_cases": counters["generated_cases"], "validated_cases": len(accepted),
+            "rejected_cases": len(rejected),
+            "validation_acceptance_rate": round(100 * len(accepted) / (len(accepted) + len(rejected)), 2)
+            if (accepted or rejected) else None,
+            "duplicate_cases": counters["duplicate_cases"], "ai_calls": counters["ai_calls"],
+            "retrieval_operations": retrievals, "retrieval_cache_hits": counters["retrieval_cache_hits"],
+            "retrieval_cache_hit_rate": round(counters["retrieval_cache_hits"] / retrievals, 4) if retrievals else None,
+            "generation_cache_hits": counters["generation_cache_hits"], "generation_cache_lookups": lookups,
+            "generation_cache_hit_rate": round(counters["generation_cache_hits"] / lookups, 4) if lookups else None,
+            "tokens_total": None if any(v is None for v in token_values) else sum(token_values),
+            "prompt_tokens": None if not prompt_tokens or any(v is None for v in prompt_tokens) else sum(prompt_tokens),
+            "completion_tokens": None if not completion_tokens or any(v is None for v in completion_tokens)
+            else sum(completion_tokens),
+            "timings_ms": {key: round(value, 3) for key, value in timings.items()},
+        }
+
+    async def _endpoint_unit(self, *, endpoint, context, validation, spec_obj_id, session_id, user_id, dry_run,
+                             only_failed, cancel_token, semaphore, report, force_regenerate, knowledge_version) -> dict:
+        from app.db.repositories import test_case_repository
+
+        endpoint_id = endpoint["endpoint_id"]
+        unit = None
+        if session_id and not dry_run:
+            unit = await generation_unit_repository.ensure(session_id=session_id, spec_id=spec_obj_id,
+                                                           endpoint_id=endpoint_id, category=ENDPOINT_UNIT,
+                                                           subcategory="all")
+            if unit.get("status") == "done" and not only_failed:
+                await report(ENDPOINT_UNIT, "progress", f"Skipped completed unit {endpoint_id}")
+                return unit
+            if only_failed and unit.get("status") not in {"failed", "pending", "degraded", "running"}:
+                return unit
+        if cancel_token and await cancel_token.cancelled():
+            if unit:
+                await generation_unit_repository.finish(unit["_id"], status="cancelled", error="Session cancelled")
+            raise asyncio.CancelledError
+        unit_id = str(unit["_id"]) if unit else None
+        timings = Timings(self.timings.enabled)
+        record: dict = {"endpoint_id": endpoint_id, "category": ENDPOINT_UNIT, "status": "running", "ai_calls": 0,
+                        "tokens": 0, "prompt_tokens": None, "completion_tokens": None, "generated_cases": 0,
+                        "duplicate_cases": 0, "retrieval_operations": 0, "retrieval_cache_hits": 0,
+                        "generation_cache_hits": 0, "generation_cache_lookups": 0, "error": None, "error_code": None,
+                        "strategy": self.strategy}
+        queued = perf_counter()
+        async with semaphore:
+            timings.add("ai_queue_wait_ms", (perf_counter() - queued) * 1000)
+            if unit:
+                await generation_unit_repository.start(unit["_id"])
+            checks = context.checks_for(endpoint_id)
+            with timings.measure("deterministic_generation_ms"):
+                deterministic = self.deterministic.generate_for_checks(spec_id=spec_obj_id, endpoint=endpoint,
+                                                                       checks=checks, fixtures=context.declared_fixtures)
+            baseline = deterministic.cases
+            for case in baseline:
+                case.session_id, case.unit_id = session_id, unit_id
+            accepted: set = set()
+            rejected: set = set()
+            rejection_reasons: dict = {}
+            with timings.measure("baseline_validation_ms"):
+                for case in baseline:
+                    problems = validation.validate(_case_data(case))
+                    (rejected if problems else accepted).add(case.metadata.request_hash)
+                    if problems:
+                        rejection_reasons[case.metadata.request_hash] = problems
+            if baseline and not dry_run:
+                with timings.measure("database_write_ms"):
+                    await test_case_repository.bulk_upsert(baseline)
+            record["generated_cases"] += len(baseline)
+            await report(ENDPOINT_UNIT, "progress", f"Saved deterministic baseline: {len(baseline)} cases for {endpoint_id}",
+                         {"baseline_cases": len(baseline), "unit_id": unit_id, "publish": True})
+            with timings.measure("coverage_gap_analysis_ms"):
+                matrix = build_matrix(checks, baseline, accepted)
+                gaps = coverage_gaps(matrix, checks, strategy=self.strategy)
+            if unit:
+                await self._persist_unit(unit, accepted=accepted, rejected=rejected, matrix=matrix, gaps=gaps,
+                                         notes=deterministic.notes, reasons=rejection_reasons)
+            ai_cases: list = []
+            ai_attempted = bool(gaps) and self.settings.ai_enabled and self.strategy in {"gap_based", "comprehensive"} \
+                and self.settings.ai_max_calls_per_endpoint > 0 and self.settings.ai_max_additional_cases_per_endpoint > 0
+            activity = {"stage": "generation", "purpose": "generation", "unit_id": unit_id, "endpoint_id": endpoint_id,
+                        "method": "none", "status": "disabled" if not self.settings.rag_enabled else "not_needed",
+                        "cache_hit": None, "sources_queried": [], "warnings": [], "passages": []}
+            if not ai_attempted:
+                reason = ("no open coverage gaps" if not gaps else "AI disabled" if not self.settings.ai_enabled
+                          else f"strategy {self.strategy}")
+                await report(ENDPOINT_UNIT, "progress", f"Skipped AI enhancement for {endpoint_id}: {reason}",
+                             {"publish": True, "ai_skipped": True, "gaps": len(gaps)})
+            else:
+                try:
+                    uncovered = {entry.check_id for entry in matrix if not entry.validated_case_ids}
+                    ai_cases = await self._enhance(endpoint=endpoint, context=context, validation=validation, uncovered=uncovered,
+                                                   spec_obj_id=spec_obj_id, session_id=session_id, unit_id=unit_id,
+                                                   user_id=user_id, gaps=gaps, checks=checks, baseline=baseline,
+                                                   accepted=accepted, rejected=rejected, reasons=rejection_reasons,
+                                                   record=record, timings=timings, activity=activity,
+                                                   cancel_token=cancel_token, force_regenerate=force_regenerate,
+                                                   knowledge_version=knowledge_version, report=report)
+                except asyncio.CancelledError:
+                    if unit:
+                        await generation_unit_repository.finish(unit["_id"], status="cancelled", error="Session cancelled")
+                    raise
+                except (ProviderError, ValueError, TimeoutError, RuntimeError) as exc:
+                    code = getattr(exc, "code", None) or ("timeout" if isinstance(exc, TimeoutError) else "ai_error")
+                    record["error_code"] = code
+                    if accepted and self.settings.ai_failure_policy == "deterministic":
+                        record["status"] = "degraded"
+                        record["error"] = "AI enhancement failed; deterministic cases retained"
+                    else:
+                        record["status"] = "failed"
+                        record["error"] = f"AI enhancement failed ({code})"
+                    await report(ENDPOINT_UNIT, "progress", f"Unit failed: {endpoint_id} · {record['error']}",
+                                 {"error_code": code, "publish": True})
+                    logger.warning("AI enhancement failed", endpoint_id=endpoint_id, error_type=type(exc).__name__)
+            if ai_cases and not dry_run:
+                with timings.measure("database_write_ms"):
+                    await test_case_repository.bulk_upsert(ai_cases)
+            all_cases = baseline + ai_cases
+            enhanced = {case.metadata.request_hash for case in ai_cases} & accepted
+            matrix = build_matrix(checks, all_cases, accepted)
+            if record["status"] == "running":
+                record["status"] = "done" if accepted else "failed"
+                if not accepted:
+                    blocked = any(check.status in {"requires_fixture", "requires_identity"} for check in checks)
+                    record["error_code"] = "requires_prerequisites" if blocked else "no_valid_cases"
+                    record["error"] = ("Applicable checks require fixtures or identities" if blocked
+                                       else "No generated case passed contract and safety validation")
+            record.update(validation={"accepted": sorted(accepted), "rejected": sorted(rejected - accepted),
+                                      "baseline": sorted(accepted - enhanced), "enhanced": sorted(enhanced)},
+                          coverage=[entry.as_dict() for entry in matrix], gaps=[gap.check_id for gap in gaps],
+                          timings=timings.as_dict(), retrieval_activity=activity, notes=deterministic.notes)
+            if unit:
+                persisted_ids = [str(tc.id) for tc in await test_case_repository.list_by_session(
+                    session_id, endpoint_id=endpoint_id) if tc.unit_id == unit_id]
+                fields = {key: record[key] for key in (
+                    "validation", "coverage", "gaps", "timings", "retrieval_activity", "notes", "ai_calls", "prompt_tokens",
+                    "completion_tokens", "generated_cases", "duplicate_cases", "retrieval_operations",
+                    "retrieval_cache_hits", "generation_cache_hits", "generation_cache_lookups", "strategy")}
+                fields.update(ai_selected=self.settings.ai_enabled, rejection_reasons=_reasons(rejection_reasons),
+                              provider=record.get("provider"), model=record.get("model"))
+                await generation_unit_repository.collection.update_one({"_id": unit["_id"]}, {"$set": fields})
+                await generation_unit_repository.finish(unit["_id"], status=record["status"], error_code=record["error_code"],
+                                                        error=record["error"], tokens=record["tokens"],
+                                                        test_case_ids=persisted_ids)
+            await report(ENDPOINT_UNIT, "progress",
+                         f"Generated {len(all_cases)} tests: {endpoint_id} ({len(ai_cases)} AI-enhanced)",
+                         {"provider": record.get("provider"), "model": record.get("model"), "tokens": record["tokens"] or 0,
+                          "latency_ms": int(sum(timings.values.values())), "publish": True})
+        return record
+
+    async def _persist_unit(self, unit, *, accepted, rejected, matrix, gaps, notes, reasons) -> None:
+        """Persist the validated baseline state before any optional AI work."""
+        await generation_unit_repository.collection.update_one({"_id": unit["_id"]}, {"$set": {
+            "validation": {"accepted": sorted(accepted), "rejected": sorted(rejected - accepted),
+                           "baseline": sorted(accepted), "enhanced": []},
+            "coverage": [entry.as_dict() for entry in matrix], "gaps": [gap.check_id for gap in gaps],
+            "notes": notes, "rejection_reasons": _reasons(reasons), "ai_selected": self.settings.ai_enabled}})
+
+    async def _enhance(self, *, endpoint, context, validation, uncovered=frozenset(), spec_obj_id, session_id, unit_id,
+                       user_id, gaps, checks,
+                       baseline, accepted, rejected, reasons, record, timings, activity, cancel_token,
+                       force_regenerate, knowledge_version, report) -> list:
+        endpoint_id = endpoint["endpoint_id"]
+        passages = []
+        if self.settings.rag_enabled:
+            topics = " ".join(dict.fromkeys(gap.reference_topics for gap in gaps))
+            query = f"{endpoint['method']} {endpoint['path']} {endpoint.get('summary', '')} {topics}"
+            scope = {}
+            if getattr(self.settings, "rag_spec_context_enabled", False) and context.specification_id:
+                # Private, owner-scoped specification passages alongside public knowledge.
+                scope = {"user_id": str(context.user_id), "spec_id": str(context.specification_id),
+                         "spec_hash": context.specification_hash}
+            with timings.measure("retrieval_ms"):
+                outcome = await self.rag.retrieve(query, purpose="generation", top_k=self.settings.rag_top_k, **scope)
+            record["retrieval_operations"] += 1
+            self.counters["retrieval_operations"] += 1
+            record["retrieval_cache_hits"] += int(bool(outcome.cache_hit))
+            activity.update(outcome.activity(stage="generation", unit_id=unit_id, endpoint_id=endpoint_id))
+            passages = outcome.chunks
+        snapshot = context.provider_configuration_snapshot or {}
+        key_fields = cache_key_fields(
+            specification_hash=context.specification_hash, endpoint=endpoint,
+            applicable_check_ids=[c.check_id for c in checks if c.status == "applicable"],
+            gap_ids=[gap.check_id for gap in gaps], strategy=self.strategy, provider=snapshot.get("provider"),
+            model=snapshot.get("model"), prompt_version=PROMPT_VERSION, knowledge_version=knowledge_version,
+            retrieved_chunk_ids=[chunk.id for chunk in passages])
+        existing = {case.metadata.request_hash for case in baseline}
+        cached = None
+        if not force_regenerate:
+            record["generation_cache_lookups"] += 1
+            cached = await self.cache.lookup(key_fields, owner=user_id)
+        if cached:
+            from app.db.models import TestCaseCreate
+            record["generation_cache_hits"] += 1
+            candidates = []
+            for template in cached.get("templates") or []:
+                case = TestCaseCreate(**{**template, "spec_id": spec_obj_id, "session_id": session_id, "unit_id": unit_id})
+                case.metadata.generation.update(cache_hit=True, cached_provider=cached.get("provider"),
+                                                cached_model=cached.get("model"), cached_at=str(cached.get("created_at")))
+                case.metadata.generated_by = f"cache:{cached.get('provider') or 'ai'}"
+                candidates.append(case)
+            record.update(provider=cached.get("provider"), model=cached.get("model"))
+            # Cached templates are re-validated against the current fixtures, identities, scope and policy.
+            kept = self._accept(candidates, validation, existing, accepted, rejected, reasons, record, timings)
+            await report(ENDPOINT_UNIT, "progress",
+                         f"Reused {len(kept)} of {len(candidates)} cached validated templates for {endpoint_id}",
+                         {"publish": True, "cache_hit": True})
+            return kept
+        stored: list = []
+        remaining = list(gaps)
+        budget = self.settings.ai_max_additional_cases_per_endpoint
+        for _ in range(self.settings.ai_max_calls_per_endpoint):
+            if not remaining or budget <= 0:
+                break
+            if cancel_token and await cancel_token.cancelled():
+                raise asyncio.CancelledError
+            # Uncovered checks always come first; covered ones (comprehensive only) get any remaining budget.
+            requested = [gap for gap in remaining if gap.check_id in uncovered] or remaining
+            call = self.enhancer.enhance(spec_id=spec_obj_id, endpoint=endpoint, gaps=requested, baseline=baseline,
+                                         identities=context.available_identity_references,
+                                         fixtures=context.declared_fixtures, passages=passages, max_cases=budget,
+                                         knowledge_version=knowledge_version)
+            started = perf_counter()
+            async with asyncio.timeout(self.settings.unit_deadline_seconds):
+                result = await _race_cancel(call, cancel_token)
+            timings.add("ai_inference_ms", (perf_counter() - started) * 1000)
+            record["ai_calls"] += 1
+            self.counters["ai_calls"] += 1
+            record["tokens"] = None if result.total_tokens is None or record["tokens"] is None \
+                else record["tokens"] + result.total_tokens
+            if result.prompt_tokens is not None:
+                record["prompt_tokens"] = (record["prompt_tokens"] or 0) + result.prompt_tokens
+            if result.completion_tokens is not None:
+                record["completion_tokens"] = (record["completion_tokens"] or 0) + result.completion_tokens
+            record.update(provider=result.provider, model=result.model)
+            record["generated_cases"] += len(result.cases)
+            for case in result.cases:
+                case.session_id, case.unit_id = session_id, unit_id
+            newly = self._accept(result.cases, validation, existing, accepted, rejected, reasons, record, timings)
+            stored.extend(newly)
+            budget -= len(newly)
+            covered = {check for case in newly for check in case.metadata.coverage_check_ids}
+            uncovered = set(uncovered) - covered
+            remaining = [gap for gap in remaining if gap.check_id not in covered]
+            if not result.cases:
+                break
+        if stored:
+            await self.cache.store(key_fields, owner=user_id, cases=stored, provider=record.get("provider"),
+                                   model=record.get("model"))
+        await report(ENDPOINT_UNIT, "progress",
+                     f"Enhanced {endpoint_id}: {len(stored)} validated AI cases for {len(gaps)} gaps",
+                     {"publish": True, "provider": record.get("provider"), "model": record.get("model")})
+        return stored
+
+    @staticmethod
+    def _accept(cases, validation, existing, accepted, rejected, reasons, record, timings) -> list:
+        kept = []
+        with timings.measure("final_validation_ms"):
+            for case in cases:
+                fingerprint = case.metadata.request_hash
+                if fingerprint in existing:
+                    record["duplicate_cases"] += 1
+                    continue
+                existing.add(fingerprint)
+                problems = validation.validate(_case_data(case))
+                if problems:
+                    rejected.add(fingerprint)
+                    reasons[fingerprint] = problems
+                    continue
+                accepted.add(fingerprint)
+                kept.append(case)
+        return kept
+
+    async def _workflow_cleanup(self, *, context, validation, spec_obj_id, session_id, unit_id, rel, setup, dependent,
+                                workflow_id):
+        """A DELETE step for the created resource, only when an explicit link documents it and it is in scope."""
+        from app.db.repositories import test_case_repository
+        from app.executor.workflows import validate_workflow_suite
+        from app.generators.catalogue import CHECKS, CheckApplicability, success_codes
+        from app.generators.workflows import ResourceRelationship
+
+        endpoints = context.normalized_endpoints
+        for raw in context.resource_relationships:
+            other = ResourceRelationship(**raw)
+            target = endpoints.get(other.consumer_endpoint_id)
+            if (other.producer_endpoint_id != rel.producer_endpoint_id or other.source_pointer != rel.source_pointer
+                    or not target or target.get("method") != "DELETE" or not success_codes(target)
+                    or "functional" not in context.approved_scope.get(other.consumer_endpoint_id, [])):
+                continue
+            check = CheckApplicability(check_id="functional.documented_success", endpoint_id=other.consumer_endpoint_id,
+                                       category="functional", status="applicable", reason="workflow cleanup",
+                                       evidence_requirements=list(CHECKS["functional.documented_success"].evidence_requirements))
+            cases = self.deterministic.generate_for_checks(
+                spec_id=spec_obj_id, endpoint=target, checks=[check],
+                fixtures={**context.declared_fixtures, other.parameter: "{{" + rel.variable + "}}"}).cases
+            if not cases:
+                return None
+            cleanup = cases[0]
+            cleanup.subcategory = "workflow_cleanup"
+            cleanup.title = f"Workflow cleanup: {cleanup.title} ({other.consumer_endpoint_id})"
+            # The cleanup step exercises the DELETE operation's documented success response.
+            covered = [c.check_id for c in context.checks_for(other.consumer_endpoint_id)
+                       if c.check_id in {"functional.documented_success", "functional.response_contract"}
+                       and c.status in {"applicable", "requires_fixture"} and set(c.required_fixtures) <= {other.parameter}]
+            cleanup.metadata.coverage_check_ids = covered
+            cleanup.metadata.depends_on = [str(setup.id)]       # only if the resource was created
+            cleanup.metadata.run_after = [str(dependent.id)]    # after the dependent step, whatever its outcome
+            cleanup.metadata.workflow_id = workflow_id
+            cleanup.metadata.required_fixtures = []
+            cleanup.metadata.request_hash += f":cleanup:{rel.variable}"
+            target_unit = await generation_unit_repository.ensure(session_id=session_id, spec_id=spec_obj_id,
+                                                                  endpoint_id=other.consumer_endpoint_id,
+                                                                  category=ENDPOINT_UNIT, subcategory="all")
+            cleanup.session_id, cleanup.unit_id = session_id, str(target_unit["_id"])
+            suite = [_case_data(setup), _case_data(dependent), {**_case_data(cleanup), "id": "cleanup-preview"}]
+            if validation.validate(_case_data(cleanup)) or validate_workflow_suite(suite):
+                return None
+            saved = await test_case_repository.upsert(cleanup)
+            coverage = target_unit.get("coverage") or []
+            for entry in coverage:
+                if entry.get("check_id") in covered:
+                    entry.setdefault("deterministic_case_ids", []).append(str(saved.id))
+                    entry.setdefault("validated_case_ids", []).append(str(saved.id))
+                    entry["prerequisite_status"] = "satisfied_by_workflow"
+            await generation_unit_repository.collection.update_one({"_id": target_unit["_id"]}, {
+                "$addToSet": {"validation.accepted": saved.metadata.request_hash,
+                              "validation.baseline": saved.metadata.request_hash, "test_case_ids": str(saved.id)},
+                "$pull": {"validation.rejected": saved.metadata.request_hash},
+                "$set": {"coverage": coverage, "status": "done", "error": None, "error_code": None}})
+            return saved
+        return None
+
+    async def _build_workflows(self, *, context, validation, spec_obj_id, session_id, report) -> None:
+        """Construct setup -> dependent workflows from documented OpenAPI links only."""
+        from app.db.repositories import test_case_repository
+        from app.executor.workflows import validate_workflow_suite
+        from app.generators.workflows import ResourceRelationship, workflow_record
+
+        endpoints = context.normalized_endpoints
+        for raw in context.resource_relationships:
+            rel = ResourceRelationship(**raw)
+            producer, consumer = endpoints.get(rel.producer_endpoint_id), endpoints.get(rel.consumer_endpoint_id)
+            if not producer or not consumer or rel.consumer_endpoint_id not in context.approved_scope \
+                    or "functional" not in context.approved_scope.get(rel.producer_endpoint_id, []) \
+                    or "functional" not in context.approved_scope.get(rel.consumer_endpoint_id, []):
+                continue
+            if rel.parameter in context.declared_fixtures:
+                continue  # a declared fixture already makes the consumer executable
+            if consumer.get("method") == "DELETE":
+                continue  # DELETE consumers become cleanup steps of another workflow
+            consumer_checks = [c for c in context.checks_for(rel.consumer_endpoint_id)
+                               if c.check_id in {"functional.documented_success", "functional.response_contract"}
+                               and c.status in {"applicable", "requires_fixture"}
+                               and set(c.required_fixtures) <= {rel.parameter}]
+            producer_checks = [c for c in context.checks_for(rel.producer_endpoint_id)
+                               if c.check_id == "functional.documented_success" and c.status == "applicable"]
+            if not consumer_checks or not producer_checks:
+                continue
+            setup = self.deterministic.generate_for_checks(spec_id=spec_obj_id, endpoint=producer, checks=producer_checks,
+                                                           fixtures=context.declared_fixtures).cases
+            if not setup:
+                continue
+            workflow_id = f"wf-{rel.producer_endpoint_id}-{rel.consumer_endpoint_id}-{rel.parameter}"
+            consumer_unit = await generation_unit_repository.ensure(session_id=session_id, spec_id=spec_obj_id,
+                                                                    endpoint_id=rel.consumer_endpoint_id,
+                                                                    category=ENDPOINT_UNIT, subcategory="all")
+            setup_case = setup[0]
+            setup_case.subcategory = "workflow_setup"
+            setup_case.title = f"Workflow setup: {setup_case.title}"
+            setup_case.metadata.coverage_check_ids = []
+            setup_case.metadata.extract = [{"name": rel.variable, "path": rel.extract_path}]
+            setup_case.metadata.workflow_id = workflow_id
+            setup_case.metadata.request_hash += f":setup:{rel.variable}"
+            setup_case.session_id, setup_case.unit_id = session_id, str(consumer_unit["_id"])
+            if validation.validate(_case_data(setup_case)):
+                continue
+            saved_setup = await test_case_repository.upsert(setup_case)
+            dependent = self.deterministic.generate_for_checks(
+                spec_id=spec_obj_id, endpoint=consumer, checks=consumer_checks,
+                fixtures={**context.declared_fixtures, rel.parameter: "{{" + rel.variable + "}}"}).cases
+            if not dependent:
+                await test_case_repository.delete(saved_setup.id)
+                continue
+            case = dependent[0]
+            case.subcategory = "workflow"
+            case.title = f"Workflow: {case.title} using {rel.producer_endpoint_id}"
+            case.metadata.depends_on = [str(saved_setup.id)]
+            case.metadata.workflow_id = workflow_id
+            case.metadata.required_fixtures = []
+            case.metadata.request_hash += f":workflow:{rel.variable}"
+            case.session_id, case.unit_id = session_id, str(consumer_unit["_id"])
+            suite = [_case_data(saved_setup), {**_case_data(case), "id": "workflow-preview"}]
+            if validation.validate(_case_data(case)) or validate_workflow_suite(suite):
+                await test_case_repository.delete(saved_setup.id)
+                continue
+            saved = await test_case_repository.upsert(case)
+            record = workflow_record(rel, str(saved_setup.id), str(saved.id))
+            fingerprints = [saved_setup.metadata.request_hash, saved.metadata.request_hash]
+            cleanup = await self._workflow_cleanup(context=context, validation=validation, spec_obj_id=spec_obj_id,
+                                                   session_id=session_id, unit_id=str(consumer_unit["_id"]), rel=rel,
+                                                   setup=saved_setup, dependent=saved, workflow_id=workflow_id)
+            if cleanup is not None:
+                record["approved_cleanup_steps"] = [str(cleanup.id)]  # recorded on the DELETE endpoint's unit
+            coverage = consumer_unit.get("coverage") or []
+            for entry in coverage:
+                if entry.get("check_id") in case.metadata.coverage_check_ids:
+                    entry.setdefault("deterministic_case_ids", []).append(str(saved.id))
+                    entry.setdefault("validated_case_ids", []).append(str(saved.id))
+                    entry["prerequisite_status"] = "satisfied_by_workflow"
+            await generation_unit_repository.collection.update_one({"_id": consumer_unit["_id"]}, {
+                "$addToSet": {"validation.accepted": {"$each": fingerprints}, "validation.baseline": {"$each": fingerprints},
+                              "workflows": record, "test_case_ids": {"$each": [str(saved_setup.id), str(saved.id)]}},
+                "$pull": {"validation.rejected": {"$in": fingerprints}},
+                "$set": {"coverage": coverage, "status": "done", "error": None, "error_code": None}})
+            await report(ENDPOINT_UNIT, "progress", f"Constructed workflow {record['workflow_id']} from {record['source']}",
+                         {"publish": True})
+
+    async def _generate_legacy(
         self,
         spec_id: str,
         user_id: str,

@@ -1,6 +1,74 @@
 # Local run guide
 
-The platform redesign is incomplete. Suite review has been added, but comprehensive validation and end-to-end verification remain outstanding. Use the isolated local demo while those safeguards are being completed. See [the refactor audit](docs/REFACTOR_AUDIT.md) for known gaps.
+This guide covers native local execution of V2.2. See the [V2.2 audit](docs/V2_2_AUDIT.md) for what was verified, the [migration steps](docs/V2_2_AUDIT.md#migration) when upgrading, and [known limitations](docs/KNOWN_LIMITATIONS.md).
+
+## Quick start on Windows (PowerShell)
+
+Verified with Python 3.11 and Node 26 on Windows 11. Start MongoDB separately. The first block starts at the repository root and leaves you in `backend` with the virtual environment active.
+
+```powershell
+cd backend
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e ".[dev]"
+Copy-Item -Path .env.example -Destination .env -ErrorAction SilentlyContinue
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+Put the two printed values in `SECRET_KEY` and `SECRETS_ENCRYPTION_KEY` in `backend\.env`. Choose the AI and retrieval switches independently:
+
+| Mode | `backend\.env` |
+| --- | --- |
+| deterministic, no retrieval | `AI_ENABLED=false`, `RAG_ENABLED=false` |
+| deterministic + lexical retrieval (no downloads) | `AI_ENABLED=false`, `RAG_ENABLED=true`, `EMBEDDING_PROVIDER=none` |
+| cloud AI (NIM) + local embeddings | `AI_ENABLED=true`, `AI_PROVIDER=nim`, `NIM_API_KEY`, `NIM_DEFAULT_MODEL`, `RAG_ENABLED=true`, `EMBEDDING_PROVIDER=sentence_transformers` |
+| OpenRouter | `AI_PROVIDER=openrouter`, `OPENROUTER_API_KEY`, `OPENROUTER_DEFAULT_MODEL` |
+| local Ollama | `AI_PROVIDER=ollama`, `LOCAL_LLM_BASE_URL`, `LOCAL_LLM_MODEL` |
+
+Selecting a cloud provider never contacts Ollama; selecting Ollama never contacts a cloud provider unless `AI_ENABLE_FALLBACK=true`. For vector retrieval install the optional extra and index the knowledge base (re-running only embeds changed documents):
+
+```powershell
+python -m pip install -e ".[rag]"
+python -m app.rag.ingest_kb
+```
+
+Start the backend from `backend` (virtual environment active), then the frontend from the repository root in a second terminal:
+
+```powershell
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+Tests, build and evaluations (from `backend` with the virtual environment active; the VulnShop reproduction test is opt-in):
+
+```powershell
+python -m pytest -q --ignore=tests/test_vulnshop_demo.py
+```
+
+```powershell
+python -m eval.retrieval_eval
+```
+
+```powershell
+python -m eval.generation_benchmark --repeats 3 --latency-ms 300
+```
+
+```powershell
+python -m eval.accuracy_eval
+```
+
+```powershell
+cd ..rontend
+npm run build
+```
+
+The original POSIX instructions follow.
 
 ## Prerequisites
 
@@ -68,7 +136,7 @@ Local hostnames, including `host.docker.internal`, are checked against their res
 
 If an edit is interrupted while its database write is in flight, its outcome may be unknown and the suite remains blocked from approval. Create a new session in that case. Existing generated report files must be regenerated to benefit from later evidence-redaction improvements.
 
-General knowledge retrieval is optional. With Python 3.12 and the backend environment active, install it with `python -m pip install -e '.[rag]'`, set `RAG_ENABLED=true` in `backend/.env`, and index the knowledge base with `python -m app.rag.ingest_kb`. This installs ChromaDB, Sentence Transformers and their dependencies; downloading the embedding model requires network access and additional disk space. Retrieval may degrade to no RAG when the model or index is unavailable. Private specification indexing is disabled.
+Retrieval is optional and independent of AI. `RAG_ENABLED=true` with `EMBEDDING_PROVIDER=none` uses BM25 lexical retrieval with no extra packages. For vector retrieval install `python -m pip install -e '.[rag]'` (ChromaDB, Sentence Transformers; the embedding model is downloaded on first use) and index with `python -m app.rag.ingest_kb` (`--rebuild` forces a full rebuild). When the model or index is unavailable, retrieval falls back to lexical and is labelled as such (`RAG_LEXICAL_FALLBACK_ENABLED`). Private specification retrieval is opt-in (`RAG_SPEC_CONTEXT_ENABLED=true`) and owner-scoped.
 
 ## Tests and evaluation
 
@@ -89,7 +157,7 @@ python -m pytest -q tests/test_real_local_lifecycle.py
 
 Use a MongoDB instance dedicated to this check. The test accepts numeric loopback addresses only; it does not start or stop the services itself.
 
-The current evaluation utility is an offline scorer; it does not launch an assessment or verify that its scope was exercised. Supply a JSON array of explicitly classified findings, with `category: "security"`, `confirmation_status` and stable `finding_id` or `ground_truth_id` fields:
+V2.2 adds lifecycle evaluations: `python -m eval.retrieval_eval`, `python -m eval.generation_benchmark` and `python -m eval.accuracy_eval` (results in `backend/eval/results/`). The older `eval/run_eval.py` utility remains an offline scorer; it does not launch an assessment or verify that its scope was exercised. Supply a JSON array of explicitly classified findings, with `category: "security"`, `confirmation_status` and stable `finding_id` or `ground_truth_id` fields:
 
 ```bash
 python eval/run_eval.py /path/to/findings.json

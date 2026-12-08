@@ -187,12 +187,44 @@ class Assertion(BaseModel):
     path: str
     operator: str
     value: Any | None = None
+    # contract | model_suggestion | user. ``None`` is a historical assertion.
+    origin: str | None = None
 
 
 class ExpectedResponse(BaseModel):
+    """Scenario-specific expectations.
+
+    ``status_code`` is the primary expected status kept for historical records and
+    older clients. ``allowed_status_codes`` is authoritative: a response passes the
+    status check when its code is one of these documented, scenario-appropriate codes.
+    Response schemas are resolved from the normalized contract at execution time;
+    ``response_schema`` is retained only for historical cases.
+    """
     status_code: int
+    allowed_status_codes: list[int] = Field(default_factory=list)
+    response_contract_references: list[str] = Field(default_factory=list)
+    scenario_intent: str | None = None
     response_schema: dict | None = None
     assertions: list[Assertion] = Field(default_factory=list)
+    assertion_suggestions: list[Assertion] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _primary_status(cls, values):
+        if isinstance(values, dict) and values.get("status_code") is None and values.get("allowed_status_codes"):
+            values = {**values, "status_code": values["allowed_status_codes"][0]}
+        return values
+
+    @model_validator(mode="after")
+    def _allowed_statuses(self):
+        allowed = [code for code in dict.fromkeys(self.allowed_status_codes) if isinstance(code, int)]
+        if self.status_code not in allowed:
+            allowed.insert(0, self.status_code)
+        self.allowed_status_codes = allowed
+        return self
+
+    def accepted_statuses(self) -> list[int]:
+        return list(self.allowed_status_codes or [self.status_code])
 
 
 class RequestTemplate(BaseModel):
@@ -223,11 +255,22 @@ class TestCaseMetadata(BaseModel):
     request_hash: str
     rag_sources: list[dict] = Field(default_factory=list)
     depends_on: list[str] = Field(default_factory=list)
+    # Ordering-only predecessors: wait for them to finish, whatever their outcome (used by cleanup steps).
+    run_after: list[str] = Field(default_factory=list)
     extract: list[dict] = Field(default_factory=list)
     agent: str | None = None
     identity: Literal["primary", "secondary", "anonymous"] = "primary"
     fixture_confirmed: bool = False
     repairs_used: int = 0
+    # V2.2 structured intent and provenance. Historical cases keep the defaults.
+    scenario_intent: str | None = None
+    negative_target: str | None = None
+    coverage_check_ids: list[str] = Field(default_factory=list)
+    contract_reference: str | None = None
+    required_fixtures: list[str] = Field(default_factory=list)
+    evidence_requirements: list[str] = Field(default_factory=list)
+    workflow_id: str | None = None
+    generation: dict = Field(default_factory=dict)
 
 
 class TestCaseBase(BaseModel):
@@ -405,7 +448,7 @@ class ResponseReceived(BaseModel):
 class AssertionResult(BaseModel):
     assertion: Assertion
     result: bool
-    outcome: Literal["passed", "failed", "not_evaluable"] | None = None
+    outcome: Literal["passed", "failed", "not_evaluable", "invalid_definition"] | None = None
     name: str | None = None
     assertion_type: str | None = None
     path: str | None = None
@@ -441,10 +484,14 @@ class TestResultBase(BaseModel):
     validated_contract: dict | None = None
     planned_request: dict | None = None
     prepared_request: PreparedRequest | None = None
-    dispatch_state: Literal["not_prepared", "prepared", "dispatch_attempted", "response_received", "transport_error", "cancelled"] | None = None
+    # ``dispatch_reserved`` is journaled before the request leaves the process;
+    # ``outcome_unknown`` marks a reservation whose response was never persisted.
+    dispatch_state: Literal["not_prepared", "prepared", "dispatch_reserved", "dispatch_attempted", "response_received",
+                            "transport_error", "cancelled", "outcome_unknown"] | None = None
     dispatch_attempted: bool | None = None
     evidence_version: int = 1
     attempt_id: str | None = None
+    journaled: bool = False
     started_at: datetime | None = None
     finished_at: datetime | None = None
     duration_ms: float | None = None

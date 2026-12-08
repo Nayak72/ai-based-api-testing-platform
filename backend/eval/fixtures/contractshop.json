@@ -1,0 +1,67 @@
+{
+  "openapi": "3.0.3",
+  "info": {"title": "ContractShop (controlled evaluation fixture)", "version": "1.0.0"},
+  "servers": [{"url": "http://127.0.0.1:8009"}],
+  "components": {
+    "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
+    "schemas": {
+      "Product": {"type": "object", "required": ["id", "name", "price", "status"], "properties": {
+        "id": {"type": "string"}, "name": {"type": "string", "maxLength": 40},
+        "price": {"type": "number", "minimum": 0}, "status": {"type": "string", "enum": ["active", "retired"]}}},
+      "Order": {"type": "object", "required": ["id", "total", "state"], "properties": {
+        "id": {"type": "string"}, "total": {"type": "number", "minimum": 0},
+        "state": {"type": "string", "enum": ["open", "paid"]}}},
+      "Error": {"type": "object", "required": ["detail"], "properties": {"detail": {"type": "string"}}}
+    }
+  },
+  "paths": {
+    "/health": {"get": {"operationId": "health", "responses": {"200": {"description": "ok", "content": {"application/json": {"schema": {
+      "type": "object", "required": ["status"], "properties": {"status": {"type": "string", "enum": ["ok"]}}}}}}}}},
+    "/products": {
+      "get": {"operationId": "listProducts", "parameters": [
+          {"name": "limit", "in": "query", "required": true, "schema": {"type": "integer", "minimum": 1, "maximum": 50}},
+          {"name": "category", "in": "query", "required": false, "schema": {"type": "string", "enum": ["books", "toys", "food"]}},
+          {"name": "sort", "in": "query", "required": false, "schema": {"type": "string", "maxLength": 10}}],
+        "responses": {"200": {"description": "page", "content": {"application/json": {"schema": {
+            "type": "object", "required": ["items", "total"], "properties": {
+              "items": {"type": "array", "items": {"$ref": "#/components/schemas/Product"}}, "total": {"type": "integer", "minimum": 0}}}}}},
+          "400": {"description": "invalid query", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}}},
+      "post": {"operationId": "createProduct", "security": [{"bearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object", "required": ["name", "price"], "additionalProperties": false, "properties": {
+            "name": {"type": "string", "minLength": 1, "maxLength": 40}, "price": {"type": "number", "minimum": 0},
+            "tags": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 12}},
+            "status": {"type": "string", "enum": ["active", "retired"]}}}}}},
+        "responses": {"201": {"description": "created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Product"}}},
+            "links": {"GetProduct": {"operationId": "getProduct", "parameters": {"productId": "$response.body#/id"}}}},
+          "401": {"description": "unauthenticated"}, "422": {"description": "invalid body"}}}
+    },
+    "/products/{productId}": {
+      "get": {"operationId": "getProduct", "parameters": [{"name": "productId", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "product", "headers": {"X-Request-Id": {"required": true, "schema": {"type": "string"}}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Product"}}}},
+          "404": {"description": "missing"}}},
+      "patch": {"operationId": "updateProduct", "security": [{"bearer": []}],
+        "parameters": [{"name": "productId", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object", "additionalProperties": false, "properties": {
+            "name": {"type": "string", "minLength": 1, "maxLength": 40}, "price": {"type": "number", "minimum": 0}}}}}},
+        "responses": {"200": {"description": "updated", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Product"}}}},
+          "401": {"description": "unauthenticated"}, "404": {"description": "missing"}, "422": {"description": "invalid"}}}
+    },
+    "/orders": {
+      "post": {"operationId": "createOrder", "security": [{"bearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object", "required": ["productId", "quantity"], "properties": {
+            "productId": {"type": "string", "example": "p-1"}, "quantity": {"type": "integer", "minimum": 1, "maximum": 10}}}}}},
+        "responses": {"201": {"description": "created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Order"}}}},
+          "401": {"description": "unauthenticated"}, "422": {"description": "invalid"}}}
+    },
+    "/orders/{orderId}": {
+      "get": {"operationId": "getOrder", "security": [{"bearer": []}],
+        "parameters": [{"name": "orderId", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "order", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Order"}}}},
+          "401": {"description": "unauthenticated"}, "403": {"description": "forbidden"}, "404": {"description": "missing"}}}
+    }
+  }
+}

@@ -41,6 +41,7 @@ export function Settings() {
   const [modalOpen, setModalOpen] = useState(false)
   const [testingId, setTestingId] = useState<string | null>(null)
   const [activeProvider, setActiveProvider] = useState<Awaited<ReturnType<typeof providersApi.active>>['data'] | null>(null)
+  const [effectiveConfig, setEffectiveConfig] = useState<Record<string, unknown> | null>(null)
   const [testingActive, setTestingActive] = useState(false)
 
   // Profile Create Form
@@ -70,6 +71,7 @@ export function Settings() {
   useEffect(() => {
     fetchProfiles()
     void providersApi.active().then((res) => setActiveProvider(res.data)).catch(() => toast.error('Failed to load active provider'))
+    void providersApi.effectiveConfig().then((res) => setEffectiveConfig(res.data)).catch(() => setEffectiveConfig(null))
     void providersApi.presets().then((res) => {
       const presets = res.data.presets
       setProviderPresets(presets)
@@ -315,6 +317,15 @@ export function Settings() {
           )}
 
           {activeTab === 'ai' && (<>
+            <Card>
+              <CardHeader><CardTitle>Effective configuration (read-only)</CardTitle><CardDescription>Generation strategy, retrieval and analysis limits come from backend/.env. The UI cannot change them.</CardDescription></CardHeader>
+              <CardContent>
+                {effectiveConfig ? <dl className="grid grid-cols-1 gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
+                  {Object.entries(effectiveConfig).filter(([key]) => !['base_url', 'fallback_base_url'].includes(key)).map(([key, value]) =>
+                    <div key={key} className="flex justify-between gap-3 border-b py-1"><dt className="font-mono text-xs">{key}</dt><dd className="text-xs">{value === null || value === undefined ? '—' : String(value)}</dd></div>)}
+                </dl> : <p className="text-sm">Effective configuration is unavailable.</p>}
+              </CardContent>
+            </Card>
             <Card>
               <CardHeader><CardTitle>Active AI configuration</CardTitle><CardDescription>Edit backend/.env and restart the backend to switch providers. Saved profiles do not override this configuration.</CardDescription></CardHeader>
               <CardContent className="space-y-3">

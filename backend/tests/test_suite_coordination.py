@@ -77,7 +77,7 @@ async def test_approval_rechecks_version_after_reading_cases(monkeypatch):
     monkeypatch.setattr(test_case_repository, "list_by_session", interleaving)
     monkeypatch.setattr(spec_repository, "get_by_id", AsyncMock(return_value=SimpleNamespace(parsed_spec={"paths": {}})))
     monkeypatch.setattr(app.parsers, "extract_endpoints", lambda _: [])
-    monkeypatch.setattr(suite_review, "validate_case", lambda *args: [])
+    monkeypatch.setattr(suite_review, "validate_case", lambda *args, **kwargs: [])
     monkeypatch.setattr(suite_review, "within_plan", lambda *args: True)
     monkeypatch.setattr(workflows, "validate_workflow_suite", lambda *args: {})
     with pytest.raises(HTTPException) as conflict:

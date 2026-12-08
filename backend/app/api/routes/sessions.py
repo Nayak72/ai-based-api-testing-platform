@@ -49,6 +49,21 @@ class SessionCreate(BaseModel):
     intensity: Literal["safe", "standard", "aggressive"] = "standard"
     owned_host_attestation: bool = False
     agentic: Literal[True] = True
+    # Human-declared, non-secret path parameter values (e.g. an object ID owned by the primary identity).
+    path_fixtures: dict[str, str] = Field(default_factory=dict, max_length=20)
+    max_total_requests: int = Field(default=200, ge=1, le=5000)
+
+    @field_validator("path_fixtures")
+    @classmethod
+    def validate_fixtures(cls, value: dict[str, str]) -> dict[str, str]:
+        import re
+        from app.generators.values import SENSITIVE_NAMES
+        for name, fixture in value.items():
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name) or name.casefold() in SENSITIVE_NAMES:
+                raise ValueError(f"Invalid fixture name {name!r}")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", str(fixture)):
+                raise ValueError(f"Fixture {name} must be a safe path segment")
+        return value
 
     @field_validator("categories")
     @classmethod
@@ -156,6 +171,8 @@ async def create_session(
         "intensity": body.intensity,
         "agentic": body.agentic,
         "owned_host_attestation": body.owned_host_attestation,
+        "path_fixtures": body.path_fixtures,
+        "max_total_requests": body.max_total_requests,
         "created_at": now,
         "updated_at": now,
     }
@@ -405,10 +422,9 @@ async def review_suite(session_id: str, user_id: CurrentUserId):
 
 
 async def _review_suite_locked(session_id: str, user_id):
-    from app.agents.suite_review import identity_availability, redact_sensitive, validate_case, within_plan
+    from app.agents.suite_review import ValidationContext, redact_sensitive
     from app.db.repositories import test_case_repository
     from app.executor.workflows import validate_workflow_suite
-    from app.parsers import extract_endpoints
 
     doc = await get_collection("sessions").find_one({"_id": parse_object_id(session_id, "session"), "user_id": user_id})
     if not doc:
@@ -420,8 +436,7 @@ async def _review_suite_locked(session_id: str, user_id):
     if "suite_write_pending" in doc:
         raise HTTPException(status_code=409, detail="Suite is being edited; reload before continuing")
     spec = await spec_repository.get_by_id(doc["spec_id"], user_id)
-    endpoints = {ep["endpoint_id"]: ep for ep in extract_endpoints(spec.parsed_spec)} if spec and spec.parsed_spec else {}
-    identities = identity_availability(doc, spec)
+    validation = ValidationContext.from_session(doc, spec)
     cases = await test_case_repository.list_by_session(session_id, limit=10000)
     raw_cases = [{**tc.model_dump(exclude={"id"}), "id": str(tc.id)} for tc in cases]
     workflow_errors = validate_workflow_suite(raw_cases)
@@ -429,12 +444,16 @@ async def _review_suite_locked(session_id: str, user_id):
     for tc, case in zip(cases, raw_cases):
         case.pop("spec_id", None)
         case.pop("created_at", None)
-        errors = validate_case(case, endpoints.get(tc.endpoint_id), doc.get("intensity", "standard"), identities)
+        errors = validation.validate(case)
         errors.extend(workflow_errors.get(case["id"], []))
-        if not within_plan(case, doc.get("plan") or {}):
-            errors.append("Case is outside the approved plan")
+        warnings = []
+        if any(a.get("origin") == "model_suggestion" for a in (case.get("expected") or {}).get("assertions") or []):
+            warnings.append("Includes model-suggested assertions; review them before approval")
+        unverified = (case.get("metadata") or {}).get("generation", {}).get("unverified_reference_ids") or []
+        if unverified:
+            warnings.append(f"{len(unverified)} cited knowledge reference(s) could not be verified as relevant")
         suite.append({**redact_sensitive(case), "validation_status": "invalid" if errors else "valid",
-                      "validation_errors": errors, "validation_warnings": [], "execution_eligible": not errors,
+                      "validation_errors": errors, "validation_warnings": warnings, "execution_eligible": not errors,
                       "requires_fixture": any("fixture" in error.lower() for error in errors), "requires_review": bool(errors)})
     unchanged = await get_collection("sessions").find_one(
         {"_id": doc["_id"], "user_id": user_id, "suite_version": doc.get("suite_version", 0),
@@ -442,7 +461,10 @@ async def _review_suite_locked(session_id: str, user_id):
     )
     if not unchanged:
         raise HTTPException(status_code=409, detail="Suite changed during review; reload before continuing")
-    return {"suite_version": doc.get("suite_version", 0), "cases": suite}
+    from app.agents.suite_review import suite_coverage
+    return {"suite_version": doc.get("suite_version", 0), "cases": suite,
+            "coverage": await suite_coverage(session_id), "generation_metrics": doc.get("generation_metrics"),
+            "validation_context": validation.fingerprint()}
 
 
 @router.post("/{session_id}/approve-suite")
@@ -453,10 +475,9 @@ async def approve_suite(session_id: str, body: SuiteApproval, background_tasks: 
 
 
 async def _approve_suite_locked(session_id: str, body: SuiteApproval, background_tasks: BackgroundTasks, user_id):
-    from app.agents.suite_review import identity_availability, suite_hash, validate_case, within_plan
+    from app.agents.suite_review import ValidationContext, execution_requirements, suite_hash
     from app.db.repositories import test_case_repository
     from app.executor.workflows import validate_workflow_suite
-    from app.parsers import extract_endpoints
 
     obj_id = parse_object_id(session_id, "session")
     doc = await get_collection("sessions").find_one({"_id": obj_id, "user_id": user_id})
@@ -472,18 +493,15 @@ async def _approve_suite_locked(session_id: str, body: SuiteApproval, background
     if len(selected) != len(ids):
         raise HTTPException(status_code=422, detail="Selected cases do not belong to this suite")
     spec = await spec_repository.get_by_id(doc["spec_id"], user_id)
-    endpoints = {ep["endpoint_id"]: ep for ep in extract_endpoints(spec.parsed_spec)} if spec and spec.parsed_spec else {}
-    identities = identity_availability(doc, spec)
+    validation = ValidationContext.from_session(doc, spec)
     suite = [{**tc.model_dump(exclude={"id"}), "id": str(tc.id)} for tc in selected]
     workflow_errors = validate_workflow_suite(suite)
     if len(json.dumps(suite, default=str).encode()) > 8 * 1024 * 1024:
         raise HTTPException(status_code=422, detail="Selected suite is too large to freeze safely; select fewer cases")
     invalid = {}
     for case in suite:
-        errors = validate_case(case, endpoints.get(case["endpoint_id"]), doc.get("intensity", "standard"), identities)
+        errors = validation.validate(case)
         errors.extend(workflow_errors.get(case["id"], []))
-        if not within_plan(case, doc.get("plan") or {}):
-            errors.append("Case is outside the approved plan")
         if errors:
             invalid[case["id"]] = errors
     if invalid:
@@ -493,6 +511,9 @@ async def _approve_suite_locked(session_id: str, body: SuiteApproval, background
          "suite_write_pending": {"$exists": False}},
         {"$set": {"suite_approved": True, "approved_test_case_ids": sorted(ids), "approved_suite_hash": suite_hash(suite),
                    "approved_suite_snapshot": [tc.model_dump(by_alias=True) for tc in selected],
+                   # Frozen with the suite: the requirements execution and reporting rely on.
+                   "approved_execution_requirements": execution_requirements(selected),
+                   "approved_validation_context": validation.fingerprint(),
                    "waiting_human": False, "waiting_reason": None, "status": "running"}},
     )
     if updated.modified_count != 1:

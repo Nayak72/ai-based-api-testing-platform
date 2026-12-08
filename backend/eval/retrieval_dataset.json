@@ -1,0 +1,283 @@
+{
+  "description": "Manually reviewed retrieval queries for the bundled knowledge base. Relevance is labelled at document level (relevant_documents) and, where one section clearly answers the query, at section level (relevant_sections). Negative queries have no relevant document and should return no context.",
+  "reviewed_by": "V2.2 implementation review against the bundled markdown corpus (section headings and paragraph text read for each label)",
+  "k": 4,
+  "queries": [
+    {
+      "id": "q01",
+      "purpose": "planning",
+      "query": "Broken object level authorization: request another user's object id with a second token",
+      "relevant_documents": [
+        "owasp_api_top10_2023/api1_bola"
+      ],
+      "relevant_sections": [
+        "How to Probe via Black-Box HTTP"
+      ],
+      "split": "tune"
+    },
+    {
+      "id": "q02",
+      "purpose": "planning",
+      "query": "Authentication enforced: request without credentials should return 401 unauthorized",
+      "relevant_documents": [
+        "owasp_api_top10_2023/api2_broken_auth",
+        "http_kb/status_codes"
+      ],
+      "split": "holdout"
+    },
+    {
+      "id": "q03",
+      "purpose": "generation",
+      "query": "mass assignment adding a role or is_admin property to the request body",
+      "relevant_documents": [
+        "owasp_api_top10_2023/api3_bopla"
+      ],
+      "relevant_sections": [
+        "How to Probe — Mass Assignment"
+      ],
+      "split": "tune"
+    },
+    {
+      "id": "q04",
+      "purpose": "generation",
+      "query": "excessive data exposure response returns sensitive fields like password hash",
+      "relevant_documents": [
+        "owasp_api_top10_2023/api3_bopla"
+      ],
+      "split": "holdout"
+    },
+    {
+      "id": "q05",
+      "purpose": "planning",
+      "query": "pagination limit with no server-side maximum returns every record",
+      "relevant_documents": [
+        "owasp_api_top10_2023/api4_resource_consumption",
+        "http_kb/rest_conventions"
+      ],
+      "split": "tune"
+    },
+    {
+      "id": "q06",
+      "purpose": "generation",
+      "query": "regular user calls an admin-only endpoint function level authorization",
+      "relevant_documents": [
+        "owasp_api_top10_2023/api5_bfla"
+      ],
+      "split": "holdout"
+    },
+    {
+      "id": "q07",
+      "purpose": "planning",
+      "query": "automated abuse of a sensitive business flow such as bulk purchasing",
+      "relevant_documents": [
+        "owasp_api_top10_2023/api6_business_flow"
+      ],
+      "split": "tune"
+    },
+    {
+      "id": "q08",
+      "purpose": "generation",
+      "query": "URL parameter pointing at internal metadata address server side request forgery",
+      "relevant_documents": [
+        "owasp_api_top10_2023/api7_ssrf"
+      ],
+      "split": "holdout"
+    },
+    {
+      "id": "q09",
+      "purpose": "remediation",
+      "query": "debug endpoint exposes stack traces and verbose error messages",
+      "relevant_documents": [
+        "owasp_api_top10_2023/api8_misconfiguration"
+      ],
+      "split": "tune"
+    },
+    {
+      "id": "q10",
+      "purpose": "planning",
+      "query": "old API versions and undocumented deprecated endpoints still reachable",
+      "relevant_documents": [
+        "owasp_api_top10_2023/api9_inventory"
+      ],
+      "split": "holdout"
+    },
+    {
+      "id": "q11",
+      "purpose": "planning",
+      "query": "trusting data returned from third-party APIs without validation",
+      "relevant_documents": [
+        "owasp_api_top10_2023/api10_unsafe_consumption"
+      ],
+      "split": "tune"
+    },
+    {
+      "id": "q12",
+      "purpose": "evidence_requirements",
+      "query": "assert the status code equals the documented success code",
+      "relevant_documents": [
+        "http_kb/assertion_patterns",
+        "http_kb/status_codes"
+      ],
+      "relevant_sections": [
+        "Status Code Assertions"
+      ],
+      "split": "holdout"
+    },
+    {
+      "id": "q13",
+      "purpose": "evidence_requirements",
+      "query": "json path assertion that a response field exists and is not null",
+      "relevant_documents": [
+        "http_kb/assertion_patterns"
+      ],
+      "relevant_sections": [
+        "JSON Path Assertions"
+      ],
+      "split": "tune"
+    },
+    {
+      "id": "q14",
+      "purpose": "remediation",
+      "query": "server returned 500 internal server error for client input",
+      "relevant_documents": [
+        "http_kb/status_codes"
+      ],
+      "relevant_sections": [
+        "5xx — Server Errors (almost always bugs)"
+      ],
+      "split": "holdout"
+    },
+    {
+      "id": "q15",
+      "purpose": "contract_interpretation",
+      "query": "difference between 400 bad request and 422 unprocessable entity validation errors",
+      "relevant_documents": [
+        "http_kb/status_codes"
+      ],
+      "relevant_sections": [
+        "4xx — Client Errors"
+      ],
+      "split": "tune"
+    },
+    {
+      "id": "q16",
+      "purpose": "contract_interpretation",
+      "query": "POST should return 201 created and DELETE 204 no content",
+      "relevant_documents": [
+        "http_kb/status_codes",
+        "http_kb/rest_conventions"
+      ],
+      "split": "holdout"
+    },
+    {
+      "id": "q17",
+      "purpose": "generation",
+      "query": "request headers to test such as content type and accept",
+      "relevant_documents": [
+        "http_kb/rest_conventions"
+      ],
+      "relevant_sections": [
+        "Request Headers to Test"
+      ],
+      "split": "tune"
+    },
+    {
+      "id": "q18",
+      "purpose": "planning",
+      "query": "idempotent methods PUT and DELETE semantics",
+      "relevant_documents": [
+        "http_kb/rest_conventions"
+      ],
+      "relevant_sections": [
+        "HTTP Methods"
+      ],
+      "split": "holdout"
+    },
+    {
+      "id": "q19",
+      "purpose": "remediation",
+      "query": "weak token, token replay or missing expiry in authentication",
+      "relevant_documents": [
+        "owasp_api_top10_2023/api2_broken_auth"
+      ],
+      "split": "tune"
+    },
+    {
+      "id": "q20",
+      "purpose": "remediation",
+      "query": "IDOR sequential numeric identifiers allow enumeration",
+      "relevant_documents": [
+        "owasp_api_top10_2023/api1_bola"
+      ],
+      "split": "holdout"
+    },
+    {
+      "id": "q21",
+      "purpose": "planning",
+      "query": "rate limiting and very large payloads denial of service",
+      "relevant_documents": [
+        "owasp_api_top10_2023/api4_resource_consumption"
+      ],
+      "split": "tune"
+    },
+    {
+      "id": "q22",
+      "purpose": "remediation",
+      "query": "CORS misconfiguration and missing security headers",
+      "relevant_documents": [
+        "owasp_api_top10_2023/api8_misconfiguration"
+      ],
+      "split": "holdout"
+    },
+    {
+      "id": "q23",
+      "purpose": "evidence_requirements",
+      "query": "verify an array response is not empty and total count greater than zero",
+      "relevant_documents": [
+        "http_kb/assertion_patterns"
+      ],
+      "split": "tune"
+    },
+    {
+      "id": "q24",
+      "purpose": "remediation",
+      "query": "redirect 3xx responses during API testing",
+      "relevant_documents": [
+        "http_kb/status_codes"
+      ],
+      "relevant_sections": [
+        "3xx — Redirection"
+      ],
+      "split": "holdout"
+    },
+    {
+      "id": "n01",
+      "purpose": "search",
+      "query": "chocolate cake recipe with strawberries",
+      "relevant_documents": [],
+      "split": "tune"
+    },
+    {
+      "id": "n02",
+      "purpose": "search",
+      "query": "football league standings for the season",
+      "relevant_documents": [],
+      "split": "holdout"
+    },
+    {
+      "id": "n03",
+      "purpose": "search",
+      "query": "photosynthesis in green plant leaves",
+      "relevant_documents": [],
+      "split": "tune"
+    },
+    {
+      "id": "n04",
+      "purpose": "search",
+      "query": "train timetable from the central station",
+      "relevant_documents": [],
+      "split": "holdout"
+    }
+  ],
+  "splits": "Odd-numbered queries form the tuning split used for the threshold sweep; even-numbered queries are held out and only scored with the selected thresholds."
+}

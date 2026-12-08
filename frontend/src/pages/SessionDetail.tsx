@@ -309,11 +309,30 @@ export function SessionDetail() {
         session?.waiting_reason === 'suite_approval' ? (
           <Card className="p-5 space-y-4">
             <div><h2 className="font-semibold">Review generated tests</h2><p className="text-sm">Only selected eligible cases will execute. Review requests, expectations, and potential state changes before approval.</p></div>
+            {suite?.generation_metrics && <div className="rounded-lg border p-3 text-xs space-y-1">
+              <p className="font-semibold">Generation activity · {suite.generation_metrics.strategy}</p>
+              <p>{suite.generation_metrics.applicable_checks ?? 'N/A'} applicable checks · {suite.generation_metrics.blocked_checks ?? 0} blocked (missing fixtures/identities) · baseline coverage {suite.generation_metrics.baseline_check_coverage == null ? 'N/A' : `${suite.generation_metrics.baseline_check_coverage}%`} · overall {suite.generation_metrics.overall_generation_coverage == null ? 'N/A' : `${suite.generation_metrics.overall_generation_coverage}%`}</p>
+              <p>{suite.generation_metrics.generated_cases ?? 0} generated · {suite.generation_metrics.validated_cases ?? 'N/A'} validated · {suite.generation_metrics.rejected_cases ?? 'N/A'} rejected · {suite.generation_metrics.duplicate_cases ?? 0} duplicates · {suite.generation_metrics.ai_calls ?? 0} AI calls · {suite.generation_metrics.retrieval_operations ?? 0} retrievals ({suite.generation_metrics.retrieval_cache_hits ?? 0} cache hits) · generation cache {suite.generation_metrics.generation_cache_hits ?? 0}/{suite.generation_metrics.generation_cache_lookups ?? 0}</p>
+              {suite.generation_metrics.timings_ms && <p>Timings (ms): {Object.entries(suite.generation_metrics.timings_ms).map(([key, value]) => `${key.replace(/_ms$/, '')} ${Number(value).toFixed(0)}`).join(' · ')}</p>}
+              {suite.coverage?.entries?.some((entry) => entry.applicability_status !== 'not_applicable' && entry.applicability_status !== 'applicable') && <details>
+                <summary>Checks that need prerequisites</summary>
+                {suite.coverage.entries.filter((entry) => !['not_applicable', 'applicable'].includes(entry.applicability_status)).map((entry) => <p key={`${entry.endpoint_id}-${entry.check_id}`}>{entry.endpoint_id} · {entry.check_id}: {entry.reason}</p>)}
+              </details>}
+            </div>}
             {!suite ? <p>Loading suite…</p> : <div className="max-h-96 overflow-auto space-y-3">{suite.cases.map((item) => (
               <div key={item.id} className="block rounded-lg border p-3 text-sm">
                 <label className="flex gap-2"><input type="checkbox" disabled={!item.execution_eligible} checked={selectedCases.includes(item.id)} onChange={(event) => setSelectedCases((previous) => event.target.checked ? [...previous, item.id] : previous.filter((id) => id !== item.id))} /><strong>{item.title}</strong> <span>{item.category} · {item.metadata?.generated_by} · {['GET', 'HEAD', 'OPTIONS'].includes(item.request?.method?.toUpperCase()) ? 'read-only' : 'state-changing'}</span></label>
-                <pre className="mt-2 overflow-auto whitespace-pre-wrap text-xs">{JSON.stringify({ identity: item.metadata?.identity || 'primary', fixture_confirmed: item.metadata?.fixture_confirmed || false, depends_on: item.metadata?.depends_on || [], extract: item.metadata?.extract || [], knowledge_sources: item.metadata?.rag_sources || [], request: item.request, expected: item.expected }, null, 2)}</pre>
+                <div className="mt-2 grid gap-1 text-xs sm:grid-cols-2">
+                  <p>Scenario intent: {item.metadata?.scenario_intent || item.expected?.scenario_intent || 'not recorded'}</p>
+                  <p>Coverage checks: {(item.metadata?.coverage_check_ids || []).join(', ') || 'none recorded'}</p>
+                  <p>Contract: {item.metadata?.contract_reference || item.endpoint_id} · statuses {(item.expected?.allowed_status_codes || [item.expected?.status_code]).join(' / ')}</p>
+                  <p>Source: {item.metadata?.generation?.cache_hit ? `cached template (${item.metadata?.generation?.cached_provider} / ${item.metadata?.generation?.cached_model})` : item.metadata?.generated_by === 'deterministic' ? 'deterministic contract derivation' : `${item.metadata?.generation?.actual_provider || item.metadata?.generated_by} / ${item.metadata?.generation?.actual_model || 'model unknown'}`}</p>
+                  <p>Required fixtures: {(item.metadata?.required_fixtures || []).join(', ') || 'none'}</p>
+                  <p>Knowledge: {(item.metadata?.generation?.validated_reference_ids || []).length} validated · {(item.metadata?.generation?.unverified_reference_ids || []).length} unverified reference(s)</p>
+                </div>
+                <pre className="mt-2 overflow-auto whitespace-pre-wrap text-xs">{JSON.stringify({ identity: item.metadata?.identity || 'primary', fixture_confirmed: item.metadata?.fixture_confirmed || false, depends_on: item.metadata?.depends_on || [], extract: item.metadata?.extract || [], workflow_id: item.metadata?.workflow_id, knowledge_sources: item.metadata?.rag_sources || [], request: item.request, expected: item.expected }, null, 2)}</pre>
                 {item.validation_errors.map((error) => <p key={error} className="text-red-700">{error}</p>)}
+                {(item.validation_warnings || []).map((warning) => <p key={warning} className="text-amber-700">{warning}</p>)}
                 {(approvalErrors[item.id] || []).map((error) => <p key={error} className="text-red-700">{error}</p>)}
                 {editingId === item.id ? <div className="mt-3 space-y-2">
                   <p className="text-xs">Edit the request, expectations, identity or workflow metadata. Set fixture_confirmed to true only after verifying literal resource IDs. Changes require a fresh approval.</p>
@@ -412,6 +431,8 @@ export function SessionDetail() {
                     <span className="font-bold text-brand-600 font-mono">{ep.method}</span>
                     <span className="font-mono text-zinc-800 dark:text-zinc-200">{ep.path}</span>
                   </div>
+                  <div className="flex flex-col items-end gap-1">
+                  {ep.checks && <span className="text-[10px] text-zinc-500" title={ep.checks.map((check) => `${check.check_id}: ${check.status} — ${check.reason}`).join('\n')}>{ep.checks.filter((check) => check.status === 'applicable').length} executable · {ep.blocked_checks ?? 0} need prerequisites{ep.depends_on?.length ? ` · depends on ${ep.depends_on.join(', ')}` : ''}</span>}
                   <div className="flex gap-1">
                     {ep.categories.map((c) => (
                       <span
@@ -422,12 +443,18 @@ export function SessionDetail() {
                       </span>
                     ))}
                   </div>
+                  </div>
                 </div>
               ))
             ) : (
               <p className="text-xs text-zinc-500">Plan details currently generating...</p>
             )}
           </div>
+          {session?.plan?.knowledge && Object.keys(session.plan.knowledge).length > 0 && <details className="text-xs">
+            <summary>Knowledge used for planning rationale ({Object.keys(session.plan.knowledge).length} checks)</summary>
+            {Object.entries(session.plan.knowledge).map(([checkId, item]) => <p key={checkId}>{checkId}: {item.status} via {item.method === 'hybrid' ? 'vector retrieval (lexically re-ranked)' : item.method === 'lexical' ? 'lexical retrieval' : item.method}{item.references.length ? ` · ${item.references.map((ref) => ref.section || ref.id).join('; ')}` : ''}</p>)}
+          </details>}
+          {session?.plan?.estimated_work && <p className="text-xs text-zinc-500">Estimated {session.plan.estimated_work.estimated_cases} deterministic cases across {session.plan.estimated_work.endpoints} endpoints; {session.plan.estimated_work.blocked_checks} checks need fixtures or identities.</p>}
 
           <div className="flex justify-end gap-3 pt-2">
             <Button

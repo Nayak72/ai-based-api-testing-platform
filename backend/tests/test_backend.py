@@ -201,12 +201,27 @@ def test_make_json_serializable_handles_datetimes_and_objects():
     assert today.isoformat() in dumped
 
 
-def test_provider_models_and_routing_come_from_environment_settings():
+@pytest.fixture
+def provider_environment(monkeypatch):
+    """Supply provider settings through the environment so the test needs no backend/.env."""
+    from app.config import get_settings
+
+    for name, value in {"AI_ENABLED": "true", "AI_PROVIDER": "nim", "NIM_API_KEY": "fixture-key",
+                        "NIM_DEFAULT_MODEL": "fixture/nim-model", "OPENROUTER_DEFAULT_MODEL": "fixture/router-model",
+                        "AI_PRIMARY_PROVIDER": ""}.items():
+        monkeypatch.setenv(name, value)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+def test_provider_models_and_routing_come_from_environment_settings(provider_environment):
     from app.config import get_settings
     from app.ai.providers.openrouter import OpenRouterProvider
     from app.ai.providers.openai_compat import make_openrouter_provider
 
     settings = get_settings()
+    assert settings.nim_default_model == "fixture/nim-model"
     assert settings.ai_primary_provider in {"nim", "openrouter", "ollama"}
     assert settings.default_model_for(settings.ai_primary_provider)
     # Cloud presets must still read their model from settings even when unused.

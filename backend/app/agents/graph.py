@@ -51,6 +51,53 @@ async def _attach_created_run(session_id: str, run_id: ObjectId) -> bool:
     return True
 
 
+async def provider_call_metrics(session_id: str, stage: str) -> dict:
+    """Aggregate the provider-call ledger for one stage (attempts, retries, fallbacks, models)."""
+    from app.db.mongo import get_collection
+
+    calls = await get_collection("ai_calls").find({"session_id": session_id, "stage": stage},
+                                                  {"retry_count": 1, "fallback": 1, "status": 1, "actual_model": 1,
+                                                   "actual_provider": 1, "error_category": 1}).to_list(length=10000)
+    return {"provider_attempts": len(calls),
+            "provider_retries": sum(1 for call in calls if (call.get("retry_count") or 0) > 0),
+            "provider_fallbacks": sum(1 for call in calls if call.get("fallback")),
+            "provider_failed_attempts": sum(1 for call in calls if call.get("error_category")),
+            "actual_models": sorted({f"{call.get('actual_provider')}/{call.get('actual_model')}" for call in calls
+                                     if call.get("actual_model")})}
+
+
+async def _assessment_context(session_id: str, spec_id: str, user_id: str, state: SessionState, settings):
+    """Build the shared context once after plan approval and persist its references."""
+    from app.assessment.context import build_assessment_context
+    from app.db.mongo import get_collection
+    from app.db.repositories import spec_repository
+
+    session = await get_collection("sessions").find_one({"_id": ObjectId(session_id)})
+    spec = await spec_repository.get_by_id(ObjectId(spec_id), ObjectId(user_id))
+    if not session or not spec or not spec.parsed_spec:
+        return None
+    knowledge_version = None
+    if settings.rag_enabled:
+        try:
+            from app.rag.service import get_rag_service
+            knowledge_version = await get_rag_service().knowledge_version()
+        except Exception as exc:
+            logger.warning("Knowledge version unavailable", error_type=type(exc).__name__)
+    context = build_assessment_context(session, spec, user_id=user_id, plan=state.get("plan") or session.get("plan"),
+                                       knowledge_version=knowledge_version, settings=settings)
+    context.retrieved_context = (session.get("plan") or {}).get("knowledge") or {}
+    if settings.rag_enabled and settings.rag_spec_context_enabled:
+        from app.rag.service import get_rag_service
+        try:
+            await get_rag_service().ensure_specification_indexed(
+                user_id=user_id, spec_id=spec_id, spec_hash=context.specification_hash, parsed_spec=spec.parsed_spec)
+        except Exception as exc:  # specification context is optional
+            logger.warning("Specification context unavailable", error_type=type(exc).__name__)
+    await get_collection("sessions").update_one({"_id": ObjectId(session_id)},
+                                                {"$set": {"assessment_context": context.persistable()}})
+    return context
+
+
 async def _finish_reporting(state: SessionState, tracker: StageTracker, *, start_at: str = "triage") -> SessionState:
     """Run only the requested post-execution stages using persisted evidence."""
     from app.agents.reporter import ReporterAgent
@@ -223,7 +270,7 @@ async def resume_after_plan_approval(state: SessionState) -> SessionState:
             metrics = metrics or {}
             if "done" in metrics:
                 await tracker.progress("generate", metrics["done"], metrics.get("failed", 0), metrics.get("total", 0))
-            if message.startswith(("Generated", "Unit failed", "Saved")):
+            if metrics.get("publish") or message.startswith(("Generated", "Unit failed", "Saved")):
                 await publish(
                     AgentEvent(
                         session_id=session_id,
@@ -231,7 +278,7 @@ async def resume_after_plan_approval(state: SessionState) -> SessionState:
                         step="generate",
                         status="failed" if message.startswith("Unit failed") else "progress",
                         message=message,
-                        tokens=metrics.get("tokens", 0),
+                        tokens=metrics.get("tokens") or 0,
                         latency_ms=metrics.get("latency_ms", 0),
                         provider=metrics.get("provider"),
                         model=metrics.get("model"),
@@ -248,6 +295,7 @@ async def resume_after_plan_approval(state: SessionState) -> SessionState:
                     "root_cause": None,
                 }
             else:
+                context = await _assessment_context(session_id, spec_id, user_id, state, gen.settings)
                 generation_result = await gen.generate_for_spec(
                     spec_id=spec_id,
                     user_id=user_id,
@@ -257,7 +305,15 @@ async def resume_after_plan_approval(state: SessionState) -> SessionState:
                     session_id=session_id,
                     only_failed=state.get("retry_failed_units", False),
                     cancel_token=CancelToken(session_id),
+                    context=context,
+                    force_regenerate=bool(state.get("force_regenerate")),
                 )
+                if generation_result.get("metrics") is not None:
+                    generation_result["metrics"].update(await provider_call_metrics(session_id, "generation"))
+                await get_collection("sessions").update_one(
+                    {"_id": ObjectId(session_id)},
+                    {"$set": {"generation_metrics": generation_result.get("metrics"),
+                              "generation_strategy": generation_result.get("strategy")}})
         finally:
             await gen.close()
         tc_count = len(await test_case_repository.list_by_session(session_id))
@@ -302,19 +358,18 @@ async def resume_after_plan_approval(state: SessionState) -> SessionState:
             await tracker.wait("generate", {"waiting_reason": "suite_approval", "suite_approved": False})
             return state
 
-        from app.agents.suite_review import identity_availability, suite_hash, validate_case, within_plan
+        from app.agents.suite_review import ValidationContext, suite_hash
         from app.db.repositories import spec_repository
         from app.executor.workflows import validate_workflow_suite
-        from app.parsers import extract_endpoints
         spec = await spec_repository.get_by_id(ObjectId(spec_id), ObjectId(user_id))
-        endpoints = {ep["endpoint_id"]: ep for ep in extract_endpoints(spec.parsed_spec)} if spec and spec.parsed_spec else {}
         approved_ids = set(session_doc.get("approved_test_case_ids") or [])
         selected = [tc for tc in scoped_cases if str(tc.id) in approved_ids]
         suite = [{**tc.model_dump(exclude={"id"}), "id": str(tc.id)} for tc in selected]
         if not approved_ids or len(selected) != len(approved_ids) or suite_hash(suite) != session_doc.get("approved_suite_hash"):
             raise RuntimeError("Approved test suite changed; create a new approval before execution")
-        identities = identity_availability(session_doc, spec)
-        if validate_workflow_suite(suite) or any(validate_case(case, endpoints.get(case["endpoint_id"]), state.get("intensity", "standard"), identities) or not within_plan(case, session_doc.get("plan") or {}) for case in suite):
+        # The same shared validation context used at generation and approval.
+        validation = ValidationContext.from_session(session_doc, spec)
+        if validate_workflow_suite(suite) or any(validation.validate(case) for case in suite):
             raise RuntimeError("An approved test is no longer eligible for execution")
         test_case_ids = sorted(approved_ids)
 

@@ -71,6 +71,15 @@
 <p>Configured retrieval {{ 'enabled' if assessment.rag_enabled is sameas true else 'disabled' if assessment.rag_enabled is sameas false else 'unknown' }}.</p>
 <p>Validated cases {{ generation_metrics.validated_cases if generation_metrics.validated_cases is not none else 'N/A' }} · Rejected cases {{ generation_metrics.rejected_cases if generation_metrics.rejected_cases is not none else 'N/A' }}</p>
 <p>Generation units covered by a validated baseline case {{ '%.1f%%'|format(generation_metrics.baseline_unit_coverage) if generation_metrics.baseline_unit_coverage is not none else 'N/A' }}.</p>
+<h3>Generation</h3>
+<p>Strategy {{ generation_metrics.strategy or assessment.generation_strategy or 'unknown (historical record)' }} · AI calls {{ generation_metrics.ai_calls if generation_metrics.ai_calls is not none else 'N/A' }} · Knowledge version <code>{{ assessment.knowledge_version or 'not recorded' }}</code></p>
+{% if check_coverage.complete %}
+<p>Applicable checks {{ check_coverage.summary.applicable_checks }} · executable {{ check_coverage.summary.executable_checks }} · blocked by prerequisites {{ check_coverage.summary.blocked_checks }}</p>
+<p>Baseline check coverage {{ '%.1f%%'|format(check_coverage.summary.baseline_check_coverage) if check_coverage.summary.baseline_check_coverage is not none else 'N/A' }} · Overall generation coverage {{ '%.1f%%'|format(check_coverage.summary.overall_generation_coverage) if check_coverage.summary.overall_generation_coverage is not none else 'N/A' }} · AI enhancement coverage {{ '%.1f%%'|format(check_coverage.summary.ai_enhancement_coverage) if check_coverage.summary.ai_enhancement_coverage is not none else 'N/A' }}</p>
+{% else %}<p>Check-level coverage is unavailable for this historical assessment.</p>{% endif %}
+{% if generation_metrics.timings_ms %}<p>Generation timings (ms, cumulative across concurrent endpoints):
+{% for key, value in generation_metrics.timings_ms.items() %}{{ key }} {{ '%.1f'|format(value) }}{% if not loop.last %} · {% endif %}{% endfor %}</p>{% endif %}
+<p>Retrieval cache hit rate {{ '%.0f%%'|format(100 * generation_metrics.retrieval_cache_hit_rate) if generation_metrics.retrieval_cache_hit_rate is not none else 'N/A' }} · Generation cache hit rate {{ '%.0f%%'|format(100 * generation_metrics.generation_cache_hit_rate) if generation_metrics.generation_cache_hit_rate is not none else 'N/A' }} · Tokens {{ generation_metrics.tokens_total if generation_metrics.tokens_total is not none else 'not reported by provider' }}</p>
 <h3>Recorded AI activity</h3>
 {% for call in assessment.ai_calls %}<p>{{ call.stage }} · {{ call.actual_provider or 'Provider unavailable' }} · {{ call.actual_model or 'Model unavailable' }} · {{ call.status }}</p>
 {% else %}<p>No provider calls recorded for this session.</p>{% endfor %}
@@ -248,16 +257,22 @@
     <h2>Persisted observations</h2>
     <p>Confirmed: {{ finding_summary.confirmed }} · Suspected: {{ finding_summary.suspected }} · Inconclusive: {{ finding_summary.inconclusive }} · Dismissed: {{ finding_summary.dismissed }}</p>
     <p>A failed test or unverified AI suggestion is not a confirmed security finding.</p>
+    <p>Interpretations: {% for key, value in interpretation_summary.items() %}{{ key }} {{ value }}{% if not loop.last %} · {% endif %}{% endfor %} · {{ correlation.correlated_findings }} finding(s) correlate evidence from more than one test case.</p>
     {% for finding in findings %}
     <h3>{{ finding.title or 'Observation' }} · {{ finding.confirmation_status or 'inconclusive' }}</h3>
-    <p>{{ finding.endpoint_id }} · {{ finding.category }} · {{ finding.confidence_reason or finding.verdict }}</p>
+    <p>{{ finding.endpoint_id }} · {{ finding.category }} · {{ finding.interpretation or 'historical classification' }} · {{ finding.confidence_reason or finding.verdict }}</p>
+    {% if finding.contract_constraint_reference %}<p>Contract constraint <code>{{ finding.contract_constraint_reference }}</code> · observed {{ finding.observed_mismatch }} · {{ finding.occurrences or 1 }} occurrence(s) across {{ (finding.supporting_case_ids or [])|length }} case(s)</p>{% endif %}
+    {% if finding.ai_explanation %}<p><em>AI explanation ({{ finding.ai_explanation.model }}; does not change the classification):</em> {{ finding.ai_explanation.plain_language }}</p>{% endif %}
     <p>{{ finding.recommendation }}</p>
     {% if finding.recommendation_detail %}<p>{{ finding.recommendation_detail.technical_guidance }}</p>{% endif %}
-    {% for reference in finding.rag_sources or [] %}<p>Knowledge reference <code>{{ reference.id }}</code></p>{% endfor %}
+    {% for reference in finding.rag_sources or [] %}<p>Knowledge reference <code>{{ reference.id }}</code> ({{ reference.method or 'section_lookup' }})</p>{% endfor %}
     <p>Evidence {% for id in finding.evidence_result_ids or [] %}<a href="#result-{{ id }}">{{ id }}</a> {% else %}Identifier unavailable{% endfor %}</p>
     {% else %}<p>No persisted observations for this run.</p>{% endfor %}
 </div>
 <div class="section"><h2>Retrieval activity</h2>
+<p>Knowledge use by stage (from recorded operations):
+{% for stage, methods in knowledge_usage.items() %}{{ stage }}: {% for method, count in methods.items() %}{{ method }} {{ count }}{% if not loop.last %}, {% endif %}{% endfor %}{% if not loop.last %} · {% endif %}{% else %}none recorded{% endfor %}</p>
+<p>vector_retrieval = embedding search (re-ranked lexically); lexical_retrieval = BM25 only; section_lookup = static methodology section; contract_lookup = normalized specification.</p>
 {% for item in retrieval_activity %}<p>{{ item.stage }} · {{ item.endpoint_id }} · {{ item.status }} · {{ item.method }}
 {% if item.duration_ms is defined %} · {{ '%.2f ms'|format(item.duration_ms) }}{% endif %}</p>
 {% for passage in item.passages %}<p><code>{{ passage.id }}</code></p>{% endfor %}

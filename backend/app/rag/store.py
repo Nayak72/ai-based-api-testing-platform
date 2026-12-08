@@ -1,49 +1,88 @@
-"""VectorStore interface + ChromaDB persistent implementation."""
+"""VectorStore interface, the persistent Chroma implementation and an in-memory store.
+
+Similarity metric
+-----------------
+Every collection uses **cosine distance** (``hnsw:space=cosine``) over
+L2-normalized embeddings. Chroma returns ``distance = 1 - cosine_similarity``;
+the store reports ``vector_similarity = 1 - distance``, i.e. cosine similarity
+in ``[-1, 1]``. It is a ranking signal, not a calibrated relevance probability.
+Collections created by earlier releases used Chroma's default L2 space; they
+are detected by :meth:`ChromaStore.distance_space` and rebuilt during indexing.
+"""
 
 from __future__ import annotations
 
+import asyncio
+import math
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
 
 import structlog
 
+from app.rag.schemas import RetrievedChunk
+
 logger = structlog.get_logger()
 
+DISTANCE_SPACE = "cosine"
 
-@dataclass
-class RetrievedChunk:
-    id: str
-    collection: str
-    text: str
-    score: float
-    metadata: dict
+__all__ = ["ChromaStore", "InMemoryVectorStore", "RetrievedChunk", "VectorStore", "DISTANCE_SPACE", "where_clause"]
+
+
+def where_clause(filters: dict | None) -> dict | None:
+    """Translate simple equality filters into Chroma's ``where`` syntax."""
+    if not filters:
+        return None
+    if any(key.startswith("$") for key in filters):
+        return filters
+    items = [{key: value} for key, value in filters.items()]
+    return items[0] if len(items) == 1 else {"$and": items}
+
+
+def _matches(metadata: dict, filters: dict | None) -> bool:
+    if not filters:
+        return True
+    if "$and" in filters:
+        return all(_matches(metadata, item) for item in filters["$and"])
+    for key, value in filters.items():
+        if isinstance(value, dict) and "$in" in value:
+            if metadata.get(key) not in value["$in"]:
+                return False
+        elif metadata.get(key) != value:
+            return False
+    return True
+
+
+def cosine(left: list[float], right: list[float]) -> float:
+    dot = sum(a * b for a, b in zip(left, right))
+    norm = math.sqrt(sum(a * a for a in left)) * math.sqrt(sum(b * b for b in right))
+    return dot / norm if norm else 0.0
 
 
 class VectorStore(ABC):
     @abstractmethod
-    async def upsert(
-        self,
-        collection: str,
-        ids: list[str],
-        texts: list[str],
-        embeddings: list[list[float]],
-        metadatas: list[dict],
-    ) -> None: ...
+    async def upsert(self, collection: str, ids: list[str], texts: list[str],
+                     embeddings: list[list[float]], metadatas: list[dict]) -> None: ...
 
     @abstractmethod
-    async def query(
-        self,
-        collection: str,
-        query_embedding: list[float],
-        k: int = 6,
-        filters: dict | None = None,
-    ) -> list[RetrievedChunk]: ...
+    async def query(self, collection: str, query_embedding: list[float], k: int = 6,
+                    filters: dict | None = None) -> list[RetrievedChunk]: ...
 
     @abstractmethod
     async def delete_by_filter(self, collection: str, filters: dict) -> None: ...
 
     @abstractmethod
     async def count(self, collection: str) -> int: ...
+
+    async def delete_ids(self, collection: str, ids: list[str]) -> None:
+        raise NotImplementedError
+
+    async def existing_ids(self, collection: str, ids: list[str]) -> set[str]:
+        raise NotImplementedError
+
+    async def reset_collection(self, collection: str) -> None:
+        raise NotImplementedError
+
+    async def distance_space(self, collection: str) -> str | None:
+        return DISTANCE_SPACE
 
 
 class ChromaStore(VectorStore):
@@ -59,72 +98,133 @@ class ChromaStore(VectorStore):
         return self._client
 
     def _col(self, name: str):
-        return self._client_instance().get_or_create_collection(name)
+        return self._client_instance().get_or_create_collection(name, metadata={"hnsw:space": DISTANCE_SPACE})
 
-    async def upsert(
-        self,
-        collection: str,
-        ids: list[str],
-        texts: list[str],
-        embeddings: list[list[float]],
-        metadatas: list[dict],
-    ) -> None:
-        import asyncio
+    async def _run(self, func):
+        # Chroma's client is synchronous; never block the event loop on it.
+        return await asyncio.to_thread(func)
 
-        col = self._col(collection)
-        await asyncio.get_event_loop().run_in_executor(
-            None,
-            lambda: col.upsert(ids=ids, documents=texts, embeddings=embeddings, metadatas=metadatas),
-        )
+    async def upsert(self, collection, ids, texts, embeddings, metadatas) -> None:
+        if not ids:
+            return
+        await self._run(lambda: self._col(collection).upsert(
+            ids=ids, documents=texts, embeddings=embeddings, metadatas=metadatas))
 
-    async def query(
-        self,
-        collection: str,
-        query_embedding: list[float],
-        k: int = 6,
-        filters: dict | None = None,
-    ) -> list[RetrievedChunk]:
-        import asyncio
+    async def query(self, collection, query_embedding, k=6, filters=None) -> list[RetrievedChunk]:
+        def run():
+            col = self._col(collection)
+            available = col.count()
+            if available == 0:
+                return None
+            kwargs: dict = {"query_embeddings": [query_embedding], "n_results": min(k, available)}
+            where = where_clause(filters)
+            if where:
+                kwargs["where"] = where
+            return col.query(**kwargs)
 
-        col = self._col(collection)
-        n = min(k, await self.count(collection))
-        if n == 0:
-            return []
-
-        kwargs: dict = {"query_embeddings": [query_embedding], "n_results": n}
-        if filters:
-            kwargs["where"] = filters
-
-        results = await asyncio.get_event_loop().run_in_executor(None, lambda: col.query(**kwargs))
-
+        results = await self._run(run)
         chunks: list[RetrievedChunk] = []
-        if results and results["ids"]:
+        if results and results.get("ids"):
             for i, doc_id in enumerate(results["ids"][0]):
-                # Chroma returns L2 distance; convert to similarity score
-                distance = results["distances"][0][i] if results.get("distances") else 0.0
-                score = max(0.0, 1.0 - distance)
-                chunks.append(
-                    RetrievedChunk(
-                        id=doc_id,
-                        collection=collection,
-                        text=results["documents"][0][i],
-                        score=score,
-                        metadata=(results["metadatas"][0][i] if results.get("metadatas") else {}),
-                    )
-                )
+                distance = results["distances"][0][i] if results.get("distances") else None
+                similarity = None if distance is None else 1.0 - float(distance)
+                chunks.append(RetrievedChunk(
+                    id=doc_id, collection=collection, text=results["documents"][0][i],
+                    score=similarity if similarity is not None else 0.0,
+                    metadata=(results["metadatas"][0][i] if results.get("metadatas") else {}) or {},
+                    vector_similarity=similarity,
+                ))
         return chunks
 
-    async def delete_by_filter(self, collection: str, filters: dict) -> None:
-        import asyncio
+    async def delete_by_filter(self, collection, filters) -> None:
+        await self._run(lambda: self._col(collection).delete(where=where_clause(filters)))
 
-        col = self._col(collection)
-        await asyncio.get_event_loop().run_in_executor(None, lambda: col.delete(where=filters))
+    async def delete_ids(self, collection, ids) -> None:
+        if ids:
+            await self._run(lambda: self._col(collection).delete(ids=list(ids)))
 
-    async def count(self, collection: str) -> int:
-        import asyncio
+    async def existing_ids(self, collection, ids) -> set[str]:
+        if not ids:
+            return set()
+        result = await self._run(lambda: self._col(collection).get(ids=list(ids), include=[]))
+        return set(result.get("ids") or [])
 
-        try:
-            col = self._col(collection)
-            return await asyncio.get_event_loop().run_in_executor(None, col.count)
-        except Exception:
-            return 0
+    async def count(self, collection) -> int:
+        """Raise on failure: a broken collection is not an empty collection."""
+        return await self._run(lambda: self._col(collection).count())
+
+    async def reset_collection(self, collection) -> None:
+        def run():
+            client = self._client_instance()
+            try:
+                client.delete_collection(collection)
+            except Exception:  # absent collection
+                pass
+            client.get_or_create_collection(collection, metadata={"hnsw:space": DISTANCE_SPACE})
+        await self._run(run)
+
+    async def distance_space(self, collection) -> str | None:
+        def run():
+            client = self._client_instance()
+            names = {getattr(item, "name", item) for item in client.list_collections()}
+            if collection not in names:
+                return None
+            metadata = client.get_collection(collection).metadata or {}
+            # Chroma's implicit default is L2 when no space was configured.
+            return metadata.get("hnsw:space", "l2")
+        return await self._run(run)
+
+
+class InMemoryVectorStore(VectorStore):
+    """Deterministic cosine store used by tests, benchmarks and evaluations."""
+
+    def __init__(self) -> None:
+        self.collections: dict[str, dict[str, tuple[str, list[float], dict]]] = {}
+        self.spaces: dict[str, str] = {}
+        self.fail: set[str] = set()
+        self.upserted_ids: list[str] = []
+
+    def _check(self, collection: str) -> dict:
+        if collection in self.fail:
+            raise RuntimeError(f"collection {collection} is unavailable")
+        self.spaces.setdefault(collection, DISTANCE_SPACE)
+        return self.collections.setdefault(collection, {})
+
+    async def upsert(self, collection, ids, texts, embeddings, metadatas) -> None:
+        col = self._check(collection)
+        for item_id, text, embedding, metadata in zip(ids, texts, embeddings, metadatas):
+            col[item_id] = (text, list(embedding), dict(metadata))
+            self.upserted_ids.append(item_id)
+
+    async def query(self, collection, query_embedding, k=6, filters=None) -> list[RetrievedChunk]:
+        col = self._check(collection)
+        scored = [RetrievedChunk(id=item_id, collection=collection, text=text, score=cosine(query_embedding, emb),
+                                 metadata=meta, vector_similarity=cosine(query_embedding, emb))
+                  for item_id, (text, emb, meta) in col.items() if _matches(meta, where_clause(filters))]
+        scored.sort(key=lambda chunk: chunk.score, reverse=True)
+        return scored[:k]
+
+    async def delete_by_filter(self, collection, filters) -> None:
+        col = self._check(collection)
+        for item_id in [i for i, (_, _, meta) in col.items() if _matches(meta, where_clause(filters))]:
+            del col[item_id]
+
+    async def delete_ids(self, collection, ids) -> None:
+        col = self._check(collection)
+        for item_id in ids:
+            col.pop(item_id, None)
+
+    async def existing_ids(self, collection, ids) -> set[str]:
+        return set(ids) & set(self._check(collection))
+
+    async def count(self, collection) -> int:
+        return len(self._check(collection))
+
+    async def reset_collection(self, collection) -> None:
+        self.collections[collection] = {}
+        self.spaces[collection] = DISTANCE_SPACE
+
+    async def distance_space(self, collection) -> str | None:
+        if collection not in self.collections:
+            return None
+        return self.spaces.get(collection, DISTANCE_SPACE)

@@ -44,6 +44,23 @@ async def _terminate_worker(session_id: str, status: str, reason: str) -> bool:
     return True
 
 
+async def upgrade_snapshot(doc: dict, stored, current: dict) -> bool:
+    """Adopt a newer snapshot only when it *adds* settings and every recorded value is unchanged.
+
+    Sessions created by an earlier release lack the V2.2 generation fields. If nothing they
+    recorded (provider, model, budgets, retrieval settings) differs, they can continue under
+    the current configuration; any changed value still interrupts the session.
+    """
+    if not isinstance(stored, dict) or not stored or not set(stored) < set(current):
+        return False
+    if any(current.get(key) != value for key, value in stored.items()):
+        return False
+    updated = await get_collection("sessions").update_one(
+        {"_id": doc["_id"], "ai_config_snapshot": stored},
+        {"$set": {"ai_config_snapshot": current, "snapshot_upgraded_from": sorted(stored)}})
+    return updated.modified_count == 1
+
+
 class PipelineRunner:
     _gate: asyncio.Semaphore | None = None
     _gate_loop: asyncio.AbstractEventLoop | None = None
@@ -76,9 +93,12 @@ class PipelineRunner:
             if not doc or doc.get("status") in {"completed", "completed_with_errors", "failed", "cancelled", "interrupted"}:
                 return
             from app.config import get_settings
-            if doc.get("ai_config_snapshot") != get_settings().ai_snapshot():
-                await _terminate_worker(session_id, "interrupted", "AI configuration changed or no snapshot exists; create a new session")
-                return
+            current_snapshot = get_settings().ai_snapshot()
+            stored = doc.get("ai_config_snapshot")
+            if stored != current_snapshot:
+                if not await upgrade_snapshot(doc, stored, current_snapshot):
+                    await _terminate_worker(session_id, "interrupted", "AI configuration changed or no snapshot exists; create a new session")
+                    return
             from app.db.repositories import spec_repository
             spec = await spec_repository.get_by_id(doc["spec_id"], doc["user_id"])
             current_hash = hashlib.sha256(json.dumps(spec.parsed_spec, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest() if spec and spec.parsed_spec else None
@@ -185,6 +205,12 @@ async def recover_stale_sessions(candidate_ids: list[ObjectId] | None = None) ->
                 from app.agents.events import AgentEvent, publish
                 run_id = session.get("run_id")
                 if run_id and ObjectId.is_valid(run_id) and session.get("user_id"):
+                    try:
+                        from app.db.repositories import result_repository
+                        # Journaled reservations without an outcome stay visible as unknowns, never replayed.
+                        await result_repository.mark_unfinished(ObjectId(run_id))
+                    except Exception:
+                        logger.exception("Unable to mark unfinished attempts", session_id=session_id)
                     try:
                         await get_collection("test_runs").update_one(
                             {"_id": ObjectId(run_id), "user_id": session["user_id"], "config.session_id": session_id,

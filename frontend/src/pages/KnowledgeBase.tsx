@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { Card, Button, Input, ErrorState, Skeleton } from '../components/ui'
-import { kbApi, KBStatus } from '../api/endpoints'
+import { kbApi, KBStatus, KBSearchResponse } from '../api/endpoints'
 import {
   Books,
   MagnifyingGlass,
@@ -32,7 +32,8 @@ export function KnowledgeBase() {
   const [searchQuery, setSearchQuery] = useState('')
   const [searching, setSearching] = useState(false)
   const [hasSearched, setHasSearched] = useState(false)
-  const [searchResults, setSearchResults] = useState<Array<{ text?: string; document?: string; score?: number; metadata?: { category?: string; kind?: string } }>>([])
+  const [searchResults, setSearchResults] = useState<KBSearchResponse['results']>([])
+  const [searchMeta, setSearchMeta] = useState<Omit<KBSearchResponse, 'results'> | null>(null)
   const [searchError, setSearchError] = useState<string | null>(null)
 
   const fetchStatus = async () => {
@@ -75,9 +76,13 @@ export function KnowledgeBase() {
     setSearchError(null)
     try {
       const res = await kbApi.search(searchQuery.trim(), undefined, 6)
-      setSearchResults(res.data.results || [])
-      if (!res.data.results || res.data.results.length === 0) {
-        toast('No matching vector chunks found', { icon: 'ℹ️' })
+      const { results, ...meta } = res.data
+      setSearchResults(results || [])
+      setSearchMeta(meta)
+      if (meta.status === 'failed' || meta.status === 'unavailable') {
+        setSearchError(`Retrieval ${meta.status}: ${(meta.warnings || []).join(', ') || 'no diagnostic recorded'}`)
+      } else if (!results || results.length === 0) {
+        toast(meta.status === 'disabled' ? 'Retrieval is disabled (RAG_ENABLED=false)' : 'No relevant knowledge passages found', { icon: 'ℹ️' })
       }
     } catch {
       setSearchResults([])
@@ -97,7 +102,7 @@ export function KnowledgeBase() {
             Security Knowledge Base
           </h1>
           <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-1">
-            ChromaDB vector store containing OWASP Top 10 (2023), RFC HTTP patterns, and general HTTP testing guidance. Private specification indexing is disabled.
+            Section-chunked OWASP API Top 10 (2023) and HTTP testing guidance, searched with local embeddings re-ranked by BM25, or BM25 alone when embeddings are unavailable. Private specification retrieval is opt-in and owner-scoped.
           </p>
         </div>
 
@@ -142,6 +147,16 @@ export function KnowledgeBase() {
         </Card>
       </div>
 
+      {status && (
+        <Card className="p-4 text-sm space-y-1">
+          <p>Retrieval {status.rag_enabled ? 'enabled' : 'disabled'} · embeddings {status.embedding_provider === 'none' ? 'off (lexical only)' : status.embedding_model || 'unknown'} · lexical fallback {status.lexical_fallback_enabled ? 'on' : 'off'}</p>
+          <p className="break-all">Knowledge version {status.knowledge_version || 'unknown'} · vector index {status.index_current ? 'current' : `not current (indexed ${status.indexed_knowledge_version || 'never'}); re-index to refresh vectors`}</p>
+          {status.manifest && <p>Manifest: {status.manifest.documents} documents · {status.manifest.chunks} chunks{status.manifest.updated_at ? ` · updated ${status.manifest.updated_at}` : ''}</p>}
+          {status.cache && <p>Retrieval cache: {status.cache.entries} entries · {status.cache.hits} hits / {status.cache.misses} misses</p>}
+          {status.collection_errors && Object.keys(status.collection_errors).length > 0 && <p className="text-red-700">Collection errors: {Object.entries(status.collection_errors).map(([name, error]) => `${name}: ${error}`).join(', ')}</p>}
+        </Card>
+      )}
+
       {/* Vector Search Box */}
       <Card className="p-6">
         <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-2 mb-3">
@@ -168,6 +183,7 @@ export function KnowledgeBase() {
             <p className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">
               Search Results ({searchResults.length})
             </p>
+            {searchMeta && <p className="text-xs text-zinc-500">Method: {searchMeta.method === 'hybrid' ? 'vector retrieval re-ranked lexically' : searchMeta.method === 'lexical' ? 'lexical (BM25) retrieval' : searchMeta.method} · {searchMeta.cache_hit ? 'served from retrieval cache' : 'fresh retrieval'}{searchMeta.duration_ms != null ? ` · ${searchMeta.duration_ms.toFixed(1)} ms` : ''}{searchMeta.warnings?.length ? ` · ${searchMeta.warnings.join(', ')}` : ''}</p>}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {searchResults.map((res, i) => (
                 <div
@@ -176,16 +192,16 @@ export function KnowledgeBase() {
                 >
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-brand-600">
-                      {res.metadata?.category || res.metadata?.kind || 'KB Document'}
+                      {res.metadata?.document_title || res.metadata?.category || res.metadata?.kind || 'KB Document'}{res.metadata?.section ? ` › ${res.metadata.section}` : ''}
                     </span>
                     {res.score !== undefined && (
-                      <span className="text-[11px] font-mono text-zinc-400">
-                        dist: {Number(res.score).toFixed(3)}
+                      <span className="text-[11px] font-mono text-zinc-400" title="Ranking score, not a probability">
+                        rank score {Number(res.score).toFixed(3)}{res.vector_similarity != null ? ` · cos ${Number(res.vector_similarity).toFixed(2)}` : ''}
                       </span>
                     )}
                   </div>
                   <p className="text-xs text-zinc-700 dark:text-zinc-300 line-clamp-3 font-mono">
-                    {res.text || res.document}
+                    {res.text}
                   </p>
                 </div>
               ))}

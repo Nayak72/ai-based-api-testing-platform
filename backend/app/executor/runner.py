@@ -68,6 +68,17 @@ def build_owasp_coverage(selected_cases: list, persisted_results: list) -> list[
     return coverage
 
 
+def dispatch_consumed(result) -> bool:
+    """Whether an attempt consumed request budget: dispatched, or reserved with an unknown outcome."""
+    if result.dispatch_attempted:
+        return True
+    if result.dispatch_state in {"dispatch_reserved", "dispatch_attempted", "response_received", "transport_error",
+                                 "outcome_unknown"}:
+        return True
+    # Historical rows without dispatch evidence are counted conservatively unless clearly undispatched.
+    return result.dispatch_attempted is None and result.status not in {"blocked", "skipped", "cancelled"}
+
+
 class RunContext:
     def __init__(self, run_id: ObjectId, config: RunConfig):
         self.run_id = run_id
@@ -78,6 +89,23 @@ class RunContext:
 
         self.encrypted_auth: dict[str, tuple[str, str]] = {}
         self.known_secrets: set[str] = set()
+        # Remaining HTTP dispatches; ``None`` means the caller does not enforce a budget.
+        self.dispatch_budget: int | None = None
+        self.journal = None
+        self.contract_resolver = None
+        self.reserved_dispatches = 0
+
+    async def reserve_dispatch(self, result) -> bool:
+        """Consume one unit of request budget and journal the attempt before it is sent."""
+        if self.dispatch_budget is not None:
+            if self.dispatch_budget <= 0:
+                return False
+            self.dispatch_budget -= 1
+        self.reserved_dispatches += 1
+        if self.journal is not None:
+            await self.journal(result)
+            result.journaled = True
+        return True
 
     def auth_for(self, identity):
         if identity == "anonymous":
@@ -204,33 +232,29 @@ class RunOrchestrator:
             ]
             selected_cases = list(filtered_cases)
             # A resumed run reuses durable results and dispatches only cases that
-            # have not already produced a result.
+            # have not already produced a result (including unresolved journal entries).
             existing = await result_repository.all_by_run(run_obj_id)
             completed_case_ids = {str(result.test_case_id) for result in existing}
             filtered_cases = [tc for tc in filtered_cases if str(tc.id) not in completed_case_ids]
-            remaining_budget = max(0, run.config.max_total_requests - len(existing))
-            omitted_cases = []
-            if len(filtered_cases) > remaining_budget:
-                # Preserve category coverage when enforcing the request budget.
+            # Budget counts real dispatch attempts and unresolved reservations only; blocked
+            # and skipped cases that never reached the network do not consume it.
+            consumed = sum(1 for result in existing if dispatch_consumed(result))
+            context.dispatch_budget = max(0, run.config.max_total_requests - consumed)
+            context.journal = result_repository.reserve
+            if len(filtered_cases) > context.dispatch_budget:
+                # Interleave categories so a budget shortfall does not drop a whole category.
                 by_category = {category: [] for category in run.config.categories}
                 for tc in filtered_cases:
                     by_category.setdefault(tc.category, []).append(tc)
                 balanced = []
-                while len(balanced) < remaining_budget and any(by_category.values()):
-                    for category in run.config.categories:
-                        bucket = by_category.get(category, [])
-                        if bucket and len(balanced) < remaining_budget:
-                            balanced.append(bucket.pop(0))
+                while any(by_category.values()):
+                    for category in list(by_category):
+                        if by_category[category]:
+                            balanced.append(by_category[category].pop(0))
                 filtered_cases = balanced
-                dispatched_ids = {str(tc.id) for tc in balanced}
-                omitted_cases = [tc for tc in selected_cases if str(tc.id) not in completed_case_ids and str(tc.id) not in dispatched_ids]
-                logger.warning(
-                    "Run request budget enforced",
-                    run_id=run_id,
-                    max_total_requests=run.config.max_total_requests,
-                )
-            for tc in omitted_cases:
-                await result_repository.create(undispatched(tc, context, "skipped", "Request budget exhausted"))
+                logger.warning("Run request budget may be exhausted", run_id=run_id,
+                               max_total_requests=run.config.max_total_requests, consumed=consumed)
+            omitted_cases: list = []
             selected_count = len(selected_cases)
             logger.info("Starting test execution", run_id=run_id, selected_cases=selected_count, dispatch_count=len(filtered_cases))
 
@@ -242,7 +266,8 @@ class RunOrchestrator:
                 nonlocal passed, failed, errors, skipped, blocked, processed_count, persistence_errors, last_persistence_error
                 processed_count += 1
                 try:
-                    persisted = await result_repository.create(result)
+                    persisted = await (result_repository.finalize(result) if getattr(result, "journaled", False)
+                                       else result_repository.create(result))
                 except Exception as exc:
                     persistence_errors += 1
                     last_persistence_error = type(exc).__name__
@@ -274,11 +299,16 @@ class RunOrchestrator:
             async def is_cancelled() -> bool:
                 return bool(cancel_token and await cancel_token.cancelled())
 
-            from app.agents.suite_review import identity_availability, validate_case
+            from app.agents.suite_review import ValidationContext
+            from app.executor.contract import build_contract_resolver
             from app.parsers import extract_endpoints
             endpoint_index = {endpoint["endpoint_id"]: endpoint for endpoint in extract_endpoints(spec.parsed_spec)} if spec and spec.parsed_spec else {}
             original_index = {str(item.id): item for item in selected_cases}
-            identities = identity_availability(session, spec) if run.config.session_id else None
+            validation = (ValidationContext.from_session(session, spec, endpoints=endpoint_index)
+                          if run.config.session_id else None)
+            if run.config.session_id:
+                # Frozen at approval: the specification hash is re-verified before a session resumes.
+                context.contract_resolver = build_contract_resolver(endpoint_index, str(run.spec_id))
 
             async def execute_validated(case: TestCaseInDB):
                 if run.config.session_id:
@@ -295,21 +325,10 @@ class RunOrchestrator:
                                 if match:
                                     resolved_fixtures.add(match.group(1))
                     data = {**case.model_dump(exclude={"id"}), "id": str(case.id)}
-                    errors = validate_case(data, endpoint, run.config.intensity, identities, resolved_path_fixtures=resolved_fixtures)
+                    errors = validation.validate(data, check_plan=False, resolved_path_fixtures=resolved_fixtures)
                     if errors:
                         return undispatched(case, context, "blocked", "Resolved case failed validation: " + "; ".join(errors))
-                result = await self._execute_single(executor, context, case)
-                if run.config.session_id and case.category == "functional" and result.response:
-                    from app.generators.deterministic import DeterministicGenerator
-                    code = result.response.status_code
-                    schema = DeterministicGenerator._response_schema(endpoint, code)
-                    if (code == case.expected.status_code and 200 <= code < 300 and schema
-                            and schema == case.expected.response_schema and schema.get("type") == "object"
-                            and isinstance(schema.get("required"), list)
-                            and all(isinstance(key, str) for key in schema["required"])):
-                        result.validated_contract = {"status": code, "media_type": "application/json",
-                            "required_properties": schema["required"], "spec_id": str(run.spec_id)}
-                return result
+                return await self._execute_single(executor, context, case)
 
             from app.executor.workflows import run_workflow_cases
             await run_workflow_cases(

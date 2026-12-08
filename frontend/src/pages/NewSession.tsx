@@ -42,6 +42,7 @@ export function NewSession() {
   const [secondaryAuthType, setSecondaryAuthType] = useState<'none' | 'bearer' | 'api_key'>('none')
   const [secondaryAuthToken, setSecondaryAuthToken] = useState<string>('')
   const [ownedAttestation, setOwnedAttestation] = useState(false)
+  const [fixtureText, setFixtureText] = useState('')
 
   // Step 4: AI & Routing
   const agentic = true
@@ -182,6 +183,12 @@ export function NewSession() {
         return
       }
 
+      const pathFixtures: Record<string, string> = {}
+      for (const line of fixtureText.split('\n').map((item) => item.trim()).filter(Boolean)) {
+        const [name, ...rest] = line.split('=')
+        if (!name || !rest.length) { toast.error(`Fixture lines must look like name=value: ${line}`); return }
+        pathFixtures[name.trim()] = rest.join('=').trim()
+      }
       const res = await sessionsApi.create({
         spec_id: finalSpecId,
         name: sessionName.trim(),
@@ -195,6 +202,7 @@ export function NewSession() {
         intensity,
         owned_host_attestation: ownedAttestation,
         agentic,
+        path_fixtures: Object.keys(pathFixtures).length ? pathFixtures : undefined,
       })
 
       toast.success('Test Session initiated!')
@@ -530,6 +538,12 @@ export function NewSession() {
                 className="font-mono text-xs mt-2"
               />
             )}
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-xs font-semibold text-zinc-900 dark:text-zinc-100" htmlFor="path-fixtures">Declared path fixtures (optional)</label>
+            <p className="text-xs text-zinc-500">One <code>name=value</code> per line, e.g. <code>orderId=ord-123</code>: existing, non-secret object IDs owned by the primary identity. Checks that need them stay blocked until declared.</p>
+            <textarea id="path-fixtures" className="w-full min-h-16 rounded-lg border bg-transparent p-2 font-mono text-xs" value={fixtureText} onChange={(event) => setFixtureText(event.target.value)} />
           </div>
 
           {/* Private local targets require attestation too; loopback does not. */}

@@ -69,6 +69,7 @@ def validate_workflow_suite(cases: list[TestCaseInDB | dict]) -> dict[str, list[
     by_id = {str(item["id"]): item for case in cases if (item := _data(case)).get("id")}
     errors: dict[str, list[str]] = {}
     dependencies: dict[str, set[str]] = {}
+    ordering: dict[str, set[str]] = {}
     producers: dict[str, str] = {}
     duplicates: set[str] = set()
     references: dict[str, set[str]] = {}
@@ -79,6 +80,13 @@ def validate_workflow_suite(cases: list[TestCaseInDB | dict]) -> dict[str, list[
             errors.setdefault(case_id, []).append("Invalid or excessive workflow dependencies")
             deps = []
         dependencies[case_id] = set(deps)
+        after = metadata.get("run_after") or []
+        if not isinstance(after, list) or len(after) > _MAX_DEPENDENCIES or any(not isinstance(item, str) or not item for item in after):
+            errors.setdefault(case_id, []).append("Invalid or excessive ordering dependencies")
+            after = []
+        if case_id in after or set(after) - by_id.keys():
+            errors.setdefault(case_id, []).append("A required ordering predecessor is not in the approved suite")
+        ordering[case_id] = set(after) & by_id.keys()
         if len(dependencies[case_id]) != len(deps):
             errors.setdefault(case_id, []).append("Workflow dependencies must be unique")
         if case_id in dependencies[case_id] or dependencies[case_id] - by_id.keys():
@@ -112,10 +120,11 @@ def validate_workflow_suite(cases: list[TestCaseInDB | dict]) -> dict[str, list[
             references[case_id] = set()
 
     # Kahn's algorithm flags cyclic components and cases depending on them.
-    indegree = {case_id: len(deps & by_id.keys()) for case_id, deps in dependencies.items()}
+    edges = {case_id: (deps & by_id.keys()) | ordering.get(case_id, set()) for case_id, deps in dependencies.items()}
+    indegree = {case_id: len(deps) for case_id, deps in edges.items()}
     children: dict[str, set[str]] = {case_id: set() for case_id in by_id}
-    for case_id, deps in dependencies.items():
-        for dep in deps & by_id.keys():
+    for case_id, deps in edges.items():
+        for dep in deps:
             children[dep].add(case_id)
     queue = deque(case_id for case_id, count in indegree.items() if count == 0)
     while queue:
@@ -292,6 +301,7 @@ async def run_workflow_cases(
                 return
             errors = validation_errors.get(case_id)
             deps = set(case.metadata.depends_on)
+            after = set(case.metadata.run_after)
             if errors:
                 pending.pop(case_id)
                 await finish(case_id, make_result(case, "skipped", "; ".join(errors)))
@@ -300,7 +310,7 @@ async def run_workflow_cases(
                 pending.pop(case_id)
                 await finish(case_id, make_result(case, "skipped", "A required prerequisite did not pass"))
                 made_progress = True
-            elif deps.issubset(outcomes) and len(active) < max(1, concurrency):
+            elif deps.issubset(outcomes) and after.issubset(outcomes) and len(active) < max(1, concurrency):
                 state_changing = case.request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
                 active_state_change = any(by_id[active_id].request.method.upper() not in {"GET", "HEAD", "OPTIONS"} for active_id in active.values())
                 if active and (state_changing or active_state_change):

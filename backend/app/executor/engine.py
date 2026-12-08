@@ -168,6 +168,12 @@ class TestExecutor:
                 if run_context.is_cancelled():
                     result.dispatch_state = "cancelled"
                     return finish(result, start, "cancelled", "Cancelled before dispatch")
+                reserve = getattr(run_context, "reserve_dispatch", None)
+                if reserve is not None:
+                    # Budget reservation and the durable journal entry precede the network call.
+                    if not await reserve(result):
+                        result.dispatch_state = "prepared"
+                        return finish(result, start, "skipped", "Request budget exhausted")
                 result.dispatch_state = "dispatch_attempted"
                 result.dispatch_attempted = True
                 dispatch_start = time.perf_counter()
@@ -202,20 +208,36 @@ class TestExecutor:
                         if body.body_format in {"json", "form"}
                         else body.body_content
                     )
+                schema = test_case.expected.response_schema
+                resolver = getattr(run_context, "contract_resolver", None)
+                if resolver is not None:
+                    # The normalized contract, not the case, supplies the schema for the received status.
+                    schema, result.validated_contract = resolver(test_case, response.status_code,
+                                                                 response.headers.get("content-type"))
                 assertions = evaluate_assertions(
                     test_case.expected.assertions,
                     response.status_code,
                     dict(response.headers),
                     raw.decode("utf-8", errors="replace") if raw else None,
-                    test_case.expected.response_schema,
+                    schema,
                     test_case.expected.status_code,
                     elapsed,
                     truncated,
+                    allowed_status_codes=test_case.expected.accepted_statuses(),
                 )
                 result.assertions = [type(item)(**redact_assertion(item.model_dump(), secrets)) for item in assertions]
+                if resolver is not None and schema is not None and result.validated_contract is not None                         and raw and not truncated:
+                    from app.executor.contract import contract_mismatches
+                    try:
+                        parsed = json.loads(raw.decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError, RecursionError):
+                        parsed = None
+                    if parsed is not None:
+                        # Paths and keywords only; values stay in the redacted body evidence.
+                        result.validated_contract["mismatches"] = contract_mismatches(schema, parsed)
                 status = (
                     "error"
-                    if any(a.outcome == "not_evaluable" for a in assertions)
+                    if any(a.outcome in {"not_evaluable", "invalid_definition"} for a in assertions)
                     else "passed"
                     if all(a.result for a in assertions)
                     else "failed"
@@ -223,6 +245,9 @@ class TestExecutor:
                 return finish(result, start, status)
         except asyncio.CancelledError:
             result.dispatch_state = "cancelled"
+            if result.dispatch_attempted and response is None:
+                # dispatch_attempted stays true: the request may have reached the target.
+                return finish(result, start, "cancelled", "Execution cancelled after dispatch; target outcome unknown")
             return finish(result, start, "cancelled", "Execution cancelled")
         except Exception as exc:
             if result.dispatch_attempted and response is None:

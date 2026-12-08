@@ -148,9 +148,13 @@ async def test_session_needs_suite_approval_before_target_request(monkeypatch, t
             assert await result_repository.count_distinct_test_cases(result_doc["run_id"]) == 1
             ai_calls = await database.ai_calls.find({"session_id": session_id}).to_list(length=20)
             if use_ai:
-                assert {item["stage"] for item in ai_calls} == {"preflight", "generation"}
+                # gap_based: the validated deterministic baseline covers every applicable check of
+                # GET /items, so no generation request is made (only the provider preflight).
+                assert {item["stage"] for item in ai_calls} == {"preflight"}
                 assert all(item["actual_provider"] == "nim" and not item["fallback"] for item in ai_calls)
                 assert "fixture-key" not in str(ai_calls)
+                unit = await database.generation_units.find_one({"session_id": session_id})
+                assert unit["ai_calls"] == 0 and unit["gaps"] == [] and unit["status"] == "done"
             else:
                 assert ai_calls == []
 

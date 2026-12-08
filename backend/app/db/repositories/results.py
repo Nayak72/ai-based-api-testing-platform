@@ -28,6 +28,41 @@ class ResultRepository:
         doc["_id"] = result_insert.inserted_id
         return TestResultInDB(**doc)
 
+    async def reserve(self, result: TestResultBase) -> None:
+        """Journal an attempt before dispatch: plan, prepared request and reservation state."""
+        doc = result.model_dump(by_alias=True)
+        doc.update(_id=ObjectId(result.attempt_id), run_id=result.run_id, test_case_id=result.test_case_id,
+                   status="in_progress", dispatch_state="dispatch_reserved", dispatch_attempted=None,
+                   created_at=datetime.now(), journaled=True)
+        await self.collection.insert_one(doc)
+
+    async def finalize(self, result: TestResultBase) -> TestResultInDB:
+        """Complete a journaled attempt exactly once; insert attempts that were never journaled."""
+        if not result.attempt_id:
+            return await self.create(result)
+        doc = result.model_dump(by_alias=True)
+        doc.update(run_id=result.run_id, test_case_id=result.test_case_id, finalized_at=datetime.now())
+        doc.pop("_id", None)
+        updated = await self.collection.find_one_and_update(
+            {"_id": ObjectId(result.attempt_id), "status": "in_progress", "dispatch_state": "dispatch_reserved"},
+            {"$set": doc}, return_document=True)
+        if updated:
+            return TestResultInDB(**updated)
+        existing = await self.collection.find_one({"_id": ObjectId(result.attempt_id)}, {"_id": 1})
+        if existing:
+            # Already finalized or marked interrupted by recovery: never overwrite evidence.
+            raise RuntimeError("Attempt record is no longer awaiting its outcome")
+        return await self.create(result)
+
+    async def mark_unfinished(self, run_id) -> int:
+        """Recovery: reservations without a persisted outcome become explicit unknowns."""
+        outcome = await self.collection.update_many(
+            {"run_id": {"$in": [run_id, str(run_id)]}, "status": "in_progress", "dispatch_state": "dispatch_reserved"},
+            {"$set": {"status": "interrupted", "dispatch_state": "outcome_unknown", "dispatch_attempted": None,
+                      "error": "The process stopped after the request was reserved for dispatch; whether the target "
+                               "received it is unknown. It was not replayed automatically."}})
+        return outcome.modified_count
+
     async def bulk_create(self, results: list[TestResultBase]) -> int:
         if not results:
             return 0
@@ -77,8 +112,11 @@ class ResultRepository:
     async def attempt_history(self, run_id, test_case_id):
         query = {"run_id": {"$in": [run_id, str(run_id)]},
                  "test_case_id": {"$in": [test_case_id, str(test_case_id)]}}
-        cursor = self.collection.find(query, {"status": 1, "created_at": 1}).sort("created_at", -1)
-        return [{"id": str(row["_id"]), "status": row["status"], "created_at": row.get("created_at")}
+        cursor = self.collection.find(query, {"status": 1, "created_at": 1, "dispatch_state": 1,
+                                              "finalized_at": 1, "journaled": 1}).sort("created_at", -1)
+        return [{"id": str(row["_id"]), "status": row["status"], "created_at": row.get("created_at"),
+                 "dispatch_state": row.get("dispatch_state"), "journaled": bool(row.get("journaled")),
+                 "finalized_at": row.get("finalized_at")}
                 async for row in cursor]
 
     async def count_by_run(self, run_id: ObjectId, status: str | None = None, category: str | None = None) -> int:

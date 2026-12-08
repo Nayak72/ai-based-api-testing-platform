@@ -242,11 +242,14 @@ async def test_generation_deadline_preserves_already_written_functional_baseline
     from app.config import Settings
     from app.db.repositories import spec_repository, test_case_repository
 
-    settings = Settings(_env_file=None, ai_enabled=False, rag_enabled=False)
+    settings = Settings(_env_file=None, ai_enabled=False, rag_enabled=False, ai_generation_strategy="comprehensive")
     settings.ai_enabled = True
     settings.unit_deadline_seconds = 0.1
     monkeypatch.setattr(generation, "get_settings", lambda: settings)
-    spec = SimpleNamespace(parsed_spec={"paths": {"/items": {"get": {"responses": {"200": {"description": "OK"}}}}}})
+    spec = SimpleNamespace(parsed_spec={"paths": {"/items": {"get": {
+        "parameters": [{"name": "limit", "in": "query", "required": True,
+                        "schema": {"type": "integer", "minimum": 1, "maximum": 100}}],
+        "responses": {"200": {"description": "OK"}, "400": {"description": "Invalid"}}}}}})
     monkeypatch.setattr(spec_repository, "get_by_id", AsyncMock(return_value=spec))
     written = []
 
@@ -262,12 +265,16 @@ async def test_generation_deadline_preserves_already_written_functional_baseline
         await asyncio.Event().wait()
 
     orchestrator = generation.GenerationOrchestrator()
-    monkeypatch.setattr(orchestrator.generators["functional"], "generate_for_endpoint", stalled)
+    monkeypatch.setattr(orchestrator.enhancer, "enhance", stalled)
     try:
-        outcome = await orchestrator.generate_for_spec(str(ObjectId()), str(ObjectId()), ["functional"])
+        outcome = await orchestrator.generate_for_spec(str(ObjectId()), str(ObjectId()), ["functional", "malformed", "edge"])
     finally:
         await orchestrator.close()
-    assert entered == [1] and len(written) == 1 and outcome["failed"] == 1
+    # The validated baseline was written before the AI call started and survives its deadline.
+    baseline = len(written)
+    assert baseline >= 3 and entered == [baseline]
+    assert outcome["degraded"] == 1 and outcome["failed"] == 0 and outcome["done"] == 1
+    assert "deterministic cases retained" in outcome["errors"][0]
 
 
 @pytest.mark.asyncio
