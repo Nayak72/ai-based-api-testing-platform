@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from time import perf_counter
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 
@@ -11,6 +12,7 @@ from app.ai import create_orchestrator
 from app.ai.providers.base import ProviderError
 from app.config import get_settings
 from app.db.repositories import generation_unit_repository
+from app.generators.policy import summarize_units
 from app.generators.functional import EdgeGenerator, FunctionalGenerator, MalformedGenerator, SecurityGenerator
 from app.generators.deterministic import DeterministicGenerator
 from app.parsers import extract_endpoints
@@ -68,12 +70,6 @@ class GenerationOrchestrator:
             planned_subcats = plan_item.get("subcategories") or []
             subcategories = planned_subcats or (generator.SUBCATEGORIES if (session_id and self._intensity(session_id) == "aggressive") else ["all"])
             for subcategory in subcategories:
-                deterministic_cases = self.deterministic.generate(
-                    spec_id=spec_obj_id,
-                    endpoint=endpoint,
-                    category=category,
-                    subcategory=subcategory,
-                )
                 unit = None
                 if session_id:
                     unit = await generation_unit_repository.ensure(
@@ -83,6 +79,15 @@ class GenerationOrchestrator:
                         category=category,
                         subcategory=subcategory,
                     )
+                deterministic_cases = []
+                if only_failed and unit and unit.get("validation", {}).get("baseline"):
+                    existing_cases = await test_case_repository.list_by_session(
+                        session_id, endpoint_id=endpoint_id, category=category)
+                    deterministic_cases = [case for case in existing_cases
+                                           if case.unit_id == str(unit["_id"]) and case.metadata.generated_by == "deterministic"]
+                if not deterministic_cases and (not unit or unit.get("status") != "done"):
+                    deterministic_cases = self.deterministic.generate(spec_id=spec_obj_id, endpoint=endpoint,
+                                                                      category=category, subcategory=subcategory)
                 units.append((endpoint_by_id[endpoint_id], category, subcategory, unit, deterministic_cases))
 
         total = len(units)
@@ -122,23 +127,80 @@ class GenerationOrchestrator:
                 await generation_unit_repository.start(ObjectId(unit_id))
             await report(category, "progress", f"Generating {category}/{subcategory}: {endpoint['endpoint_id']}", {"done": done, "failed": failed, "total": total})
             async with semaphore:
+                baseline = deterministic_cases[:self.settings.max_tests_per_call]
+                for testcase in baseline:
+                    testcase.session_id = session_id
+                    testcase.unit_id = unit_id
+                    if subcategory != "all":
+                        testcase.subcategory = subcategory
+                async def record_validation(cases):
+                    if not unit or dry_run:
+                        return
+                    from app.agents.suite_review import validate_case
+                    accepted, rejected, baseline_hashes, enhanced = set(), set(), set(), set()
+                    for item in cases:
+                        fingerprint = item.metadata.request_hash
+                        errors = validate_case({**item.model_dump(), "id": "generation-preview"},
+                                               endpoint, self._intensity(session_id))
+                        if errors:
+                            rejected.add(fingerprint)
+                        else:
+                            accepted.add(fingerprint)
+                            if item.metadata.generated_by == "deterministic":
+                                baseline_hashes.add(fingerprint)
+                            else:
+                                enhanced.add(fingerprint)
+                    await generation_unit_repository.collection.update_one({"_id": unit["_id"]}, {"$set": {
+                        "validation": {"accepted": sorted(accepted), "rejected": sorted(rejected - accepted),
+                                       "baseline": sorted(baseline_hashes), "enhanced": sorted(enhanced)},
+                        "ai_selected": self.settings.ai_enabled}})
+
+                if baseline and not dry_run:
+                    new_baseline = [case for case in baseline if not getattr(case, "id", None)]
+                    if new_baseline:
+                        await test_case_repository.bulk_upsert(new_baseline)
+                    await record_validation(baseline)
+                    await report(category, "progress", "Saved deterministic baseline",
+                                 {"baseline_cases": len(baseline), "unit_id": unit_id})
+
+                activity = {"stage": "generation", "unit_id": unit_id, "endpoint_id": endpoint["endpoint_id"],
+                            "category": category, "method": "vector", "cache_hit": None,
+                            "status": "disabled", "sources_queried": [], "warnings": [], "passages": []}
+
+                async def record_retrieval():
+                    if unit and not dry_run:
+                        await generation_unit_repository.collection.update_one(
+                            {"_id": unit["_id"]}, {"$set": {"retrieval_activity": activity}})
+
                 async def generate_ai_cases():
                     if not self.settings.ai_enabled:
+                        await record_retrieval()
                         return []
                     chunks = []
                     if self.settings.rag_enabled:
+                        started_retrieval = perf_counter()
                         try:
                             from app.rag.retriever import get_retriever
                             query = f"{endpoint['method']} {endpoint['path']} {endpoint.get('summary', '')} {category} API testing"
-                            chunks = await get_retriever().retrieve(query, ["owasp_kb", "http_kb"], k=max(1, min(self.settings.rag_top_k, 10)))
+                            chunks = await get_retriever().retrieve(query, ["owasp_kb", "http_kb"], k=max(1, min(self.settings.rag_top_k, 10)), diagnostics=activity)
                             chunks = [chunk for chunk in chunks if chunk.score > 0.15]
                         except Exception as exc:
+                            activity["warnings"].append(type(exc).__name__)
                             logger.warning("RAG retrieval unavailable", error_type=type(exc).__name__)
-                    return await generator.generate_for_endpoint(
+                        activity["duration_ms"] = (perf_counter() - started_retrieval) * 1000
+                        activity["status"] = ("retrieved" if chunks else "failed" if activity["warnings"] else "no_relevant_context")
+                        activity["passages"] = [{"id": item.id, "collection": item.collection,
+                                                 "file": item.metadata.get("file"), "score": item.score} for item in chunks]
+                    await record_retrieval()
+                    generated = await generator.generate_for_endpoint(
                         spec_id=spec_obj_id, endpoint=endpoint, spec=spec.parsed_spec,
                         subcategory=subcategory, model=model or self.model, prompt_version=prompt_version,
                         rag_context=chunks,
                     )
+                    if chunks:
+                        activity["status"] = "context_supplied"
+                        await record_retrieval()
+                    return generated
 
                 call_task = asyncio.create_task(
                     generate_ai_cases()
@@ -156,7 +218,8 @@ class GenerationOrchestrator:
                             if unit:
                                 await generation_unit_repository.finish(ObjectId(unit_id), status="cancelled", error="Session cancelled")
                             raise asyncio.CancelledError
-                        test_cases = deterministic_cases + await call_task
+                        enhanced = await call_task
+                        test_cases = baseline + enhanced[:max(0, self.settings.max_tests_per_call - len(baseline))]
                     if subcategory != "all":
                         for testcase in test_cases:
                             testcase.subcategory = subcategory
@@ -165,8 +228,8 @@ class GenerationOrchestrator:
                     for testcase in test_cases:
                         testcase.session_id = session_id
                         testcase.unit_id = unit_id
-                    if not dry_run and test_cases:
-                        await test_case_repository.bulk_upsert(test_cases)
+                    if not dry_run and test_cases[len(baseline):]:
+                        await test_case_repository.bulk_upsert(test_cases[len(baseline):])
                     persisted_cases = await test_case_repository.list_by_session(
                         session_id, endpoint_id=endpoint["endpoint_id"], category=category
                     ) if session_id else []
@@ -179,6 +242,7 @@ class GenerationOrchestrator:
                     eligible_cases = [case for case in test_cases if not validate_case(
                         {**case.model_dump(), "id": "generation-preview"}, endpoint, self._intensity(session_id)
                     )]
+                    await record_validation(test_cases)
                     if not eligible_cases:
                         error = "No generated case passed contract and safety validation"
                         if unit:
@@ -213,12 +277,7 @@ class GenerationOrchestrator:
                         await asyncio.gather(call_task, return_exceptions=True)
                     # Contract-derived cases remain useful and safe when the
                     # optional AI enhancement is unavailable or malformed.
-                    if deterministic_cases and self.settings.ai_failure_policy == "deterministic" and isinstance(exc, (ProviderError, ValueError)):
-                        for testcase in deterministic_cases:
-                            testcase.session_id = session_id
-                            testcase.unit_id = unit_id
-                        if not dry_run:
-                            await test_case_repository.bulk_upsert(deterministic_cases)
+                    if baseline and self.settings.ai_failure_policy == "deterministic" and isinstance(exc, (ProviderError, ValueError, TimeoutError)):
                         persisted_cases = await test_case_repository.list_by_session(
                             session_id, endpoint_id=endpoint["endpoint_id"], category=category
                         ) if session_id else []
@@ -264,15 +323,15 @@ class GenerationOrchestrator:
         if unexpected:
             raise unexpected
 
-        # Coverage measures completed units against all approved units.
-        coverage = (total - failed) / total
+        summary = {"total": total, "done": total - failed, "failed": failed, "coverage": (total - failed) / total}
+        if session_id and not dry_run:
+            expected_units = {str(unit["_id"]) for _, _, _, unit, _ in units if unit}
+            persisted = await generation_unit_repository.list_for_session(session_id)
+            summary = summarize_units([unit for unit in persisted if str(unit["_id"]) in expected_units])
         return {
-            "total": total,
-            "done": total - failed,
-            "failed": failed,
+            **summary,
             "tokens": None if unknown_token_units else tokens,
             "unknown_token_units": unknown_token_units,
-            "coverage": coverage,
             "errors": errors,
             "root_cause": errors[0] if errors else None,
         }

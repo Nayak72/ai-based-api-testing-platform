@@ -1,0 +1,166 @@
+"""Record bounded evidence without reading files or consuming HTTP streams."""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import UTC, datetime
+from urllib.parse import parse_qs, urlencode
+
+from bson import ObjectId
+
+from app.db.models import BodyEvidence, PreparedRequest, TestResultBase
+from app.safety.redaction import redact, redact_url
+
+BODY_LIMIT = 51200
+
+
+def body_evidence(raw, media_type, *, present, secrets=(), truncated=False, limit=BODY_LIMIT):
+    media = (media_type or "").partition(";")[0].strip().lower()
+    info = BodyEvidence(
+        body_present=present,
+        body_size_bytes=None if truncated else len(raw),
+        body_truncated=truncated or len(raw) > limit,
+    )
+    if not present:
+        return info
+    if media == "application/json" or media.endswith("+json"):
+        info.body_format = "json"
+    elif media == "application/x-www-form-urlencoded":
+        info.body_format = "form"
+    elif media.startswith("text/"):
+        info.body_format = "text"
+    else:
+        info.body_format = "binary" if raw else "empty"
+    if info.body_truncated:
+        info.body_unavailable_reason = "Body exceeded the capture limit"
+    elif info.body_format == "binary":
+        info.body_unavailable_reason = "Unsupported media type; content omitted"
+    elif info.body_format == "empty":
+        info.body_content = ""
+    else:
+        try:
+            value = raw.decode("utf-8")
+            if info.body_format == "json":
+                value = json.loads(value, parse_constant=_reject_constant)
+            elif info.body_format == "form":
+                value = parse_qs(value, keep_blank_values=True)
+            info.body_content = redact(value, secrets)
+            info.body_redacted = info.body_content != value
+        except (ValueError, RecursionError):
+            info.body_unavailable_reason = "Body could not be safely decoded"
+    return info
+
+
+def _reject_constant(value):
+    raise ValueError("Unsupported JSON number")
+
+
+def identity_for(case):
+    if case.metadata.identity == "primary" and case.metadata.agent in {"anonymous", "secondary"}:
+        return case.metadata.agent
+    return case.metadata.identity
+
+
+def planned_request(case, secrets=()):
+    from app.executor.workflows import _case_references
+
+    request = case.request
+    try:
+        variables = sorted(_case_references(request.model_dump()))
+    except (TypeError, ValueError, RecursionError):
+        variables = None
+    if request.raw_body is not None:
+        media = request.content_type or next(
+            (v for k, v in request.headers.items() if k.lower() == "content-type"), None
+        )
+        body = body_evidence(request.raw_body.encode(), media, present=True, secrets=secrets)
+    else:
+        present = request.body is not None or request.json_null
+        raw = json.dumps(request.body, ensure_ascii=True).encode() if present else b""
+        body = body_evidence(raw, "application/json", present=present, secrets=secrets)
+        body.body_size_bytes = None  # A template has no serialized size.
+    return redact(
+        dict(
+            title=case.title,
+            intent=case.description,
+            method=request.method,
+            endpoint_template=redact_url(request.path, secrets),
+            headers=request.headers,
+            query_params=request.query_params,
+            body_evidence=body.model_dump(),
+            required_variables=variables,
+            dependencies=case.metadata.depends_on,
+            identity_reference=identity_for(case),
+            generation_source=case.metadata.generated_by,
+            expected_status=case.expected.status_code,
+            rag_sources=case.metadata.rag_sources,
+        ),
+        secrets,
+    )
+
+
+def new_attempt(case, context, secrets=()):
+    return TestResultBase(
+        run_id=context.run_id,
+        session_id=context.config.session_id,
+        test_case_id=case.id,
+        endpoint_id=case.endpoint_id,
+        category=case.category,
+        status="blocked",
+        evidence_version=2,
+        attempt_id=str(ObjectId()),
+        started_at=datetime.now(UTC),
+        dispatch_state="not_prepared",
+        dispatch_attempted=False,
+        planned_request=planned_request(case, secrets),
+    )
+
+
+def finish(result, start, status, reason=None):
+    result.status = status
+    result.error = reason
+    result.finished_at = datetime.now(UTC)
+    result.duration_ms = (time.perf_counter() - start) * 1000
+    return result
+
+
+def prepared_request(request, identity, present, secrets):
+    media = request.headers.get("content-type")
+    body = body_evidence(request.content, media, present=present, secrets=secrets)
+    serialized = None
+    if present and not body.body_unavailable_reason:
+        if not body.body_redacted:
+            serialized = request.content.decode("utf-8")
+        elif body.body_format == "form":
+            serialized = urlencode(body.body_content, doseq=True)
+        elif body.body_format == "json":
+            serialized = json.dumps(body.body_content, ensure_ascii=False)
+        else:
+            serialized = body.body_content
+    return PreparedRequest(
+        serialized_body=serialized,
+        method=request.method,
+        url=redact_url(str(request.url), secrets),
+        headers=redact(dict(request.headers), secrets),
+        identity_reference=identity,
+        query_params=redact({k: request.url.params.get_list(k) for k in request.url.params}, secrets),
+        content_type=media,
+        body=body.body_content,
+        body_evidence=body,
+    )
+
+
+def configured_secrets(context):
+    config = context.config
+    return list(context.known_secrets) + [
+        a.token for a in (config.auth_override, config.spec_auth_config, config.auth_secondary) if a and a.token
+    ]
+
+
+def undispatched(case, context, status, reason):
+    start = time.perf_counter()
+    result = new_attempt(case, context, configured_secrets(context))
+    if status == "cancelled":
+        result.dispatch_state = "cancelled"
+    return finish(result, start, status, redact(reason, configured_secrets(context)))

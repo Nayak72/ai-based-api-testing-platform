@@ -240,7 +240,7 @@ class BaseGenerator(ABC):
                 generation_prompt_hash=prompt_hash,
                 tokens_used=response.tokens_used,
                 request_hash=self._compute_request_hash({"endpoint_id": endpoint["endpoint_id"], "category": tc.category,
-                    "subcategory": tc.subcategory, "request": tc.request.model_dump(),
+                    "subcategory": tc.subcategory, "request": tc.request.fingerprint_data(),
                     "expected": tc.expected.model_dump(), "identity": tc.metadata.identity}),
                 rag_sources=[{"id": chunk.id, "collection": chunk.collection, "file": chunk.metadata.get("file")} for chunk in (rag_context or [])],
                 identity=tc.metadata.identity,

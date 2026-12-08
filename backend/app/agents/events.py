@@ -74,12 +74,13 @@ async def publish(event: AgentEvent) -> None:
         from app.db.mongo import get_collection
 
         col = get_collection("agent_events")
-        payload = event.to_dict()
+        from app.safety.redaction import redact
+        payload = redact(event.to_dict())
         payload.pop("event_id", None)
         result = await col.insert_one(payload)
         event.event_id = str(result.inserted_id)
     except Exception as e:
-        logger.warning("Failed to persist agent event", error=str(e))
+        logger.warning("Failed to persist agent event", error_type=type(e).__name__)
 
     subs = _subscribers.get(event.session_id, [])
     for q in list(subs):

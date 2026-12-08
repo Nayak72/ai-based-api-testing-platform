@@ -5,8 +5,10 @@ import structlog
 from bson import ObjectId
 
 from app.config import get_settings
-from app.db.models import AuthConfig, RequestSent, ResponseReceived, RunConfig, RunSummary, TestCaseInDB, TestResultBase
+from app.db.models import AuthConfig, RunConfig, RunSummary, TestCaseInDB, TestResultBase
 from app.db.repositories import result_repository, run_repository, test_case_repository
+from app.executor.metrics import execution_metrics
+from app.executor.evidence import undispatched
 from app.executor.engine import TestExecutor
 
 logger = structlog.get_logger()
@@ -74,6 +76,25 @@ class RunContext:
         self.cancelled = False
         self.cancel_timeout = 10.0
 
+        self.encrypted_auth: dict[str, tuple[str, str]] = {}
+        self.known_secrets: set[str] = set()
+
+    def auth_for(self, identity):
+        if identity == "anonymous":
+            return None
+        if identity in self.encrypted_auth:
+            from app.core.security import decrypt_value
+            kind, ciphertext = self.encrypted_auth[identity]
+            config = AuthConfig(type=kind, token=decrypt_value(ciphertext))
+            if identity == "secondary":
+                self.config.auth_secondary = config
+            else:
+                self.config.auth_override = config
+            del self.encrypted_auth[identity]
+        if identity == "secondary":
+            return self.config.auth_secondary
+        return self.config.auth_override or self.config.spec_auth_config
+
     def add_task(self, test_case_id: str, task: asyncio.Task):
         self.in_flight_tasks[test_case_id] = task
 
@@ -120,41 +141,11 @@ class RunOrchestrator:
             # Persist updated config
             await run_repository.update_config(run_obj_id, run.config)
 
-        # Session credentials are encrypted at rest and never placed in the
-        # public run document. Resolve them only in this worker immediately
-        # before execution.
-        if run.config.auth_secret_ref:
-            from app.core.security import decrypt_value
-            from app.db.mongo import get_collection
-
-            try:
-                session = await get_collection("sessions").find_one(
-                    {"_id": ObjectId(run.config.auth_secret_ref), "user_id": user_obj_id}
-                )
-                if session and session.get("auth_token_encrypted") and session.get("auth_type"):
-                    run.config.auth_override = AuthConfig(
-                        type=session["auth_type"], token=decrypt_value(session["auth_token_encrypted"])
-                    )
-                if session and session.get("secondary_auth_token_encrypted") and session.get("secondary_auth_type"):
-                    run.config.auth_secondary = AuthConfig(
-                        type=session["secondary_auth_type"], token=decrypt_value(session["secondary_auth_token_encrypted"])
-                    )
-            except Exception as exc:
-                logger.error("Unable to resolve encrypted session credentials", error=type(exc).__name__)
-                await run_repository.update_status(run_obj_id, "failed")
-                return
-
-        # Keep resolved credentials only in memory. Reloading the durable run
-        # below must not discard them or persist their plaintext values.
-        resolved_auth = run.config.auth_override
-        resolved_secondary_auth = run.config.auth_secondary
-        await run_repository.update_status(run_obj_id, "running")
-        await run_repository.update_started_at(run_obj_id)
+        if not await run_repository.update_status(run_obj_id, "running"):
+            return
         run = await run_repository.get_by_id(run_obj_id, user_obj_id)
         if not run:
             return
-        run.config.auth_override = resolved_auth
-        run.config.auth_secondary = resolved_secondary_auth
 
         # Server-enforce mode limits (cannot be overridden by client)
         if run.config.mode == "online":
@@ -192,6 +183,13 @@ class RunOrchestrator:
                 )
                 if not session:
                     raise RuntimeError("An approved active session is required for execution")
+                if run.config.auth_secret_ref:
+                    if run.config.auth_secret_ref != run.config.session_id:
+                        raise ValueError("Credential reference is outside the approved session")
+                    for identity, prefix in (("primary", ""), ("secondary", "secondary_")):
+                        kind = session.get(prefix + "auth_type")
+                        if kind:
+                            context.encrypted_auth[identity] = (kind, session.get(prefix + "auth_token_encrypted") or "")
                 test_cases = [TestCaseInDB(**item) for item in session.get("approved_suite_snapshot", [])]
                 fingerprint = [{**tc.model_dump(exclude={"id"}), "id": str(tc.id)} for tc in test_cases]
                 if not fingerprint or suite_hash(fingerprint) != session.get("approved_suite_hash"):
@@ -207,7 +205,7 @@ class RunOrchestrator:
             selected_cases = list(filtered_cases)
             # A resumed run reuses durable results and dispatches only cases that
             # have not already produced a result.
-            existing = await result_repository.list_by_run(run_obj_id, limit=10000)
+            existing = await result_repository.all_by_run(run_obj_id)
             completed_case_ids = {str(result.test_case_id) for result in existing}
             filtered_cases = [tc for tc in filtered_cases if str(tc.id) not in completed_case_ids]
             remaining_budget = max(0, run.config.max_total_requests - len(existing))
@@ -232,23 +230,17 @@ class RunOrchestrator:
                     max_total_requests=run.config.max_total_requests,
                 )
             for tc in omitted_cases:
-                await result_repository.create(TestResultBase(
-                    run_id=run_obj_id, test_case_id=tc.id, endpoint_id=tc.endpoint_id, category=tc.category,
-                    status="skipped", request_sent=RequestSent(method=tc.request.method, url="", headers={}),
-                    response=ResponseReceived(status_code=0, duration_ms=0), error="Request budget exhausted",
-                ))
+                await result_repository.create(undispatched(tc, context, "skipped", "Request budget exhausted"))
             selected_count = len(selected_cases)
             logger.info("Starting test execution", run_id=run_id, selected_cases=selected_count, dispatch_count=len(filtered_cases))
 
             passed = failed = errors = skipped = blocked = 0
-            processed_count = executed_count = persistence_errors = 0
+            processed_count = persistence_errors = 0
             last_persistence_error = None
 
             async def persist_workflow_result(result: TestResultBase) -> bool:
-                nonlocal passed, failed, errors, skipped, blocked, processed_count, executed_count, persistence_errors, last_persistence_error
+                nonlocal passed, failed, errors, skipped, blocked, processed_count, persistence_errors, last_persistence_error
                 processed_count += 1
-                if result.status not in {"skipped", "blocked"}:
-                    executed_count += 1
                 try:
                     persisted = await result_repository.create(result)
                 except Exception as exc:
@@ -305,12 +297,19 @@ class RunOrchestrator:
                     data = {**case.model_dump(exclude={"id"}), "id": str(case.id)}
                     errors = validate_case(data, endpoint, run.config.intensity, identities, resolved_path_fixtures=resolved_fixtures)
                     if errors:
-                        return TestResultBase(run_id=context.run_id, test_case_id=case.id, endpoint_id=case.endpoint_id,
-                                              category=case.category, status="blocked",
-                                              request_sent=RequestSent(method=case.request.method, url="", headers={}),
-                                              response=ResponseReceived(status_code=0, duration_ms=0),
-                                              error="Resolved case failed validation: " + "; ".join(errors))
-                return await self._execute_single(executor, context, case)
+                        return undispatched(case, context, "blocked", "Resolved case failed validation: " + "; ".join(errors))
+                result = await self._execute_single(executor, context, case)
+                if run.config.session_id and case.category == "functional" and result.response:
+                    from app.generators.deterministic import DeterministicGenerator
+                    code = result.response.status_code
+                    schema = DeterministicGenerator._response_schema(endpoint, code)
+                    if (code == case.expected.status_code and 200 <= code < 300 and schema
+                            and schema == case.expected.response_schema and schema.get("type") == "object"
+                            and isinstance(schema.get("required"), list)
+                            and all(isinstance(key, str) for key in schema["required"])):
+                        result.validated_contract = {"status": code, "media_type": "application/json",
+                            "required_properties": schema["required"], "spec_id": str(run.spec_id)}
+                return result
 
             from app.executor.workflows import run_workflow_cases
             await run_workflow_cases(
@@ -320,16 +319,10 @@ class RunOrchestrator:
                 persist=persist_workflow_result, cancelled=is_cancelled, concurrency=run.config.concurrency,
             )
 
-            persisted_results = await result_repository.list_by_run(run_obj_id, limit=10000)
-            persisted_count = len(persisted_results)
-            reconciled = RunSummary(
-                total=persisted_count,
-                passed=sum(r.status == "passed" for r in persisted_results),
-                failed=sum(r.status == "failed" for r in persisted_results),
-                errors=sum(r.status == "error" for r in persisted_results),
-                skipped=sum(r.status == "skipped" for r in persisted_results),
-                blocked=sum(r.status == "blocked" for r in persisted_results),
-            )
+            persisted_results = await result_repository.all_by_run(run_obj_id)
+            metrics = execution_metrics(persisted_results, run.config.test_case_ids)
+            persisted_count = metrics["total"]
+            reconciled = RunSummary(**metrics)
             completed_at = datetime.now(UTC)
             run_after_execution = await run_repository.get_by_id(run_obj_id, user_obj_id)
             if run_after_execution and run_after_execution.started_at:
@@ -344,7 +337,7 @@ class RunOrchestrator:
             await run_repository.reconcile_results(
                 run_obj_id,
                 selected_count=selected_count,
-                executed_count=executed_count + sum(result.status not in {"skipped", "blocked"} for result in existing),
+                executed_count=metrics["dispatched_cases"],
                 persisted_count=persisted_count,
                 summary_count=reconciled.total,
                 insertion_errors=persistence_errors,
@@ -353,7 +346,7 @@ class RunOrchestrator:
             )
             coverage = build_owasp_coverage(selected_cases, persisted_results)
             await run_repository.collection.update_one({"_id": run_obj_id}, {"$set": {"owasp_coverage": coverage}})
-            logger.info("Execution reconciliation", run_id=run_id, selected=selected_count, executed=executed_count + len(completed_case_ids), persisted=persisted_count, summary=reconciled.total, persistence_errors=persistence_errors, database=get_settings().mongodb_db, collection="test_results")
+            logger.info("Execution reconciliation", run_id=run_id, selected=selected_count, executed=metrics["dispatched_cases"], persisted=persisted_count, summary=reconciled.total, persistence_errors=persistence_errors, database=get_settings().mongodb_db, collection="test_results")
 
             # Existing persisted rows may contain errors even if this worker
             # did not dispatch any cases. A result count can also hide missing
@@ -364,7 +357,6 @@ class RunOrchestrator:
                 else "completed_with_errors" if incomplete or missing_ids or persistence_errors else "completed"
             )
             await run_repository.update_status(run_obj_id, final_status)
-            await run_repository.update_completed_at(run_obj_id)
 
             logger.info(
                 "Run completed",
@@ -399,88 +391,3 @@ class RunOrchestrator:
             await context.cancel_all()
         else:
             await run_repository.update_status(run_id, "cancelled")
-
-    async def retry_failed(self, run_id: ObjectId):
-        failed_results = await result_repository.list_by_run(run_id, status="failed")
-        error_results = await result_repository.list_by_run(run_id, status="error")
-
-        all_failed = failed_results + error_results
-        if not all_failed:
-            return
-
-        run_doc = await run_repository.collection.find_one({"_id": run_id})
-        if not run_doc:
-            return
-
-        await run_repository.update_status(run_id, "running")
-
-        test_case_ids = [r.test_case_id for r in all_failed]
-
-        test_cases = []
-        for tc_id in test_case_ids:
-            tc = await test_case_repository.get_by_id(tc_id)
-            if tc:
-                test_cases.append(tc)
-
-        run_config = RunConfig(**run_doc.get("config", {}))
-
-        executor = TestExecutor(
-            max_concurrent_requests=run_config.concurrency,
-            request_timeout=run_config.timeout_seconds,
-            max_retries=run_config.retry_failed,
-        )
-
-        context = RunContext(run_id, run_config)
-        self.active_runs[str(run_id)] = context
-
-        try:
-            tasks = []
-            for tc in test_cases:
-                if context.is_cancelled():
-                    break
-                task = asyncio.create_task(self._execute_single(executor, context, tc))
-                context.add_task(str(tc.id), task)
-                tasks.append(task)
-
-            retry_write_errors = 0
-            for task in asyncio.as_completed(tasks):
-                try:
-                    result = await task
-                    existing_res = next(r for r in all_failed if r.test_case_id == result.test_case_id)
-
-                    replaced = await result_repository.replace_execution(
-                        existing_res.id, result, attempt=existing_res.attempt + 1
-                    )
-                    if not replaced:
-                        retry_write_errors += 1
-                        logger.error("Retry result was not persisted", result_id=str(existing_res.id))
-                except Exception as e:
-                    retry_write_errors += 1
-                    logger.exception("Retry execution exception", run_id=str(run_id), error_type=type(e).__name__)
-
-            persisted_results = await result_repository.list_by_run(run_id, limit=10000)
-            summary = RunSummary(
-                total=len(persisted_results),
-                passed=sum(result.status == "passed" for result in persisted_results),
-                failed=sum(result.status == "failed" for result in persisted_results),
-                errors=sum(result.status == "error" for result in persisted_results),
-                skipped=sum(result.status == "skipped" for result in persisted_results),
-                blocked=sum(result.status == "blocked" for result in persisted_results),
-            )
-            await run_repository.replace_summary(run_id, summary)
-            await run_repository.reconcile_results(
-                run_id,
-                selected_count=summary.total,
-                executed_count=summary.total,
-                persisted_count=summary.total,
-                summary_count=summary.total,
-                insertion_errors=retry_write_errors,
-                last_error="retry persistence failure" if retry_write_errors else None,
-            )
-            await run_repository.update_status(
-                run_id, "completed_with_errors" if summary.errors or retry_write_errors else "completed"
-            )
-
-        finally:
-            await executor.close()
-            self.active_runs.pop(str(run_id), None)

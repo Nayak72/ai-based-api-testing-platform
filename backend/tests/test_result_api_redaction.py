@@ -30,6 +30,7 @@ async def test_result_endpoints_redact_legacy_evidence_and_keep_owner_scope(monk
         return run if requested_user == owner and requested_id == run_id else None
 
     monkeypatch.setattr(run_repository, "get_by_id", owned_run)
+    monkeypatch.setattr(result_repository, "attempt_history", AsyncMock(return_value=[]))
     monkeypatch.setattr(result_repository, "get_by_id", AsyncMock(return_value=legacy))
     monkeypatch.setattr(result_repository, "list_by_run", AsyncMock(return_value=[legacy]))
     monkeypatch.setattr(result_repository, "count_by_run", AsyncMock(return_value=1))

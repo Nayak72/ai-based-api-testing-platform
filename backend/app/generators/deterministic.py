@@ -112,7 +112,7 @@ class DeterministicGenerator:
 
     @staticmethod
     def _case(spec_id: ObjectId, endpoint_id: str, category: str, subcategory: str, title: str, description: str, request: RequestTemplate, status_code: int, endpoint: dict) -> TestCaseCreate:
-        request_data = request.model_dump()
+        request_data = request.fingerprint_data()
         response_schema = DeterministicGenerator._response_schema(endpoint, status_code) if category in {"functional", "edge"} else None
         fingerprint = {"endpoint_id": endpoint_id, "category": category, "subcategory": subcategory,
                        "request": request_data, "expected_status": status_code, "response_schema": response_schema, "identity": "primary"}

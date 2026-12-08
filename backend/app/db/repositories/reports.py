@@ -36,20 +36,16 @@ class ReportRepository:
             "generated_at": now,
             "file_size_bytes": file_size_bytes,
         }
-        result = await self.collection.find_one_and_update(
-            {"run_id": report.run_id},
-            {"$set": doc},
-            upsert=True,
-            return_document=True,
-        )
-        return ReportInDB(**result)
+        doc["_id"] = ObjectId(report.version) if report.version else ObjectId()
+        await self.collection.insert_one(doc)
+        return ReportInDB(**doc)
 
     async def get_by_id(self, report_id: ObjectId) -> ReportInDB | None:
         doc = await self.collection.find_one({"_id": report_id})
         return ReportInDB(**doc) if doc else None
 
     async def get_by_run(self, run_id: ObjectId) -> ReportInDB | None:
-        doc = await self.collection.find_one({"run_id": run_id})
+        doc = await self.collection.find_one({"run_id": run_id}, sort=[("generated_at", -1), ("_id", -1)])
         return ReportInDB(**doc) if doc else None
 
     async def list_by_user(self, user_id: ObjectId, skip: int = 0, limit: int = 20) -> list[ReportInDB]:

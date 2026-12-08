@@ -139,6 +139,27 @@ export interface Run {
   analysis_completed_at?: string | null
 }
 
+export interface BodyEvidence {
+  body_present: boolean
+  body_format: string
+  body_content: unknown
+  body_size_bytes: number | null
+  body_truncated: boolean
+  body_redacted: boolean
+  body_unavailable_reason: string | null
+}
+
+interface RequestEvidence {
+  method: string
+  url?: string
+  endpoint_template?: string
+  headers: Record<string, string>
+  query_params: Record<string, unknown>
+  body_evidence: BodyEvidence
+  identity_reference: string
+  intent?: string
+}
+
 export interface Result {
   id: string
   run_id: string
@@ -146,13 +167,22 @@ export interface Result {
   endpoint_id: string
   category: string
   status: string
-  request_sent: {
+  planned_request: RequestEvidence | null
+  prepared_request: RequestEvidence | null
+  dispatch_state: string | null
+  dispatch_attempted: boolean | null
+  evidence_version: number
+  attempt_id: string | null
+  duration_ms: number | null
+  attempt_history?: Array<{ id: string; status: string; created_at: string }>
+  request_sent: null | {
     method: string
     url: string
     headers: Record<string, string>
     body: any
   }
-  response: {
+  response: null | {
+    body_evidence?: BodyEvidence
     status_code: number
     headers: Record<string, string>
     body: any
@@ -181,6 +211,8 @@ export interface Result {
 }
 
 export interface Report {
+  version?: string
+  formats_available?: string[]
   id: string
   run_id: string
   user_id: string
@@ -253,10 +285,21 @@ export const runsApi = {
 }
 
 // Reports
+interface RetrievalActivity {
+  stage: string; endpoint_id?: string; status: string; method: string; duration_ms?: number
+  cache_hit?: boolean | null; sources_queried?: string[]; knowledge_version?: string; warnings?: string[]; warning?: string
+  passages?: Array<{ id: string; text?: string }>
+}
+
 export interface ReportData {
-  summary: { total: number; passed: number; failed: number; errors: number; skipped: number; blocked: number; inconclusive: number; pass_rate: number | null; assertion_pass_rate: number | null; persisted_summary_mismatch: boolean }
+  generation_metrics?: { validated_cases: number | null; rejected_cases: number | null; baseline_unit_coverage: number | null; validated_unit_coverage: number | null }
+  retrieval_activity?: RetrievalActivity[]
+  summary: { prepared_cases?: number; dispatched_cases?: number; responses_received?: number; total: number; passed: number; failed: number; errors: number; skipped: number; blocked: number; inconclusive: number; pass_rate: number | null; assertion_pass_rate: number | null; persisted_summary_mismatch: boolean }
   finding_summary: { confirmed: number; suspected: number; inconclusive: number; dismissed: number }
-  findings: Array<{ finding_id: string; endpoint_id: string; confirmation_status?: string; title?: string; confidence_reason?: string }>
+  findings: Array<{ finding_id: string; endpoint_id: string; confirmation_status?: string; title?: string; confidence_reason?: string
+    finding_type?: string; severity?: string; category?: string; recommendation?: string
+    evidence_result_ids?: string[]; rag_sources?: Array<{ id: string; text?: string }>
+    recommendation_detail?: { technical_guidance: string } }>
 }
 
 export const reportsApi = {
@@ -266,6 +309,7 @@ export const reportsApi = {
   get: (reportId: string) => api.get<Report>(`/reports/${reportId}`),
   download: (reportId: string, format: 'html' | 'pdf') => api.get(`/reports/${reportId}/download`, { params: { format }, responseType: 'blob' }),
   getByRun: (runId: string) => api.get<Report>(`/reports/runs/${runId}`),
+  snapshot: (reportId: string) => api.get<ReportData>(`/reports/${reportId}/download`, { params: { format: 'json' } }),
   exportJson: (runId: string) => api.get<ReportData>(`/reports/runs/${runId}/json`),
 }
 

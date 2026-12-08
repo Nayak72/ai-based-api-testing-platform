@@ -1,3 +1,1 @@
-from app.analyzer.engine import ResultAnalyzer
-
-__all__ = ["ResultAnalyzer"]
+"""Evidence-based analysis of completed assessments."""

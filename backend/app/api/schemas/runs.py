@@ -36,6 +36,16 @@ class RunConfigSchema(BaseModel):
 
 
 class RunSummarySchema(BaseModel):
+    cancelled: int = 0
+    inconclusive: int = 0
+    attempt_records: int | None = None
+    prepared_cases: int | None = None
+    dispatched_cases: int | None = None
+    responses_received: int | None = None
+    pass_rate: float | None = None
+    response_coverage: float | None = None
+    dispatch_coverage: float | None = None
+    assertion_pass_rate: float | None = None
     total: int = 0
     passed: int = 0
     failed: int = 0
@@ -113,8 +123,20 @@ class ResultResponse(BaseModel):
     endpoint_id: str
     category: str
     status: str
-    request_sent: dict
-    response: dict
+    request_sent: dict | None
+    validated_contract: dict | None = None
+    session_id: str | None = None
+    planned_request: dict | None = None
+    prepared_request: dict | None = None
+    dispatch_state: str | None = None
+    dispatch_attempted: bool | None = None
+    attempt_history: list[dict] = Field(default_factory=list)
+    evidence_version: int = 1
+    attempt_id: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    duration_ms: float | None = None
+    response: dict | None
     assertions: list[dict]
     error: str | None
     llm_analysis: dict | None

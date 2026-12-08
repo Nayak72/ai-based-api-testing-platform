@@ -5,12 +5,18 @@ import json
 import re
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-_SECRET_FIELDS = {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "api_key", "apikey", "access_token", "refresh_token", "password", "secret", "token"}
+_SECRET_FIELDS = {"api-key", "client_secret", "client-secret", "x-auth-token", "x-access-token", "id_token", "passwd", "session_id_token", "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "api_key", "apikey", "access_token", "refresh_token", "password", "secret", "token"}
+
+
+def _mask(value):
+    if isinstance(value, list):
+        return ["[REDACTED]" for _ in value]
+    return "[REDACTED]"
 
 
 def redact(value, secrets=()):
     if isinstance(value, dict):
-        return {key: "[REDACTED]" if str(key).casefold() in _SECRET_FIELDS else redact(item, secrets) for key, item in value.items()}
+        return {key: _mask(item) if str(key).casefold() in _SECRET_FIELDS else redact(item, secrets) for key, item in value.items()}
     if isinstance(value, list):
         return [redact(item, secrets) for item in value]
     if isinstance(value, str):
@@ -50,6 +56,8 @@ def redact_assertion(value: dict, secrets=()) -> dict:
         result["evidence"] = "[REDACTED]"
         if isinstance(definition, dict):
             definition["value"] = "[REDACTED]"
+    if any(result.get(key) != value.get(key) for key in ("expected", "actual", "evidence")):
+        result["message"] = "Sensitive assertion value redacted"
     return result
 
 

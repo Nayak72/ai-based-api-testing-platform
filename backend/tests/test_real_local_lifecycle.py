@@ -55,7 +55,12 @@ async def test_real_mongodb_and_vulnshop_reviewed_lifecycle(monkeypatch, tmp_pat
     app.dependency_overrides[get_current_user_id] = fake_user
     try:
         await client.admin.command("ping")
+        await database.reports.create_index("run_id", unique=True)
+        old_report = {"_id": ObjectId(), "run_id": ObjectId(), "user_id": user_id, "format": "html"}
+        await database.reports.insert_one(old_report.copy())
         await mongo.create_indexes()
+        assert await database.reports.find_one({"_id": old_report["_id"]}) == old_report
+        assert "run_id_1" not in await database.reports.index_information()
         async with httpx.AsyncClient(trust_env=False) as target_client:
             spec_response = await target_client.get(f"{target}/openapi.json")
             spec_response.raise_for_status()
@@ -90,7 +95,18 @@ async def test_real_mongodb_and_vulnshop_reviewed_lifecycle(monkeypatch, tmp_pat
             results = (await api.get(f"/api/v1/runs/{run_id}/results")).json()
             assert results["total"] == 1 and results["results"][0]["status"] == "passed"
             assert urlsplit(results["results"][0]["request_sent"]["url"]).path == "/public/health"
+            evidence = results["results"][0]
+            assert evidence["prepared_request"]["body_evidence"]["body_present"] is False
+            assert evidence["dispatch_state"] == "response_received"
             assert (await api.get(f"/api/v1/reports/runs/{run_id}/json")).status_code == 200
+            first = await database.reports.find_one({"run_id": ObjectId(run_id)})
+            assert first["formats_available"] == ["html", "json", "pdf"]
+            from pathlib import Path
+            snapshot = Path(first["json_path"]).read_bytes()
+            regenerated = await api.post("/api/v1/reports", json={"run_id": run_id, "format": "both"})
+            assert regenerated.status_code == 200
+            assert await database.reports.count_documents({"run_id": ObjectId(run_id)}) == 2
+            assert snapshot == Path(first["json_path"]).read_bytes()
             assert await database.test_results.count_documents({"run_id": ObjectId(run_id)}) == 1
     finally:
         app.dependency_overrides.pop(get_current_user_id, None)

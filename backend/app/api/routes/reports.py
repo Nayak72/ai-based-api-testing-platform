@@ -1,4 +1,5 @@
-import os
+from pathlib import Path
+from app.config import get_settings
 
 import structlog
 from bson import ObjectId
@@ -18,6 +19,21 @@ from app.reports.generator import ReportGenerator
 logger = structlog.get_logger()
 
 router = APIRouter()
+
+
+def _report_response(report):
+    return ReportResponse(
+        id=str(report.id),
+        run_id=str(report.run_id),
+        user_id=str(report.user_id),
+        format=report.format,
+        html_path=report.html_path,
+        pdf_path=report.pdf_path,
+        generated_at=report.generated_at,
+        version=report.version, report_data_hash=report.report_data_hash,
+        formats_available=report.formats_available, generation_status=report.generation_status,
+        generation_errors=report.generation_errors, file_size_bytes=report.file_size_bytes,
+    )
 
 
 @router.get("/runs/{run_id}/json")
@@ -75,16 +91,7 @@ async def list_reports(
 
     return ReportListResponse(
         reports=[
-            ReportResponse(
-                id=str(r.id),
-                run_id=str(r.run_id),
-                user_id=str(r.user_id),
-                format=r.format,
-                html_path=r.html_path,
-                pdf_path=r.pdf_path,
-                generated_at=r.generated_at,
-                file_size_bytes=r.file_size_bytes,
-            )
+            _report_response(r)
             for r in reports
         ],
         total=total,
@@ -104,20 +111,11 @@ async def get_report(report_id: str, user_id: CurrentUserId):
     if not report or report.user_id != user_id:
         raise HTTPException(status_code=404, detail="Report not found")
 
-    return ReportResponse(
-        id=str(report.id),
-        run_id=str(report.run_id),
-        user_id=str(report.user_id),
-        format=report.format,
-        html_path=report.html_path,
-        pdf_path=report.pdf_path,
-        generated_at=report.generated_at,
-        file_size_bytes=report.file_size_bytes,
-    )
+    return _report_response(report)
 
 
 @router.get("/{report_id}/download")
-async def download_report(report_id: str, user_id: CurrentUserId, format: str = Query("html", pattern="^(html|pdf)$")):
+async def download_report(report_id: str, user_id: CurrentUserId, format: str = Query("html", pattern="^(html|pdf|json)$")):
     try:
         obj_id = ObjectId(report_id)
     except Exception:
@@ -127,13 +125,14 @@ async def download_report(report_id: str, user_id: CurrentUserId, format: str = 
     if not report or report.user_id != user_id:
         raise HTTPException(status_code=404, detail="Report not found")
 
-    file_path = report.html_path if format == "html" else report.pdf_path
-    if not file_path or not os.path.exists(file_path):
+    recorded = getattr(report, f"{format}_path")
+    root = Path(get_settings().reports_dir).resolve()
+    filename = (f"assessment_{report.run_id}_{report.id}.{format}" if report.version
+                else f"run_{report.run_id}.{format}")
+    file_path = root / filename
+    if not recorded or Path(recorded).resolve() != file_path or file_path.is_symlink() or not file_path.is_file():
         raise HTTPException(status_code=404, detail="Report file not found")
-
-    media_type = "text/html" if format == "html" else "application/pdf"
-    filename = os.path.basename(file_path)
-
+    media_type = {"html": "text/html", "pdf": "application/pdf", "json": "application/json"}[format]
     return FileResponse(path=file_path, media_type=media_type, filename=filename)
 
 
@@ -152,13 +151,4 @@ async def get_latest_report_for_run(run_id: str, user_id: CurrentUserId):
     if not report:
         raise HTTPException(status_code=404, detail="No report found for this run")
 
-    return ReportResponse(
-        id=str(report.id),
-        run_id=str(report.run_id),
-        user_id=str(report.user_id),
-        format=report.format,
-        html_path=report.html_path,
-        pdf_path=report.pdf_path,
-        generated_at=report.generated_at,
-        file_size_bytes=report.file_size_bytes,
-    )
+    return _report_response(report)

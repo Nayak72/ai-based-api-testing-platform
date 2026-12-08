@@ -116,7 +116,16 @@ async def create_indexes() -> None:
     await db.test_results.create_index("test_case_id")
 
     # reports
-    await db.reports.create_index("run_id", unique=True)
+    await db.reports.create_index([("run_id", 1), ("generated_at", -1)])
+    # Older deployments allowed only one report per run. Retain every document.
+    for name, index in (await db.reports.index_information()).items():
+        if index.get("unique") and list(index["key"]) == [("run_id", 1)]:
+            from pymongo.errors import OperationFailure
+            try:
+                await db.reports.drop_index(name)
+            except OperationFailure as exc:
+                if exc.code != 27:  # Concurrent startup already removed the old index.
+                    raise
     await db.reports.create_index([("user_id", 1), ("generated_at", -1)])
 
     # sessions

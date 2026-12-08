@@ -3,7 +3,7 @@ from enum import StrEnum
 from typing import Annotated, Any, Literal
 
 from bson import ObjectId
-from pydantic import BaseModel, ConfigDict, Field, GetCoreSchemaHandler, GetJsonSchemaHandler, field_validator
+from pydantic import BaseModel, ConfigDict, Field, GetCoreSchemaHandler, GetJsonSchemaHandler, field_validator, model_validator
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
 
@@ -201,8 +201,16 @@ class RequestTemplate(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     query_params: dict[str, Any] = Field(default_factory=dict)
     body: Any | None = None
+    json_null: bool = False
     raw_body: str | None = None
     content_type: str | None = None
+
+
+    def fingerprint_data(self):
+        fields = self.model_dump()
+        if not self.json_null:
+            fields.pop("json_null", None)
+        return fields
 
 
 class TestCaseMetadata(BaseModel):
@@ -279,6 +287,16 @@ class RunConfig(BaseModel):
 
 
 class RunSummary(BaseModel):
+    cancelled: int = 0
+    inconclusive: int = 0
+    attempt_records: int | None = None
+    prepared_cases: int | None = None
+    dispatched_cases: int | None = None
+    responses_received: int | None = None
+    pass_rate: float | None = None
+    response_coverage: float | None = None
+    dispatch_coverage: float | None = None
+    assertion_pass_rate: float | None = None
     total: int = 0
     passed: int = 0
     failed: int = 0
@@ -356,7 +374,26 @@ class RequestSent(BaseModel):
     body: Any | None = None
 
 
+class BodyEvidence(BaseModel):
+    body_present: bool
+    body_format: str = "none"
+    body_content: Any = None
+    body_size_bytes: int | None = None
+    body_truncated: bool = False
+    body_redacted: bool = False
+    body_unavailable_reason: str | None = None
+
+
+class PreparedRequest(RequestSent):
+    serialized_body: str | None = None
+    identity_reference: str
+    query_params: dict[str, list[str]]
+    content_type: str | None
+    body_evidence: BodyEvidence
+
+
 class ResponseReceived(BaseModel):
+    body_evidence: BodyEvidence | None = None
     status_code: int
     headers: dict[str, str] = Field(default_factory=dict)
     body: Any | None = None
@@ -398,8 +435,38 @@ class TestResultBase(BaseModel):
     endpoint_id: str
     category: str
     status: str
-    request_sent: RequestSent
-    response: ResponseReceived
+    session_id: str | None = None
+    request_sent: RequestSent | None = None  # Compatibility projection or historical record.
+    response: ResponseReceived | None = None
+    validated_contract: dict | None = None
+    planned_request: dict | None = None
+    prepared_request: PreparedRequest | None = None
+    dispatch_state: Literal["not_prepared", "prepared", "dispatch_attempted", "response_received", "transport_error", "cancelled"] | None = None
+    dispatch_attempted: bool | None = None
+    evidence_version: int = 1
+    attempt_id: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    duration_ms: float | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_legacy(cls, values):
+        if not isinstance(values, dict) or values.get("evidence_version", 1) != 1:
+            return values
+        data = dict(values)
+        response = data.get("response")
+        if isinstance(response, BaseModel):
+            response = response.model_dump()
+        if response and response.get("status_code"):
+            data.update(dispatch_state="response_received", dispatch_attempted=True,
+                        duration_ms=response.get("duration_ms"))
+        else:
+            data["response"] = None
+        if data.get("_id") or data.get("id"):
+            data["attempt_id"] = str(data.get("_id") or data["id"])
+        return data
+
     assertions: list[AssertionResult] = Field(default_factory=list)
     error: str | None = None
     llm_analysis: LLMAnalysis | None = None
@@ -416,6 +483,13 @@ class TestResultInDB(TestResultBase):
 
 
 class ReportBase(BaseModel):
+    version: str | None = None
+    session_id: str | None = None
+    json_path: str | None = None
+    report_data_hash: str | None = None
+    formats_available: list[str] = Field(default_factory=list)
+    generation_status: str | None = None
+    generation_errors: dict[str, str] = Field(default_factory=dict)
     run_id: PyObjectId
     user_id: PyObjectId
     format: str = "html"

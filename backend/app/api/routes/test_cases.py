@@ -187,7 +187,7 @@ async def update_test_case(spec_id: str, test_case_id: str, user_id: CurrentUser
     if tc.session_id:
         from app.agents.suite_review import reserve_suite_write, suite_lock
         async with suite_lock(tc.session_id):
-            async with reserve_suite_write(tc.session_id, user_id) as reservation:
+            async with reserve_suite_write(tc.session_id, user_id, operation="edit", case_id=tc_obj_id) as reservation:
                 return await _update_case_locked(spec_obj_id, tc_obj_id, user_id, request, spec, reservation)
     return await _update_case_locked(spec_obj_id, tc_obj_id, user_id, request, spec)
 
@@ -234,6 +234,7 @@ async def _update_case_locked(spec_obj_id, tc_obj_id, user_id, request, spec, re
         cases = [{**sibling.model_dump(exclude={"id"}), "id": str(sibling.id)} for sibling in siblings if sibling.id != tc.id]
         validation_errors.extend(validate_workflow_suite([*cases, candidate]).get(str(tc.id), []))
     if reservation:
+        update_data["last_suite_write"] = reservation.token
         reservation.begin_write()
     result = await test_case_repository.collection.find_one_and_update(
         {"_id": tc_obj_id}, {"$set": update_data}, return_document=True
@@ -279,7 +280,7 @@ async def delete_test_case(spec_id: str, test_case_id: str, user_id: CurrentUser
     if tc.session_id:
         from app.agents.suite_review import reserve_suite_write, suite_lock
         async with suite_lock(tc.session_id):
-            async with reserve_suite_write(tc.session_id, user_id) as reservation:
+            async with reserve_suite_write(tc.session_id, user_id, operation="delete", case_id=tc_obj_id) as reservation:
                 reservation.begin_write()
                 await test_case_repository.delete(tc_obj_id)
                 reservation.complete_write()

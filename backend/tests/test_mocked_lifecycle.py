@@ -124,7 +124,10 @@ async def test_session_needs_suite_approval_before_target_request(monkeypatch, t
             assert response.status_code == 200, response.text
             session = (await client.get(f"/api/v1/sessions/{session_id}")).json()
             assert calls == [("GET", "http://127.0.0.1:8001/items")]
-            assert session["status"] == "completed_with_errors"  # simulated PDF unavailability
+            assert session["status"] == "completed"  # An export failure is recorded on its version.
+            saved_report = await database.reports.find_one({})
+            assert saved_report["generation_errors"] == {"pdf": "RuntimeError"}
+            assert saved_report["formats_available"] == ["html", "json"]
             run = (await client.get(f"/api/v1/runs/{session['run_id']}")).json()
             assert run["summary"]["passed"] == 1
             results = (await client.get(f"/api/v1/runs/{session['run_id']}/results")).json()
@@ -153,10 +156,11 @@ async def test_session_needs_suite_approval_before_target_request(monkeypatch, t
 
             # PDF failure is retried from persisted evidence without generating
             # cases again, probing providers, or repeating target requests.
-            retry = await client.post(f"/api/v1/sessions/{session_id}/retry-stage", json={"stage": "report"})
+            retry = await client.post("/api/v1/reports", json={"run_id": session["run_id"], "format": "both"})
             assert retry.status_code == 200, retry.text
             after = (await client.get(f"/api/v1/sessions/{session_id}")).json()
-            assert after["status"] == "completed_with_errors"  # the PDF failure is still simulated
+            assert after["status"] == "completed"
+            assert await database.reports.count_documents({}) == 2
             assert calls == [("GET", "http://127.0.0.1:8001/items")]
             assert len(await database.ai_calls.find({"session_id": session_id}).to_list(length=20)) == len(ai_calls)
     finally:

@@ -9,12 +9,14 @@ import math
 from contextlib import asynccontextmanager
 from urllib.parse import unquote, urlsplit
 
-_SECRET_KEYS = {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "api_key", "apikey", "access_token", "refresh_token", "password", "secret", "token"}
+from app.safety.redaction import redact as redact_sensitive
+
 _SUITE_LOCKS: dict[str, asyncio.Lock] = {}
 
 
 class SuiteWriteReservation:
-    def __init__(self):
+    def __init__(self, token):
+        self.token = token
         self.write_in_flight = False
 
     def begin_write(self):
@@ -29,8 +31,33 @@ def suite_lock(session_id: str) -> asyncio.Lock:
     return _SUITE_LOCKS.setdefault(session_id, asyncio.Lock())
 
 
+async def reconcile_suite_write(session, user_id):
+    """Release only a stale, identifiable operation whose commit is observable."""
+    from bson import ObjectId
+    from datetime import UTC, datetime, timedelta
+    from app.db.mongo import get_collection
+
+    token = session.get("suite_write_pending")
+    operation = session.get("suite_write_operation")
+    case_id = session.get("suite_write_case_id")
+    if not ObjectId.is_valid(token) or not case_id or operation not in {"edit", "delete"}:
+        return False
+    if datetime.now(UTC) - ObjectId(token).generation_time < timedelta(minutes=5):
+        return False
+    record = await get_collection("test_cases").find_one({"_id": case_id}, {"last_suite_write": 1})
+    complete = (record is None if operation == "delete" else record and record.get("last_suite_write") == token)
+    if not complete:
+        return False
+    query = {"_id": session["_id"], "user_id": user_id, "status": "waiting_approval",
+             "suite_approved": {"$ne": True}, "suite_write_pending": token, "suite_version": session["suite_version"]}
+    outcome = await get_collection("sessions").update_one(query, {"$unset": {
+        "suite_write_pending": "", "suite_write_operation": "", "suite_write_case_id": ""},
+        "$inc": {"suite_version": 1}})
+    return outcome.modified_count == 1
+
+
 @asynccontextmanager
-async def reserve_suite_write(session_id: str, user_id):
+async def reserve_suite_write(session_id: str, user_id, *, operation=None, case_id=None):
     """Block approval across workers while a case mutation is in progress.
 
     The reservation intentionally has no automatic expiry: an interrupted
@@ -46,29 +73,19 @@ async def reserve_suite_write(session_id: str, user_id):
         {"_id": ObjectId(session_id), "user_id": user_id, "status": "waiting_approval",
          "waiting_reason": "suite_approval", "suite_approved": {"$ne": True},
          "suite_write_pending": {"$exists": False}},
-        {"$set": {"suite_write_pending": token}, "$inc": {"suite_version": 1}},
+        {"$set": {"suite_write_pending": token, "suite_write_operation": operation, "suite_write_case_id": case_id}, "$inc": {"suite_version": 1}},
     )
     if result.modified_count != 1:
         raise HTTPException(status_code=409, detail="Suite is unavailable or being edited; reload before continuing")
-    reservation = SuiteWriteReservation()
+    reservation = SuiteWriteReservation(token)
     try:
         yield reservation
     finally:
         if not reservation.write_in_flight:
             await sessions.update_one(
                 {"_id": ObjectId(session_id), "suite_write_pending": token},
-                {"$unset": {"suite_write_pending": ""}},
+                {"$unset": {"suite_write_pending": "", "suite_write_operation": "", "suite_write_case_id": ""}},
             )
-
-
-def redact_sensitive(value):
-    if isinstance(value, dict):
-        return {key: "[REDACTED]" if str(key).casefold() in _SECRET_KEYS else redact_sensitive(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [redact_sensitive(item) for item in value]
-    if isinstance(value, str):
-        return re.sub(r'(?i)(["\']?(?:password|api[_-]?key|access_token|refresh_token|token|secret)["\']?\s*[:=]\s*["\']?)[^\s,;&"\'}]+', r'\1[REDACTED]', value)
-    return value
 
 
 def within_plan(case: dict, plan: dict) -> bool:
@@ -284,9 +301,12 @@ def validate_case(case: dict, endpoint: dict | None, intensity: str, identities:
                 violations.extend(_schema_errors(value, schema, name))
         body_spec = endpoint.get("request_body") or {}
         body, raw_body = request.get("body"), request.get("raw_body")
-        if body_spec.get("required") and body is None and raw_body is None:
+        json_null = request.get("json_null", False)
+        if json_null and (body is not None or raw_body is not None):
+            errors.append("Conflicting body representations")
+        if body_spec.get("required") and body is None and raw_body is None and not json_null:
             violations.append(("body", "Required request body is missing"))
-        if body is not None:
+        if body is not None or json_null:
             content = body_spec.get("content") or {}
             content_type = request.get("content_type") or "application/json"
             if content_type != "application/json" or content_type not in content:
@@ -334,6 +354,11 @@ def validate_case(case: dict, endpoint: dict | None, intensity: str, identities:
 
 def suite_hash(cases: list[dict]) -> str:
     relevant = [{key: case.get(key) for key in ("id", "endpoint_id", "category", "subcategory", "request", "expected", "metadata")} for case in cases]
+    for item in relevant:
+        request = item.get("request")
+        if isinstance(request, dict) and request.get("json_null") is False:
+            # Preserve approved hashes created before explicit JSON null was supported.
+            item["request"] = {key: value for key, value in request.items() if key != "json_null"}
     relevant.sort(key=lambda item: item["id"])
     encoded = json.dumps(relevant, sort_keys=True, separators=(",", ":"), default=str).encode()
     return hashlib.sha256(encoded).hexdigest()

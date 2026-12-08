@@ -70,7 +70,13 @@ class RunRepository:
             update["started_at"] = now
         elif status in ("completed", "completed_with_errors", "failed", "cancelled"):
             update["completed_at"] = now
-        result = await self.collection.find_one_and_update({"_id": run_id}, {"$set": update}, return_document=True)
+        terminal = ["completed", "completed_with_errors", "failed", "cancelled"]
+        query = {"_id": run_id, "status": {"$nin": terminal}}
+        if status == "running":
+            query["status"] = "pending"
+        elif status in {"completed", "completed_with_errors"}:
+            query["status"] = "running"
+        result = await self.collection.find_one_and_update(query, {"$set": update}, return_document=True)
         return TestRunInDB(**result) if result else None
 
     async def increment_summary(self, run_id: ObjectId, field: str, amount: int = 1) -> None:

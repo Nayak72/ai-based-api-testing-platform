@@ -62,3 +62,22 @@ async def test_missing_chromadb_returns_no_retrieval_results(monkeypatch, tmp_pa
     block_optional_imports(monkeypatch, "chromadb")
     retriever = Retriever(ChromaStore(str(tmp_path)), FixtureEmbedder())
     assert await retriever.retrieve("fixture query", ["owasp_kb"]) == []
+
+
+@pytest.mark.asyncio
+async def test_local_model_initialization_and_encoding_leave_event_loop_available(monkeypatch):
+    import asyncio
+    import threading
+    from app.rag.embeddings import SentenceTransformerEmbedder
+
+    embedder = SentenceTransformerEmbedder("fixture")
+    main = threading.get_ident()
+    calls = []
+    def load():
+        assert threading.get_ident() != main
+        if embedder._model is None:
+            calls.append("load")
+            embedder._model = SimpleNamespace(encode=lambda texts: SimpleNamespace(tolist=lambda: [[1] for _ in texts]))
+    monkeypatch.setattr(embedder, "_load", load)
+    assert await asyncio.gather(embedder.embed(["one"]), embedder.embed(["two"])) == [[[1]], [[1]]]
+    assert calls == ["load"]

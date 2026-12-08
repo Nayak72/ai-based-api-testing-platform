@@ -12,7 +12,8 @@ import asyncio
 from collections import deque
 from typing import Any, Awaitable, Callable
 
-from app.db.models import RequestSent, ResponseReceived, TestCaseInDB, TestResultBase
+from app.executor.evidence import configured_secrets, planned_request, undispatched
+from app.db.models import TestCaseInDB, TestResultBase
 
 _NAME = r"[A-Za-z_][A-Za-z0-9_]{0,63}"
 _REFERENCE = re.compile(r"\{\{(" + _NAME + r")\}\}\Z")
@@ -187,7 +188,7 @@ def extract_variables(case: TestCaseInDB, result: TestResultBase) -> dict[str, A
     rules = case.metadata.extract
     if not rules:
         return {}
-    if result.status != "passed" or result.response.body_truncated or result.response.body is None:
+    if result.status != "passed" or result.response is None or result.response.body_truncated or result.response.body is None:
         raise ValueError("Prerequisite response is not complete and successful")
     body = result.response.body
     if isinstance(body, str):
@@ -238,12 +239,12 @@ async def run_workflow_cases(
     active: dict[asyncio.Task, str] = {}
 
     def make_result(case: TestCaseInDB, status: str, reason: str) -> TestResultBase:
-        return TestResultBase(run_id=context.run_id, test_case_id=case.id, endpoint_id=case.endpoint_id,
-                              category=case.category, status=status,
-                              request_sent=RequestSent(method=case.request.method, url="", headers={}),
-                              response=ResponseReceived(status_code=0, duration_ms=0), error=reason)
+        return undispatched(case, context, status, reason)
 
     async def finish(case_id: str, result: TestResultBase) -> None:
+        # The executor saw a resolved copy. Keep the approved template separately.
+        if by_id[case_id].metadata.depends_on or result.planned_request is None:
+            result.planned_request = planned_request(by_id[case_id], configured_secrets(context))
         new_variables: dict[str, Any] = {}
         if result.status == "passed":
             try:
@@ -262,11 +263,10 @@ async def run_workflow_cases(
             try:
                 result = await task
             except asyncio.CancelledError:
-                if context.is_cancelled():
-                    # Cancellation may have interrupted a request after sending;
-                    # its outcome is unknown, so do not invent a result.
-                    continue
-                raise
+                if not context.is_cancelled():
+                    raise
+                result = make_result(by_id[case_id], "cancelled", "Cancelled before dispatch evidence was returned")
+                result.dispatch_attempted = None
             except Exception as exc:
                 result = make_result(by_id[case_id], "error", f"Execution failed: {type(exc).__name__}")
             await finish(case_id, result)
@@ -276,6 +276,9 @@ async def run_workflow_cases(
         # cancellation request. Preserve their evidence before returning.
         await context.cancel_all()
         await drain_done(set(active))
+        for case_id, case in pending.items():
+            await finish(case_id, make_result(case, "cancelled", "Cancelled before dispatch"))
+        pending.clear()
 
     while pending or active:
         if context.is_cancelled() or await cancelled():

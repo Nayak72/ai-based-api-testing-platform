@@ -110,7 +110,10 @@ async def test_cancellation_during_scheduling_persists_completed_evidence():
         existing=[], budget_skipped_ids=set(), context=context, execute=execute, persist=persist,
         cancelled=cancelled, concurrency=3)
     assert dispatched == [first.id, second.id]
-    assert len(persisted) == 1 and persisted[0].test_case_id == first.id and persisted[0].status == "passed"
+    assert {r.test_case_id: r.status for r in persisted} == {first.id: "passed", second.id: "cancelled", third.id: "cancelled"}
+    assert next(r for r in persisted if r.test_case_id == second.id).dispatch_attempted is None
+    cancelled_result = next(r for r in persisted if r.test_case_id == third.id)
+    assert cancelled_result.dispatch_attempted is False and cancelled_result.response is None
     assert context.is_cancelled()
 
 

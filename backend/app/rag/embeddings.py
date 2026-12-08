@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import asyncio
+from threading import Lock
 
 import structlog
 
@@ -50,6 +52,7 @@ class SentenceTransformerEmbedder(Embedder):
     def __init__(self, model: str) -> None:
         self.model_name = model
         self._model = None
+        self._encode_lock = Lock()
 
     def _load(self) -> None:
         if self._model is None:
@@ -62,9 +65,9 @@ class SentenceTransformerEmbedder(Embedder):
                 raise ImportError("Local RAG dependencies are unavailable. From backend, run: python -m pip install -e '.[rag]'") from exc
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
-        import asyncio
+        def encode():
+            with self._encode_lock:
+                self._load()
+                return self._model.encode(texts).tolist()
 
-        self._load()
-        loop = asyncio.get_event_loop()
-        embeddings = await loop.run_in_executor(None, lambda: self._model.encode(texts).tolist())
-        return embeddings
+        return await asyncio.to_thread(encode)

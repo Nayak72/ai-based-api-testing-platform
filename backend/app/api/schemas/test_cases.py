@@ -24,6 +24,7 @@ class RequestTemplateSchema(BaseModel):
     headers: dict[str, str] = {}
     query_params: dict[str, Any] = {}
     body: Any | None = None
+    json_null: bool = False
     raw_body: str | None = None
     content_type: str | None = None
 

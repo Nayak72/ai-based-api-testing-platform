@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
-import { useRun, useRunResults, useCancelRun, useRetryFailed, useAnalyzeRun, useGenerateReport } from '../hooks/useRuns'
+import { useRun, useRunResults, useCancelRun, useAnalyzeRun, useGenerateReport } from '../hooks/useRuns'
 import { Card, CardHeader, CardTitle, CardContent, CardDescription } from '../components/ui/Card'
 import { Button } from '../components/ui/Button'
 import { Badge, StatusBadge, SeverityBadge } from '../components/ui/Badge'
 import { Table, Pagination } from '../components/ui/Table'
 import { Modal, ConfirmDialog } from '../components/ui/Modal'
 import { usePolling } from '../hooks/usePolling'
-import { PlayCircle, ArrowsClockwise, FileText, Brain } from '@phosphor-icons/react'
+import { PlayCircle, FileText, Brain } from '@phosphor-icons/react'
 import { clsx } from 'clsx'
 import { formatDistanceToNow } from 'date-fns'
 import toast from 'react-hot-toast'
@@ -21,13 +21,11 @@ export function RunDetail() {
   const [reportDialogOpen, setReportDialogOpen] = useState(false)
   const [reportFormat, setReportFormat] = useState<'html' | 'pdf' | 'both'>('html')
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false)
-  const [confirmRetryOpen, setConfirmRetryOpen] = useState(false)
   const [analysisRequested, setAnalysisRequested] = useState(false)
 
   const { data: runData, isLoading: runLoading, refetch: refetchRun } = useRun(runId!)
   const { data: resultsData, isLoading: resultsLoading, refetch: refetchResults } = useRunResults(runId!, resultPage, resultPageSize, statusFilter || undefined, categoryFilter || undefined)
   const cancelMutation = useCancelRun()
-  const retryMutation = useRetryFailed()
   const analyzeMutation = useAnalyzeRun()
   const generateReportMutation = useGenerateReport()
 
@@ -70,19 +68,6 @@ export function RunDetail() {
       toast.error(err.response?.data?.detail || 'Failed to cancel')
     } finally {
       setConfirmCancelOpen(false)
-    }
-  }
-
-  const handleRetry = async () => {
-    try {
-      await retryMutation.mutateAsync(runId!)
-      toast.success('Retry started')
-      refetchRun()
-      refetchResults()
-    } catch (err: any) {
-      toast.error(err.response?.data?.detail || 'Failed to retry')
-    } finally {
-      setConfirmRetryOpen(false)
     }
   }
 
@@ -149,10 +134,7 @@ export function RunDetail() {
             </Button>
           )}
           {canRetry && (
-            <Button variant="secondary" size="sm" onClick={() => setConfirmRetryOpen(true)}>
-              <ArrowsClockwise className="h-4 w-4" />
-              Retry Failed
-            </Button>
+            <span className="text-sm text-zinc-500">Replay requires a new reviewed assessment.</span>
           )}
           {canAnalyze && (
             <Button variant="secondary" size="sm" onClick={handleAnalyze} loading={analyzeMutation.isPending || analysisRunning} disabled={analysisRunning}>
@@ -234,12 +216,12 @@ export function RunDetail() {
             <CardContent>
               {analysisRunning && (
                 <div className="mb-4 rounded-xl border border-blue-200 bg-blue-50 p-4 text-sm text-blue-800 dark:border-blue-900 dark:bg-blue-950/30 dark:text-blue-200" role="status">
-                  Analysis is running: {run.analysis_completed ?? 0} of {run.analysis_total ?? 0} results processed. This page will refresh as findings are saved.
+                  Reviewing persisted observations. This page will refresh as findings are saved.
                 </div>
               )}
               {run.analysis_status === 'completed' && (
                 <div className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200">
-                  Analysis complete: {run.analysis_completed ?? 0} results analyzed.
+                  Evidence review complete · {run.analysis_completed ?? 0} findings recorded.
                 </div>
               )}
               {run.analysis_status === 'completed_with_errors' && (
@@ -314,7 +296,7 @@ export function RunDetail() {
                         </td>
                         <td className="font-mono text-sm text-zinc-900 dark:text-zinc-50 max-w-[250px] truncate">{row.endpoint_id}</td>
                         <td><StatusBadge status={row.status} /></td>
-                        <td className="text-zinc-500 dark:text-zinc-400 text-sm">{row.response.duration_ms}ms</td>
+                        <td className="text-zinc-500 dark:text-zinc-400 text-sm">{row.duration_ms == null ? '—' : row.duration_ms.toFixed(1) + ' ms'}</td>
                         <td>
                           {row.llm_analysis ? (
                             <SeverityBadge severity={row.llm_analysis.risk_level} />
@@ -368,7 +350,7 @@ export function RunDetail() {
                 <div className="text-sm text-zinc-600 dark:text-zinc-400 space-y-1">
                   <div>Concurrency: {run.config.concurrency}</div>
                   <div>Timeout: {run.config.timeout_seconds}s</div>
-                  <div>Retries: {run.config.retry_failed}</div>
+                  <div>Automatic retries disabled</div>
                   <div>Categories: {run.config.categories.join(', ')}</div>
                 </div>
               </div>
@@ -406,17 +388,6 @@ export function RunDetail() {
         confirmText="Cancel Run"
         variant="danger"
         loading={cancelMutation.isPending}
-      />
-
-      <ConfirmDialog
-        isOpen={confirmRetryOpen}
-        onClose={() => setConfirmRetryOpen(false)}
-        onConfirm={handleRetry}
-        title="Retry Failed Tests"
-        message="This will re-run only the failed and errored test cases from this run."
-        confirmText="Retry"
-        variant="primary"
-        loading={retryMutation.isPending}
       />
 
       <Modal

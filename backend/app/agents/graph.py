@@ -17,7 +17,7 @@ from bson import ObjectId
 from app.agents.events import AgentEvent, publish
 from app.agents.state import SessionState
 from app.agents.stages import CancelToken, StageTracker, emit_terminal
-from app.generators.policy import coverage_decision
+from app.generators.policy import coverage_decision, summarize_units
 
 logger = structlog.get_logger()
 _PREFLIGHT_ERROR_CODES = frozenset({
@@ -223,7 +223,7 @@ async def resume_after_plan_approval(state: SessionState) -> SessionState:
             metrics = metrics or {}
             if "done" in metrics:
                 await tracker.progress("generate", metrics["done"], metrics.get("failed", 0), metrics.get("total", 0))
-            if message.startswith(("Generated", "Unit failed")):
+            if message.startswith(("Generated", "Unit failed", "Saved")):
                 await publish(
                     AgentEvent(
                         session_id=session_id,
@@ -244,10 +244,7 @@ async def resume_after_plan_approval(state: SessionState) -> SessionState:
 
                 prior_units = await generation_unit_repository.list_for_session(session_id)
                 generation_result = {
-                    "total": len(prior_units),
-                    "done": sum(unit.get("status") in {"done", "skipped"} for unit in prior_units),
-                    "failed": sum(unit.get("status") == "failed" for unit in prior_units),
-                    "coverage": sum(unit.get("status") in {"done", "skipped"} for unit in prior_units) / max(1, len(prior_units)),
+                    **summarize_units(prior_units),
                     "root_cause": None,
                 }
             else:

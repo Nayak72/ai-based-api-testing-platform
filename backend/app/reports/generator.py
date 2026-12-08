@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import json
 from pathlib import Path
 
 import structlog
@@ -8,7 +10,9 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from app.config import get_settings
 from app.db.models import ReportBase, TestRunInDB
 from app.db.repositories import report_repository, result_repository, run_repository
-from app.reports.data import ReportData, make_report_data
+from app.executor.metrics import latest_attempts
+from app.safety.redaction import redact
+from app.reports.data import AssessmentReportData, make_report_data
 
 logger = structlog.get_logger()
 
@@ -31,6 +35,10 @@ class ReportGenerator:
         report = await self.collect_data(run_id, user_id)
         run = report.run
 
+        encoded = json.dumps(report.to_json(), ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
+        json_path = self.reports_dir / f"assessment_{run.id}_{report.report_id}.json"
+        json_path.write_bytes(encoded)
+        errors = {}
         html_path = None
         pdf_path = None
 
@@ -41,15 +49,21 @@ class ReportGenerator:
             try:
                 pdf_path = await asyncio.to_thread(self._generate_pdf_sync, html_path, run)
             except Exception as exc:
+                errors["pdf"] = type(exc).__name__
                 logger.warning("PDF generation failed; retaining HTML report", error=type(exc).__name__)
 
-        file_size = 0
+        if format in {"pdf", "both"} and not pdf_path:
+            errors.setdefault("pdf", "PDF renderer unavailable")
+        file_size = len(encoded)
         if html_path and Path(html_path).exists():
             file_size += Path(html_path).stat().st_size
         if pdf_path and Path(pdf_path).exists():
             file_size += Path(pdf_path).stat().st_size
 
-        report_base = ReportBase(run_id=run_id, user_id=user_id, format=format)
+        report_base = ReportBase(run_id=run_id, user_id=user_id, format=format, version=report.report_id,
+            session_id=run.config.session_id, json_path=str(json_path), report_data_hash=hashlib.sha256(encoded).hexdigest(),
+            formats_available=["html", "json"] + (["pdf"] if pdf_path else []),
+            generation_status="partial" if errors else "completed", generation_errors=errors)
         await report_repository.create(
             report_base,
             html_path=html_path,
@@ -60,19 +74,41 @@ class ReportGenerator:
         logger.info("Report generated", run_id=str(run_id), html=html_path, pdf=pdf_path)
         return {"html_available": bool(html_path), "pdf_available": bool(pdf_path)}
 
-    async def collect_data(self, run_id: ObjectId, user_id: ObjectId) -> ReportData:
+    async def collect_data(self, run_id: ObjectId, user_id: ObjectId) -> AssessmentReportData:
         """Build the same owner-scoped data model for each report format."""
         run = await run_repository.get_by_id(run_id, user_id)
         if not run:
             logger.error("Run not found for report", run_id=str(run_id))
             raise ValueError("Run not found")
 
-        results = await result_repository.list_by_run(run_id, limit=10000)
+        results = await result_repository.all_by_run(run_id)
         from app.db.mongo import get_collection
         findings = await get_collection("assessment_findings").find({"run_id": str(run.id), "user_id": str(user_id)}).to_list(length=10000)
-        return make_report_data(run, results, findings, self.settings.report_disclaimer)
+        data = make_report_data(run, results, findings, self.settings.report_disclaimer)
+        session_id = run.config.session_id
+        if session_id and ObjectId.is_valid(session_id):
+            session = await get_collection("sessions").find_one(
+                {"_id": ObjectId(session_id), "user_id": user_id},
+                {"specification_hash": 1, "suite_version": 1, "approved_suite_hash": 1,
+                 "ai_config_snapshot": 1, "stages": 1})
+            if session:
+                snapshot = session.get("ai_config_snapshot") or {}
+                calls = await get_collection("ai_calls").find({"session_id": session_id},
+                    {"_id": 0, "stage": 1, "actual_provider": 1, "actual_model": 1, "duration_ms": 1,
+                     "tokens_used": 1, "fallback": 1, "status": 1}).to_list(length=10000)
+                units = await get_collection("generation_units").find({"session_id": session_id},
+                    {"_id": 0, "endpoint_id": 1, "category": 1, "status": 1, "retrieval_activity": 1, "validation": 1, "ai_selected": 1}).to_list(length=10000)
+                data.assessment = redact({
+                    "session_id": session_id, "specification_hash": session.get("specification_hash"),
+                    "suite_version": session.get("suite_version"), "approved_suite_hash": session.get("approved_suite_hash"),
+                    "approved_case_ids": run.config.test_case_ids, "ai_calls": calls, "generation_units": units,
+                    "rag_enabled": snapshot.get("rag_enabled"), "embedding_model": snapshot.get("embedding_model"),
+                    "stages": {key: {field: stage.get(field) for field in ("status", "started_at", "finished_at")}
+                               for key, stage in (session.get("stages") or {}).items() if isinstance(stage, dict)},
+                })
+        return data
 
-    async def _generate_html(self, report: ReportData) -> str:
+    async def _generate_html(self, report: AssessmentReportData) -> str:
         template = self.jinja_env.get_template("report.html")
         run, results = report.run, report.results
         summary = report.summary
@@ -80,11 +116,14 @@ class ReportGenerator:
         results_by_category = {}
         endpoint_summary: dict[str, dict] = {}
         attention_results = []
+        latest_ids = {r.id for r in latest_attempts(results)}
         for r in results:
             cat = r.category
             if cat not in results_by_category:
                 results_by_category[cat] = {"passed": 0, "failed": 0, "errors": 0, "skipped": 0, "blocked": 0, "details": []}
             results_by_category[cat]["details"].append(r)
+            if r.id not in latest_ids:
+                continue
             if r.status == "passed":
                 results_by_category[cat]["passed"] += 1
             elif r.status == "failed":
@@ -101,7 +140,7 @@ class ReportGenerator:
                 "blocked": 0, "duration_ms": 0, "response_count": 0,
             })
             endpoint["total"] += 1
-            if r.response.status_code:
+            if r.response:
                 endpoint["duration_ms"] += r.response.duration_ms or 0
                 endpoint["response_count"] += 1
             if r.status == "passed":
@@ -131,6 +170,7 @@ class ReportGenerator:
             result_integrity=run.result_integrity,
             owasp_coverage=run.owasp_coverage,
             disclaimer=report.disclaimer,
+            generation_metrics=report.generation_metrics, assessment=report.assessment, retrieval_activity=report.retrieval_activity,
             findings=report.findings,
             finding_summary=report.finding_summary,
             generated_at=report.generated_at.isoformat(),
@@ -139,7 +179,7 @@ class ReportGenerator:
             report_css=(Path(__file__).parent / "styles" / "report.css").read_text(encoding="utf-8"),
         )
 
-        filename = f"run_{run.id}.html"
+        filename = f"assessment_{run.id}_{report.report_id}.html"
         filepath = self.reports_dir / filename
         filepath.write_text(html, encoding="utf-8")
         return str(filepath)
@@ -154,7 +194,7 @@ class ReportGenerator:
             )
             return ""
 
-        pdf_filename = f"run_{run.id}.pdf"
+        pdf_filename = Path(html_path).with_suffix(".pdf").name
         pdf_path = self.reports_dir / pdf_filename
 
         css_path = Path(__file__).parent / "styles" / "report.css"

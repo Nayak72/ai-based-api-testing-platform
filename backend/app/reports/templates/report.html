@@ -2,6 +2,20 @@
 
 {% block title %}API Test Report - {{ run.name }}{% endblock %}
 
+{% macro excerpt(value) %}
+    {% set formatted = value|tojson(indent=2) %}
+    {% set lines = formatted.splitlines() %}
+    <pre>{{ (lines[:16]|join('\n'))[:1000] }}{% if lines|length > 16 or formatted|length > 1000 %}… (excerpt; see JSON export){% endif %}</pre>
+{% endmacro %}
+{% macro body(info) %}
+    {% if info.body_unavailable_reason %}<p>{{ info.body_unavailable_reason }}{% if info.body_truncated %} (truncated){% endif %}</p>
+    {% elif not info.body_present %}<p>No body recorded for this message.</p>
+    {% else %}
+        {% if info.body_size_bytes == 0 %}<p>Intentionally empty body.</p>{% endif %}
+        {% if info.body_redacted %}<p>Sensitive values redacted.</p>{% endif %}
+        {{ excerpt(info.body_content) }}
+    {% endif %}
+{% endmacro %}
 {% block content %}
 <div class="header">
     <div class="header-kicker">API TESTING PLATFORM <span>EXECUTION REPORT</span></div>
@@ -48,6 +62,20 @@
     </td>
 </tr></tbody></table>
 
+<div class="section"><h2>Assessment overview</h2>
+<p>{{ summary.total }} distinct cases have persisted outcomes. {{ summary.dispatched_cases }} cases have dispatch evidence and {{ summary.responses_received }} received an HTTP response.</p>
+<p>{{ finding_summary.confirmed }} confirmed findings and {{ finding_summary.inconclusive }} inconclusive observations.</p>
+{% if assessment %}
+<p>Approved suite version {{ assessment.suite_version }} · {{ (assessment.approved_case_ids or [])|length }} cases</p>
+<p>Specification fingerprint <code>{{ assessment.specification_hash or 'Unavailable' }}</code></p>
+<p>Configured retrieval {{ 'enabled' if assessment.rag_enabled is sameas true else 'disabled' if assessment.rag_enabled is sameas false else 'unknown' }}.</p>
+<p>Validated cases {{ generation_metrics.validated_cases if generation_metrics.validated_cases is not none else 'N/A' }} · Rejected cases {{ generation_metrics.rejected_cases if generation_metrics.rejected_cases is not none else 'N/A' }}</p>
+<p>Generation units covered by a validated baseline case {{ '%.1f%%'|format(generation_metrics.baseline_unit_coverage) if generation_metrics.baseline_unit_coverage is not none else 'N/A' }}.</p>
+<h3>Recorded AI activity</h3>
+{% for call in assessment.ai_calls %}<p>{{ call.stage }} · {{ call.actual_provider or 'Provider unavailable' }} · {{ call.actual_model or 'Model unavailable' }} · {{ call.status }}</p>
+{% else %}<p>No provider calls recorded for this session.</p>{% endfor %}
+{% endif %}
+</div>
 <div class="section technical-scope">
     <div class="section-heading"><h2>Technical execution scope</h2><span class="badge badge-running">{{ run.config.mode }} mode</span></div>
     <table class="facts-table"><tbody>
@@ -80,7 +108,7 @@
 <div class="section">
     <div class="section-heading"><h2>Test outcomes requiring attention</h2><span class="muted-note">Failed, error, and blocked outcomes are not automatically findings</span></div>
     <table class="results-table"><thead><tr><th>Endpoint</th><th>Category</th><th>Outcome</th><th>HTTP</th><th>Diagnostic</th></tr></thead><tbody>
-    {% for result in attention_results %}<tr><td><code>{{ result.endpoint_id }}</code></td><td>{{ result.category }}</td><td><span class="badge badge-{{ result.status }}">{{ result.status }}</span></td><td>{{ result.response.status_code or '—' }}</td><td>{{ result.error or (result.llm_analysis.summary if result.llm_analysis else 'Assertion or expected-response mismatch') }}</td></tr>{% else %}<tr><td colspan="5">No failed, error, or blocked persisted results were found.</td></tr>{% endfor %}
+    {% for result in attention_results %}<tr><td><code>{{ result.endpoint_id }}</code></td><td>{{ result.category }}</td><td><span class="badge badge-{{ result.status }}">{{ result.status }}</span></td><td>{{ result.response.status_code if result.response else '—' }}</td><td>{{ result.error or (result.llm_analysis.summary if result.llm_analysis else 'Assertion or expected-response mismatch') }}</td></tr>{% else %}<tr><td colspan="5">No failed, error, or blocked persisted results were found.</td></tr>{% endfor %}
     </tbody></table>
 </div>
 
@@ -123,7 +151,7 @@
                 <td>{{ result.endpoint_id }}</td>
                 <td>{{ result.test_case_id }}</td>
                 <td><span class="badge badge-{{ result.status }}">{{ result.status }}</span></td>
-                <td>{{ result.response.duration_ms }}ms</td>
+                <td>{{ ('%.2f ms'|format(result.duration_ms)) if result.duration_ms is not none else 'Unavailable' }}</td>
                 <td>
                     {% if result.llm_analysis %}
                     <span class="badge badge-{{ result.llm_analysis.risk_level }}">{{ result.llm_analysis.risk_level }}</span>
@@ -141,24 +169,39 @@
     <h2>Detailed Results - {{ category|title }}</h2>
     {% for result in data.details %}
     <div class="endpoint-section">
-        <h3>{{ result.endpoint_id }}</h3>
+        <h3 id="result-{{ result.id }}">{{ result.endpoint_id }}</h3>
         <div class="result-detail">
             <strong>Status:</strong> <span class="badge badge-{{ result.status }}">{{ result.status }}</span> |
-            <strong>Duration:</strong> {{ result.response.duration_ms }}ms |
+            <strong>Duration:</strong> {{ ('%.2f ms'|format(result.duration_ms)) if result.duration_ms is not none else 'Unavailable' }} |
             <strong>Attempt:</strong> {{ result.attempt }}{% if result.retried %} (retried){% endif %}
             <br>
-            <strong>Request:</strong> {{ result.request_sent.method }} {{ result.request_sent.url }}
-            <pre>{{ result.request_sent.headers | tojson(indent=2) }}</pre>
-            {% if result.request_sent.body %}
-            <strong>Request Body:</strong>
-            <pre>{{ result.request_sent.body | tojson(indent=2) }}</pre>
+            <p><strong>Dispatch state</strong> {{ (result.dispatch_state or 'Unknown')|replace('_', ' ') }}. {% if result.dispatch_attempted is sameas false %}Request not dispatched.{% elif result.dispatch_attempted %}Dispatch attempted.{% endif %}</p>
+            {% if result.planned_request %}
+              {% set plan = result.planned_request %}
+              <h4>Planned request · {{ plan.title }}</h4>
+              <p>{{ plan.intent }}</p><pre>{{ plan.method }} {{ plan.endpoint_template }}
+{{ plan.query_params | tojson }}
+{{ plan.headers | tojson }}</pre>
+              {{ body(plan.body_evidence) }}
+              <p>Identity {{ plan.identity_reference }} · Source {{ plan.generation_source }} · Expected HTTP {{ plan.expected_status }}</p>
             {% endif %}
-            <strong>Response Status:</strong> {{ result.response.status_code }}
-            <pre>{{ result.response.headers | tojson(indent=2) }}</pre>
-            {% if result.response.body %}
-            <strong>Response Body:</strong>
-            <pre>{{ result.response.body | tojson(indent=2) }}</pre>
-            {% endif %}
+            {% if result.prepared_request %}
+              {% set req = result.prepared_request %}
+              <h4>Prepared request</h4><pre>{{ req.method }} {{ req.url }}
+{{ req.headers | tojson(indent=2) }}</pre>
+              {{ body(req.body_evidence) }}
+            {% elif result.evidence_version == 1 %}
+              <p>Legacy evidence is incomplete. The prepared request was not recorded.</p>
+              {% if result.request_sent %}{{ excerpt(result.request_sent.model_dump()) }}{% endif %}
+            {% else %}<p>No prepared request recorded.</p>{% endif %}
+            {% if result.response %}
+              <h4>Response · HTTP {{ result.response.status_code }}</h4>
+              <pre>{{ result.response.headers | tojson(indent=2) }}</pre>
+              {% if result.response.body_evidence %}{{ body(result.response.body_evidence) }}
+              {% elif result.response.body is not none %}{{ excerpt(result.response.body) }}
+              {% else %}<p>Response body evidence unavailable.</p>{% endif %}
+            {% elif result.dispatch_attempted %}<p>No HTTP response was received. Server receipt is unknown.</p>
+            {% else %}<p>No HTTP response recorded.</p>{% endif %}
             {% if result.assertions %}
             <strong>Assertions:</strong>
             <ul>
@@ -205,9 +248,21 @@
     <h2>Persisted observations</h2>
     <p>Confirmed: {{ finding_summary.confirmed }} · Suspected: {{ finding_summary.suspected }} · Inconclusive: {{ finding_summary.inconclusive }} · Dismissed: {{ finding_summary.dismissed }}</p>
     <p>A failed test or unverified AI suggestion is not a confirmed security finding.</p>
-    {% if findings %}
-    <ul>{% for finding in findings %}<li><strong>{{ finding.endpoint_id }}</strong> — {{ finding.category }}, {{ finding.confirmation_status or 'inconclusive' }}: {{ finding.confidence_reason or finding.verdict }}. {{ finding.recommendation }}</li>{% endfor %}</ul>
-    {% else %}<p>No persisted observations for this run.</p>{% endif %}
+    {% for finding in findings %}
+    <h3>{{ finding.title or 'Observation' }} · {{ finding.confirmation_status or 'inconclusive' }}</h3>
+    <p>{{ finding.endpoint_id }} · {{ finding.category }} · {{ finding.confidence_reason or finding.verdict }}</p>
+    <p>{{ finding.recommendation }}</p>
+    {% if finding.recommendation_detail %}<p>{{ finding.recommendation_detail.technical_guidance }}</p>{% endif %}
+    {% for reference in finding.rag_sources or [] %}<p>Knowledge reference <code>{{ reference.id }}</code></p>{% endfor %}
+    <p>Evidence {% for id in finding.evidence_result_ids or [] %}<a href="#result-{{ id }}">{{ id }}</a> {% else %}Identifier unavailable{% endfor %}</p>
+    {% else %}<p>No persisted observations for this run.</p>{% endfor %}
+</div>
+<div class="section"><h2>Retrieval activity</h2>
+{% for item in retrieval_activity %}<p>{{ item.stage }} · {{ item.endpoint_id }} · {{ item.status }} · {{ item.method }}
+{% if item.duration_ms is defined %} · {{ '%.2f ms'|format(item.duration_ms) }}{% endif %}</p>
+{% for passage in item.passages %}<p><code>{{ passage.id }}</code></p>{% endfor %}
+{% else %}<p>No retrieval activity was recorded in this snapshot.</p>{% endfor %}
+<p>Execution consumes the approved request and its recorded reference metadata. HTTP dispatch performs no retrieval.</p>
 </div>
 <div class="disclaimer">
     <strong>Disclaimer:</strong> {{ disclaimer }}

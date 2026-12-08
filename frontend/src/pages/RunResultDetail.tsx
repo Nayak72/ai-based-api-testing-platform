@@ -1,17 +1,43 @@
+import { useState } from 'react'
+import type { BodyEvidence } from '../api/endpoints'
 import { Link, useParams } from 'react-router-dom'
 import { useRunResult } from '../hooks/useRuns'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/Card'
 import { Badge, SeverityBadge, StatusBadge } from '../components/ui/Badge'
 
+function Json({ value }: { value: unknown }) {
+  return <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-zinc-950 p-3 text-xs text-zinc-100">{JSON.stringify(value, null, 2)}</pre>
+}
+
+function Body({ info }: { info?: BodyEvidence }) {
+  if (!info) return <p>Body evidence unavailable.</p>
+  if (info.body_unavailable_reason) return <p>{info.body_unavailable_reason}{info.body_truncated && ' (truncated)'}</p>
+  if (!info.body_present) return <p>No body.</p>
+  return <><p>{info.body_size_bytes === 0 ? 'Intentionally empty body' : info.body_format}
+    {info.body_redacted && ' · Sensitive values redacted'}
+    {info.body_size_bytes != null && ` · ${info.body_size_bytes} bytes`}</p><Json value={info.body_content} /></>
+}
+
+function Tabs({ tabs, current, select }: { tabs: string[]; current: string; select: (name: string) => void }) {
+  return <div className="flex flex-wrap gap-1">{tabs.map(name =>
+    <button type="button" key={name} aria-pressed={current === name} onClick={() => select(name)}
+      className={`rounded px-2 py-1 text-xs ${name === current ? 'bg-brand-600 text-white' : 'border'}`}>{name}</button>)}</div>
+}
+
 export function RunResultDetail() {
   const { runId = '', resultId = '' } = useParams<{ runId: string; resultId: string }>()
   const { data, isLoading, error } = useRunResult(runId, resultId)
   const result = data?.data
+  const [requestTab, setRequestTab] = useState('Overview')
+  const [responseTab, setResponseTab] = useState('Overview')
+  const [showPlan, setShowPlan] = useState(false)
 
   if (isLoading) return <div className="flex justify-center py-12"><div className="h-8 w-8 animate-spin rounded-full border-3 border-brand-500 border-t-transparent" /></div>
   if (error || !result) return <div className="space-y-4"><Link to={`/runs/${runId}`} className="text-sm text-brand-600 hover:underline">← Back to run</Link><p className="text-zinc-600 dark:text-zinc-300">Result not found or could not be loaded.</p></div>
 
   const analysis = result.llm_analysis
+  const request = showPlan ? result.planned_request : result.prepared_request || result.planned_request
+  const response = result.response
   return (
     <div className="mx-auto w-full max-w-6xl space-y-6">
       <div>
@@ -22,22 +48,33 @@ export function RunResultDetail() {
           <Badge variant="default" className="capitalize">{result.category}</Badge>
           {analysis && <SeverityBadge severity={analysis.risk_level} />}
         </div>
-        <p className="mt-2 text-sm text-zinc-500">HTTP {result.response.status_code} · {result.response.duration_ms} ms · Attempt {result.attempt}</p>
+        <p className="mt-2 text-sm text-zinc-500">{response ? `HTTP ${response.status_code}` : 'No HTTP response recorded'} · {result.duration_ms == null ? 'Duration unavailable' : `${result.duration_ms.toFixed(2)} ms`}</p>
       </div>
 
       <div className="grid gap-6 lg:grid-cols-2">
         <Card>
-          <CardHeader><CardTitle>Request</CardTitle><CardDescription>Sent to the target API</CardDescription></CardHeader>
+          <CardHeader><CardTitle>Request</CardTitle><CardDescription>{request === result.prepared_request && request ? 'Prepared by the HTTP client' : 'Approved plan or legacy record'}</CardDescription></CardHeader>
           <CardContent className="space-y-3">
-            <p className="font-mono text-sm break-all">{result.request_sent.method} {result.request_sent.url}</p>
-            <pre className="max-h-96 overflow-auto rounded-xl bg-zinc-950 p-4 text-xs text-zinc-100">{JSON.stringify({ headers: result.request_sent.headers, body: result.request_sent.body }, null, 2)}</pre>
+            {result.prepared_request && result.planned_request && <label className="text-sm"><input type="checkbox" checked={showPlan} onChange={e => setShowPlan(e.target.checked)} /> Show planned request</label>}
+            <Tabs tabs={['Overview', 'URL and parameters', 'Headers', 'Body', 'Dispatch information']} current={requestTab} select={setRequestTab} />
+            {requestTab === 'Dispatch information' ? <Json value={{ state: result.dispatch_state ?? 'Unknown', attempted: result.dispatch_attempted, error: result.error }} />
+              : !request ? <><p>Prepared evidence unavailable for this legacy result.</p><Json value={result.request_sent} /></>
+              : requestTab === 'Body' ? <Body info={request.body_evidence} />
+              : requestTab === 'Headers' ? <Json value={request.headers} />
+              : requestTab === 'URL and parameters' ? <Json value={{ url: request.url ?? request.endpoint_template, parameters: request.query_params }} />
+              : <><p className="break-all font-mono">{request.method} {request.url ?? request.endpoint_template}</p><p>Identity · {request.identity_reference}</p><p>{result.planned_request?.intent}</p></>}
           </CardContent>
         </Card>
         <Card>
-          <CardHeader><CardTitle>Response</CardTitle><CardDescription>Received from the target API</CardDescription></CardHeader>
+          <CardHeader><CardTitle>Response</CardTitle><CardDescription>{response ? `HTTP ${response.status_code}` : 'No HTTP response recorded'}</CardDescription></CardHeader>
           <CardContent className="space-y-3">
-            {result.error && <p className="rounded-lg bg-rose-50 p-3 text-sm text-rose-700 dark:bg-rose-950/30 dark:text-rose-300">{result.error}</p>}
-            <pre className="max-h-96 overflow-auto rounded-xl bg-zinc-950 p-4 text-xs text-zinc-100">{JSON.stringify({ headers: result.response.headers, body: result.response.body, body_truncated: result.response.body_truncated }, null, 2)}</pre>
+            <Tabs tabs={['Overview', 'Headers', 'Body', 'Assertions', 'Attempt history']} current={responseTab} select={setResponseTab} />
+            {responseTab === 'Attempt history' ? (result.attempt_history || []).map(item => <p key={item.id}><Link to={`/runs/${runId}/results/${item.id}`} className="text-brand-600">{item.created_at} · {item.status}</Link></p>)
+              : responseTab === 'Assertions' ? <Json value={result.assertions} />
+              : !response ? <p>{result.error || 'Response evidence unavailable.'} {result.dispatch_attempted && 'Server receipt is unknown.'}</p>
+              : responseTab === 'Body' ? response.body_evidence ? <Body info={response.body_evidence} /> : <Json value={response.body} />
+              : responseTab === 'Headers' ? <Json value={response.headers} />
+              : <p>HTTP {response.status_code} · {response.duration_ms} ms</p>}
           </CardContent>
         </Card>
       </div>
@@ -58,7 +95,7 @@ export function RunResultDetail() {
       <Card>
         <CardHeader><CardTitle>Analysis</CardTitle><CardDescription>AI assessment saved for this test result</CardDescription></CardHeader>
         <CardContent>
-          {!analysis ? <p className="text-sm text-zinc-500">No analysis has been saved for this result yet. Run Analyze from the run page after execution completes.</p> : (
+          {!analysis ? <p className="text-sm text-zinc-500">No historical AI explanation was recorded. Findings from evidence review are available in the assessment report.</p> : (
             <div className="space-y-4">
               <p className="text-zinc-800 dark:text-zinc-200">{analysis.summary}</p>
               {analysis.findings?.length > 0 && <div><h3 className="mb-2 font-semibold">Unverified AI suggestions</h3><ul className="list-disc space-y-2 pl-5">{analysis.findings.map((finding: any, index: number) => <li key={index} className="text-sm"><span className="font-medium">{finding.type}: </span>{finding.description}{finding.evidence && <p className="mt-1 text-zinc-500">Evidence: {finding.evidence}</p>}</li>)}</ul></div>}

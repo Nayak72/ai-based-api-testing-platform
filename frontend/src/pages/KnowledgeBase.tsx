@@ -97,7 +97,7 @@ export function KnowledgeBase() {
             Security Knowledge Base
           </h1>
           <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-1">
-            ChromaDB vector store containing OWASP Top 10 (2023), RFC HTTP patterns, and spec chunks.
+            ChromaDB vector store containing OWASP Top 10 (2023), RFC HTTP patterns, and general HTTP testing guidance. Private specification indexing is disabled.
           </p>
         </div>
 

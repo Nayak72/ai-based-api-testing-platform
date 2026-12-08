@@ -38,14 +38,14 @@ def test_security_status_alone_never_confirms_a_finding_and_repeats_are_consolid
 
 
 def test_ai_analysis_cannot_confirm_a_finding_or_supply_false_precision():
-    from app.analyzer.engine import ResultAnalyzer
+    from app.db.models import LLMAnalysis
 
-    analyzer = object.__new__(ResultAnalyzer)
-    analysis = analyzer._parse_analysis('{"risk_level":"high","verdict":"real_bug",'
-                                        '"false_positive_likelihood":0.01,"summary":"token=secret-value"}')
-    assert analysis.verdict == "inconclusive"
-    assert analysis.false_positive_likelihood is None
-    assert "secret-value" not in analysis.summary
+    item = result()
+    item.llm_analysis = LLMAnalysis(risk_level="high", verdict="real_bug", summary="Unverified",
+                                    false_positive_likelihood=0.01)
+    observation, = classify_results([item], user_id="owner", session_id="session", run_id="run")
+    assert observation["confirmation_status"] == "inconclusive"
+    assert observation["severity"] == "unknown"
 
 
 def test_report_metrics_use_persisted_results_and_hide_secrets():

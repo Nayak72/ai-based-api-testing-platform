@@ -1,7 +1,9 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { AssessmentEvidence } from '../components/AssessmentEvidence'
 import { useParams, Link } from 'react-router-dom'
 import { Card, Button, Modal } from '../components/ui'
-import { sessionsApi, testCasesApi, AICall, Session } from '../api/endpoints'
+import { reportsApi, sessionsApi, testCasesApi, AICall, Session } from '../api/endpoints'
 import { useSSE } from '../hooks/useSSE'
 import {
   Cpu,
@@ -18,12 +20,12 @@ import {
 import toast from 'react-hot-toast'
 
 const AGENT_STEPS = [
-  { id: 'ingest', stage: 'ingest', name: 'Ingest & Index', desc: 'Parses OpenAPI spec and indexes RAG vector chunks' },
+  { id: 'ingest', stage: 'ingest', name: 'Specification import', desc: 'Parses the specification and identifies operations' },
   { id: 'planner', stage: 'plan', name: 'Test Planner', desc: 'Generates endpoint coverage strategy and awaits approval' },
   { id: 'generator', stage: 'generate', name: 'Test Generator', desc: 'Synthesizes targeted test payloads with schema validation' },
   { id: 'executor', stage: 'execute', name: 'Execution Engine', desc: 'Dispatches requests with rate limits and assertion checks' },
-  { id: 'triage', stage: 'triage', name: 'Triage Agent', desc: 'Classifies true bugs vs false positives with OWASP Top 10' },
-  { id: 'reporter', stage: 'report', name: 'Reporter Agent', desc: 'Generates HTML and PDF executive vulnerability reports' },
+  { id: 'triage', stage: 'triage', name: 'Triage Agent', desc: 'Reviews persisted observations against available contract evidence' },
+  { id: 'reporter', stage: 'report', name: 'Reporter Agent', desc: 'Exports the evidence snapshot to HTML, JSON and PDF' },
 ]
 
 export function SessionDetail() {
@@ -32,6 +34,9 @@ export function SessionDetail() {
   activeId.current = id
   const [session, setSession] = useState<Session | null>(null)
   const sessionStatus = session?.status
+  const evidence = useQuery({ queryKey: ['session-evidence', session?.run_id, sessionStatus],
+    queryFn: () => reportsApi.exportJson(session!.run_id!),
+    enabled: !!session?.run_id && ['completed', 'completed_with_errors', 'cancelled'].includes(sessionStatus || '') })
   const [planModalOpen, setPlanModalOpen] = useState(false)
   const [approving, setApproving] = useState(false)
   const [dismissedVersion, setDismissedVersion] = useState<number | null>(null)
@@ -273,6 +278,8 @@ export function SessionDetail() {
         </div>
       </Card>
 
+      {session?.run_id && evidence.data && <Card className="p-5"><AssessmentEvidence data={evidence.data.data} runId={session.run_id} /></Card>}
+      {evidence.isError && <p>Assessment evidence could not be loaded.</p>}
       {/* Session Failure Banner */}
       {session?.status === 'failed' && (
         <div className="p-4 rounded-16 bg-red-50 border-2 border-red-500 text-red-950 dark:bg-red-950/40 dark:text-red-200 flex items-start gap-3 animate-fade-in shadow-sm">

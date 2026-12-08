@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from bson import ObjectId
 from datetime import UTC, datetime
 import json
 
+from app.executor.metrics import execution_metrics
 from app.safety.redaction import redact, redact_assertion, redact_result, redact_url
 
 
@@ -48,41 +50,59 @@ def deduplicate_findings(records: list[dict]) -> list[dict]:
 
 
 @dataclass
-class ReportData:
+class AssessmentReportData:
     run: object
     results: list
     findings: list[dict]
     disclaimer: str
     generated_at: datetime
 
+    assessment: dict = field(default_factory=dict)
+    report_id: str = field(default_factory=lambda: str(ObjectId()))
+
+    @property
+    def retrieval_activity(self):
+        generation = [row["retrieval_activity"] for row in self.assessment.get("generation_units", [])
+                      if row.get("retrieval_activity")]
+        triage = [{**row["retrieval_activity"], "finding_id": row.get("finding_id"),
+                   "endpoint_id": row.get("endpoint_id"), "passages": row.get("rag_sources", [])}
+                  for row in self.findings if row.get("retrieval_activity")]
+        return generation + triage
+
+    @property
+    def generation_metrics(self):
+        units = self.assessment.get("generation_units", [])
+        collected = [unit for unit in units if "validation" in unit]
+        validated = set().union(*(u["validation"]["accepted"] for u in collected))
+        rejected = set().union(*(u["validation"]["rejected"] for u in collected)) - validated
+        total = len(validated) + len(rejected)
+        complete = bool(units) and len(collected) == len(units)
+        return {
+            "planned_generation_units": len(units) if self.assessment else None,
+            "units_with_validation_evidence": len(collected) if self.assessment else None,
+            "validated_cases": len(validated) if complete else None,
+            "rejected_cases": len(rejected) if complete else None,
+            "validation_acceptance_rate": 100 * len(validated) / total if complete and total else None,
+            "baseline_unit_coverage": (100 * sum(bool(u["validation"]["baseline"]) for u in collected) / len(units)
+                                       if complete else None),
+            "validated_unit_coverage": (100 * sum(bool(u["validation"]["accepted"]) for u in collected) / len(units)
+                                        if complete else None),
+        }
+
     @property
     def summary(self) -> dict:
-        counts = Counter(result.status for result in self.results)
-        passed, failed = counts["passed"], counts["failed"]
-        assertions = [item for result in self.results for item in result.assertions]
-        evaluable = [item for item in assertions if item.outcome != "not_evaluable"]
-        passed_assertions = sum(item.outcome == "passed" or (item.outcome is None and item.result) for item in evaluable)
-        recorded_counts = {
-            "total": len(self.results), "passed": passed, "failed": failed,
-            "errors": counts["error"], "skipped": counts["skipped"], "blocked": counts["blocked"],
-        }
-        return {
-            **recorded_counts,
-            "inconclusive": counts["inconclusive"], "cancelled": counts["cancelled"],
-            "other": sum(count for status, count in counts.items() if status not in {"passed", "failed", "error", "skipped", "blocked", "inconclusive", "cancelled"}),
-            "duration_seconds": self.run.summary.duration_seconds,
-            "pass_rate": 100 * passed / (passed + failed) if passed + failed else None,
-            "assertions_evaluable": len(evaluable), "assertions_passed": passed_assertions,
-            "assertion_pass_rate": 100 * passed_assertions / len(evaluable) if evaluable else None,
-            "persisted_summary_mismatch": any(
-                getattr(self.run.summary, field) != count for field, count in recorded_counts.items()
-            ),
-        }
+        metrics = execution_metrics(self.results, self.run.config.test_case_ids)
+        metrics["duration_seconds"] = self.run.summary.duration_seconds
+        metrics["persisted_summary_mismatch"] = any(
+            getattr(self.run.summary, field) != metrics[field]
+            for field in ("total", "passed", "failed", "errors", "skipped", "blocked"))
+        return metrics
 
     def to_json(self) -> dict:
         config = self.run.config
         target = config.base_url_override or config.spec_base_url or ""
         payload = {
+            "report_id": self.report_id, "assessment": self.assessment, "retrieval_activity": self.retrieval_activity,
             "run": {"id": str(self.run.id), "name": self.run.name, "spec_id": str(self.run.spec_id),
                     "status": self.run.status, "trigger": self.run.trigger,
                     "started_at": self.run.started_at.isoformat() if self.run.started_at else None,
@@ -91,7 +111,7 @@ class ReportData:
                                "target": redact_url(target) if target else None,
                                "categories": list(config.categories), "timeout_seconds": config.timeout_seconds,
                                "concurrency": config.concurrency, "max_total_requests": config.max_total_requests}},
-            "summary": self.summary, "finding_summary": self.finding_summary, "findings": self.findings,
+            "generation_metrics": self.generation_metrics, "summary": self.summary, "finding_summary": self.finding_summary, "findings": self.findings,
             "results": [_sanitize_result(result) for result in self.results],
             "owasp_coverage": [item.model_dump(mode="json") for item in self.run.owasp_coverage],
             "result_integrity": self.run.result_integrity.model_dump(mode="json"),
@@ -105,7 +125,7 @@ class ReportData:
         return {key: counts[key] for key in ("confirmed", "suspected", "inconclusive", "dismissed")}
 
 
-def make_report_data(run, results, findings, disclaimer: str) -> ReportData:
+def make_report_data(run, results, findings, disclaimer: str) -> AssessmentReportData:
     from app.db.models import TestResultInDB
     safe_run = run.model_copy(deep=True)
     safe_run.name = redact(safe_run.name)
@@ -117,5 +137,5 @@ def make_report_data(run, results, findings, disclaimer: str) -> ReportData:
     safe_run.config.auth_secondary = None
     safe_run.config.spec_auth_config = None
     safe_results = [TestResultInDB.model_validate(_sanitize_result(item)) for item in results]
-    return ReportData(run=safe_run, results=safe_results, findings=deduplicate_findings(findings),
+    return AssessmentReportData(run=safe_run, results=safe_results, findings=deduplicate_findings(findings),
                       disclaimer=disclaimer, generated_at=datetime.now(UTC))

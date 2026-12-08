@@ -228,7 +228,7 @@ async def test_pdf_failure_keeps_html_and_reports_format_availability(monkeypatc
     formats = await generator.generate(run.id, run.user_id, "both")
 
     assert formats == {"html_available": True, "pdf_available": False}
-    html = (tmp_path / f"run_{run.id}.html").read_text()
+    html = next(tmp_path.glob(f"assessment_{run.id}_*.html")).read_text()
     assert "&lt;script&gt;" in html and "&lt;img&gt;" in html
     assert save.await_args.kwargs["pdf_path"] is None
     schema = {"type": "object", "required": ["name"]}

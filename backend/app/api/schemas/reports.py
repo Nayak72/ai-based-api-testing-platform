@@ -15,6 +15,11 @@ class ReportGenerateResponse(BaseModel):
 
 
 class ReportResponse(BaseModel):
+    version: str | None = None
+    report_data_hash: str | None = None
+    formats_available: list[str] = Field(default_factory=list)
+    generation_errors: dict[str, str] = Field(default_factory=dict)
+    generation_status: str | None = None
     id: str
     run_id: str
     user_id: str

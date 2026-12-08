@@ -32,8 +32,7 @@ class ReporterAgent(BaseAgent):
             generator = ReportGenerator()
             formats = await generator.generate(ObjectId(run_id), ObjectId(user_id), format="both")
             if not formats["pdf_available"]:
-                state.setdefault("errors", []).append("PDF generation unavailable; HTML report was retained")
-                await self.emit(state, "report", "failed", "PDF generation unavailable; HTML report was retained")
+                await self.emit(state, "report", "completed", "HTML and JSON reports available. PDF export failed.")
                 return state
 
             await self.emit(

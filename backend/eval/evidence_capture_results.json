@@ -1,0 +1,39 @@
+{
+  "baseline_commit": "b84c5dbc1de4d14087ce2c9c965c706afa4dc876",
+  "baseline": {
+    "fixture": "in-process POST /echo?page=1",
+    "clients": 7,
+    "cases_per_client": 60,
+    "batch_ms": [
+      29.116,
+      27.154,
+      27.532,
+      25.749,
+      21.49,
+      18.877,
+      17.418
+    ],
+    "median_batch_ms": 25.749,
+    "requests": 420,
+    "records_with_prepared_body_and_serialized_length": 0,
+    "provider_calls": 0
+  },
+  "working_tree": {
+    "fixture": "in-process POST /echo?page=1",
+    "clients": 7,
+    "cases_per_client": 60,
+    "batch_ms": [
+      41.481,
+      39.02,
+      37.079,
+      36.915,
+      37.071,
+      37.079,
+      35.821
+    ],
+    "median_batch_ms": 37.079,
+    "requests": 420,
+    "records_with_prepared_body_and_serialized_length": 420,
+    "provider_calls": 0
+  }
+}

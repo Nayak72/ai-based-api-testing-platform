@@ -166,7 +166,9 @@ async def get_result(run_id: str, result_id: str, user_id: CurrentUserId):
     if not result or result.run_id != run_obj_id:
         raise HTTPException(status_code=404, detail="Result not found")
 
-    return _result_response(result)
+    detail = _result_response(result)
+    detail.attempt_history = await result_repository.attempt_history(run_obj_id, result.test_case_id)
+    return detail
 
 
 @router.post("/{run_id}/cancel", response_model=RunResponse)
@@ -201,9 +203,6 @@ async def retry_failed(
 
 @router.post("/{run_id}/analyze", status_code=status.HTTP_202_ACCEPTED)
 async def analyze_run(run_id: str, user_id: CurrentUserId, background_tasks: BackgroundTasks):
-    from app.config import get_settings
-    if not get_settings().ai_enabled:
-        raise HTTPException(status_code=409, detail="AI analysis is unavailable while AI is disabled")
     try:
         obj_id = ObjectId(run_id)
     except Exception:
@@ -218,29 +217,15 @@ async def analyze_run(run_id: str, user_id: CurrentUserId, background_tasks: Bac
     if run.analysis_status == "running":
         return {"message": "Analysis is already running", "run_id": run_id}
 
-    from app.analyzer.engine import ANALYSIS_MAX_RESULTS, ResultAnalyzer
-    results = await result_repository.list_by_run(obj_id, limit=10000)
-    eligible = [r for r in results if r.status == "failed" and not r.llm_analysis][:ANALYSIS_MAX_RESULTS]
-    if not eligible:
-        raise HTTPException(status_code=409, detail="This run has no unanalyzed failed results")
-
     from datetime import UTC, datetime
+    from app.analyzer.review import manual_review
     from app.db.mongo import get_collection
-    analyzer = ResultAnalyzer(session_id=run.config.session_id)
 
-    await get_collection("test_runs").update_one(
-        {"_id": obj_id, "user_id": user_id},
-        {"$set": {
-            "analysis_status": "running",
-            "analysis_total": len(eligible),
-            "analysis_completed": 0,
-            "analysis_error_count": 0,
-            "analysis_error": None,
-            "analysis_started_at": datetime.now(UTC),
-            "analysis_completed_at": None,
-        }},
+    claimed = await get_collection("test_runs").update_one(
+        {"_id": obj_id, "user_id": user_id, "analysis_status": {"$ne": "running"}},
+        {"$set": {"analysis_status": "running", "analysis_completed": 0, "analysis_error_count": 0,
+                  "analysis_error": None, "analysis_started_at": datetime.now(UTC), "analysis_completed_at": None}},
     )
-
-    background_tasks.add_task(analyzer.analyze_run, obj_id)
-
+    if claimed.modified_count:
+        background_tasks.add_task(manual_review, obj_id, user_id)
     return {"message": "Analysis started", "run_id": run_id}

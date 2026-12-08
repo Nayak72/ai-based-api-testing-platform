@@ -1,3 +1,4 @@
+import { AssessmentEvidence } from '../components/AssessmentEvidence'
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useParams, Link } from 'react-router-dom'
@@ -17,16 +18,16 @@ export function ReportView() {
   const { data: reportData, isLoading: reportLoading, refetch: refetchReport } = useReportByRun(runId!)
   const generateReportMutation = useGenerateReport()
   const downloadMutation = useDownloadReport()
-  const summaryQuery = useQuery({ queryKey: ['report-data', runId], queryFn: () => reportsApi.exportJson(runId!), enabled: !!runId })
-
   const report = reportData?.data
+  const summaryQuery = useQuery({ queryKey: ['report-data', runId, report?.id],
+    queryFn: () => report?.version ? reportsApi.snapshot(report.id) : reportsApi.exportJson(runId!),
+    enabled: !!runId && !reportLoading })
 
   const handleGenerateReport = async () => {
     setReportGenerating(true)
     try {
       const response = await generateReportMutation.mutateAsync({ runId: runId!, format: reportFormat })
       await refetchReport()
-      await summaryQuery.refetch()
       if (String(response.data.message).includes('unavailable')) toast.error(response.data.message)
       else toast.success(response.data.message || 'Report generated')
     } catch (err: any) {
@@ -43,7 +44,7 @@ export function ReportView() {
       const url = window.URL.createObjectURL(response.data)
       const a = document.createElement('a')
       a.href = url
-      a.download = `report_${runId}.${format}`
+      a.download = `report_${report?.id ?? runId}.${format}`
       document.body.appendChild(a)
       a.click()
       window.URL.revokeObjectURL(url)
@@ -60,7 +61,7 @@ export function ReportView() {
       const response = await downloadMutation.mutateAsync({ reportId: report.id, format: 'html' })
       const blob = new Blob([response.data], { type: 'text/html' })
       const url = window.URL.createObjectURL(blob)
-      window.open(url, '_blank')
+      window.open(url, '_blank', 'noopener,noreferrer')
     } catch (err: any) {
       toast.error(err.response?.data?.detail || 'Failed to open HTML report')
     }
@@ -69,11 +70,11 @@ export function ReportView() {
   const handleDownloadJson = async () => {
     if (!runId) return
     try {
-      const response = await reportsApi.exportJson(runId)
+      const response = await (report?.version ? reportsApi.snapshot(report.id) : reportsApi.exportJson(runId))
       const url = window.URL.createObjectURL(new Blob([JSON.stringify(response.data, null, 2)], { type: 'application/json' }))
       const anchor = document.createElement('a')
       anchor.href = url
-      anchor.download = `report_${runId}.json`
+      anchor.download = `report_${report?.id ?? runId}.json`
       document.body.appendChild(anchor)
       anchor.click()
       anchor.remove()
@@ -188,6 +189,7 @@ export function ReportView() {
                   <p>{summaryQuery.data.data.summary.passed} passed · {summaryQuery.data.data.summary.failed} failed · {summaryQuery.data.data.summary.errors} errors · {summaryQuery.data.data.summary.skipped} skipped · {summaryQuery.data.data.summary.blocked} blocked</p>
                   <p>Test pass rate: {summaryQuery.data.data.summary.pass_rate === null ? 'N/A' : `${summaryQuery.data.data.summary.pass_rate.toFixed(1)}%`} · Assertion pass rate: {summaryQuery.data.data.summary.assertion_pass_rate === null ? 'N/A' : `${summaryQuery.data.data.summary.assertion_pass_rate.toFixed(1)}%`}</p>
                   <p>Confirmed: {summaryQuery.data.data.finding_summary.confirmed} · Suspected: {summaryQuery.data.data.finding_summary.suspected} · Inconclusive: {summaryQuery.data.data.finding_summary.inconclusive}</p>
+                  <AssessmentEvidence data={summaryQuery.data.data} runId={runId!} />
                   {summaryQuery.data.data.summary.persisted_summary_mismatch && <p className="text-amber-700 dark:text-amber-300">The stored run summary differs from persisted results; these totals use persisted evidence.</p>}
                 </div>
               )}

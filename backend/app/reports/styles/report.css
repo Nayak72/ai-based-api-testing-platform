@@ -221,3 +221,17 @@ code { font-family: "SFMono-Regular", Consolas, monospace; color: #1e3a8a; font-
     display: block;
     margin-bottom: 0.25rem;
 }
+
+@media print {
+    .results-table, .facts-table { width: 100%; table-layout: fixed; }
+    .result-detail, th, td, pre, code, h3 { overflow-wrap: anywhere; }
+    .endpoint-section, .result-detail { break-inside: auto; }
+    .result-detail pre { overflow: visible; }
+}
+@media print {
+    body { font-family: "DejaVu Sans", sans-serif; }
+    code, pre, .result-detail pre { font-family: "DejaVu Sans Mono", monospace; }
+    .result-detail pre { background: #f0f3f7; color: #162535; }
+    .summary-table { border-spacing: 2pt; width: 100%; margin: 0; }
+    .summary-card { padding: 4pt 1pt; }
+}

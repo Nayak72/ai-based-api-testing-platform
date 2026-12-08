@@ -250,6 +250,8 @@ async def stream_session_events(
                                "interrupted": "session_interrupted"}
 
         def frame(ev: dict) -> str:
+            from app.safety.redaction import redact
+            ev = redact(ev)
             event_id = str(ev.pop("_id", ev.get("event_id", "")))
             ev["event_id"] = event_id
             emitted_ids.add(event_id)
@@ -411,6 +413,10 @@ async def _review_suite_locked(session_id: str, user_id):
     doc = await get_collection("sessions").find_one({"_id": parse_object_id(session_id, "session"), "user_id": user_id})
     if not doc:
         raise HTTPException(status_code=404, detail="Session not found")
+    if doc.get("suite_write_pending"):
+        from app.agents.suite_review import reconcile_suite_write
+        if await reconcile_suite_write(doc, user_id):
+            doc = await get_collection("sessions").find_one({"_id": doc["_id"], "user_id": user_id})
     if "suite_write_pending" in doc:
         raise HTTPException(status_code=409, detail="Suite is being edited; reload before continuing")
     spec = await spec_repository.get_by_id(doc["spec_id"], user_id)
