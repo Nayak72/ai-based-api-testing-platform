@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import time
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 import structlog
@@ -66,14 +65,12 @@ async def quick_test(body: QuickTestRequest, _user_id: CurrentUserId):
 
     from app.config import get_settings
     settings = get_settings()
-    guard = TargetGuard(mode=body.mode, owned_allowlist=settings.owned_host_allowlist)
-    decision = guard.check(target_url, body.mode, guard.owned_allowlist)
+    guard = TargetGuard(mode=body.mode)
+    decision = guard.check(target_url, body.mode)
     if not decision.allowed:
         raise HTTPException(status_code=403, detail=f"Target blocked: {decision.reason}")
-    host = (urlsplit(target_url).hostname or "").casefold()
-    allowed_hosts = {name.casefold() for name in settings.owned_host_allowlist}
-    if (body.mode == RunMode.ONLINE or decision.classification == "private") and (not body.owned_host_attestation or host not in allowed_hosts):
-        raise HTTPException(status_code=403, detail="This target requires ownership attestation and OWNED_HOST_ALLOWLIST")
+    if (body.mode == RunMode.ONLINE or decision.classification == "private") and not body.owned_host_attestation:
+        raise HTTPException(status_code=403, detail="This target requires ownership attestation")
 
     # Build request headers
     req_headers: dict[str, str] = {str(k): str(v) for k, v in body.headers.items()}

@@ -97,6 +97,41 @@ def test_undefined_pass_rate_is_none():
     assert report.summary["assertion_pass_rate"] is None
 
 
+@pytest.mark.parametrize("review_state", ["confirmed", "dismissed"])
+def test_report_keeps_reviewed_legacy_finding_when_new_observation_overlaps(review_state):
+    from app.reports.data import deduplicate_findings
+
+    records = [
+        {"finding_id": "same", "result_id": "r1", "triage_version": 2,
+         "confirmation_status": "inconclusive", "evidence_result_ids": ["r1", "r2"]},
+        {"finding_id": "same", "result_id": "r1", "confirmation_status": review_state},
+    ]
+    findings = deduplicate_findings(records)
+    assert {item["confirmation_status"] for item in findings} == {"inconclusive", review_state}
+
+
+def test_report_keeps_conflicting_reviewed_finding_states():
+    from app.reports.data import deduplicate_findings
+
+    records = [{"finding_id": "same", "triage_version": 2, "result_id": "r1", "confirmation_status": "confirmed"},
+               {"finding_id": "same", "triage_version": 2, "result_id": "r2", "confirmation_status": "dismissed"}]
+    assert {row["confirmation_status"] for row in deduplicate_findings(records)} == {"confirmed", "dismissed"}
+
+
+@pytest.mark.asyncio
+async def test_html_report_labels_test_case_identifier_accurately(monkeypatch, tmp_path):
+    from app.reports import generator
+
+    monkeypatch.setattr(generator, "get_settings", lambda: SimpleNamespace(reports_dir=str(tmp_path)))
+    run = TestRunInDB(_id=ObjectId(), user_id=ObjectId(), spec_id=ObjectId(), name="Fixture", config=RunConfig())
+    report = make_report_data(run, [result()], [], "disclaimer")
+    path = await generator.ReportGenerator()._generate_html(report)
+    from pathlib import Path
+    html = Path(path).read_text(encoding="utf-8")
+    assert "<th>Test case ID</th>" in html
+    assert "<th>Subcategory</th>" not in html
+
+
 def test_owasp_coverage_counts_unique_cases_and_keeps_conflicting_evidence():
     from app.executor.runner import build_owasp_coverage
 

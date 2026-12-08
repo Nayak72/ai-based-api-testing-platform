@@ -1,6 +1,6 @@
 # Known limitations
 
-- An in-memory database and mocked target cover one deterministic session lifecycle. Real MongoDB, provider connectivity and the full local VulnShop demo have not been verified in the current environment.
+- A deterministic, read-only VulnShop lifecycle has been exercised against temporary local MongoDB and a loopback demo server. This covers one approved health-check case, not the full demo, provider connectivity or all database failure modes.
 - The validator supports a bounded subset of schema constraints and rejects several unsupported complex constructs. Fixture confirmation is a user attestation, not proof of provenance. Workflow substitutions are restricted to approved dependencies and scalar values.
 - Response schema assertions do not fetch external references; regular expressions in response schemas and `matches` assertions are disabled to avoid unbounded regex execution.
 - Request retries and standalone run creation are disabled. Execution interrupted during a restart is marked interrupted. Request accounting after an unexpected in-flight failure is not durable.

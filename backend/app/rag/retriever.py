@@ -37,7 +37,7 @@ class Retriever:
         try:
             query_embedding = await self.embedder.embed_one(query)
         except Exception as e:
-            logger.warning("Embedder unavailable — skipping RAG retrieval", error=str(e))
+            logger.warning("Embedder unavailable — skipping RAG retrieval", error_type=type(e).__name__)
             return []
 
         all_chunks: list[RetrievedChunk] = []
@@ -46,7 +46,7 @@ class Retriever:
                 chunks = await self.store.query(collection, query_embedding, k=k, filters=filters)
                 all_chunks.extend(chunks)
             except Exception as e:
-                logger.warning("Vector store query failed", collection=collection, error=str(e))
+                logger.warning("Vector store query failed", collection=collection, error_type=type(e).__name__)
 
         all_chunks.sort(key=lambda c: c.score, reverse=True)
         return all_chunks[:k]

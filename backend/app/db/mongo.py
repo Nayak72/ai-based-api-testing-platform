@@ -1,5 +1,6 @@
 import structlog
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
+from pymongo.errors import ConfigurationError, OperationFailure, ServerSelectionTimeoutError
 
 from app.config import get_settings
 
@@ -12,17 +13,37 @@ _db: AsyncIOMotorDatabase | None = None
 async def connect_to_mongo() -> None:
     global _client, _db
     settings = get_settings()
-    _client = AsyncIOMotorClient(settings.mongodb_uri)
-    _db = _client[settings.mongodb_db]
+    client = None
+    try:
+        client = AsyncIOMotorClient(settings.mongodb_uri, serverSelectionTimeoutMS=10000)
+        # Motor connects lazily. Verify connectivity before reporting success or
+        # running index migrations, and never include the URI in diagnostics.
+        await client.admin.command("ping")
+    except Exception as exc:
+        if client is not None:
+            client.close()
+        if isinstance(exc, ConfigurationError):
+            message = "MongoDB URI or DNS/SRV lookup is invalid. Check MONGODB_URI and verify the cluster's current connection string."
+        elif isinstance(exc, OperationFailure):
+            message = "MongoDB rejected the connection. Check credentials and database permissions."
+        elif isinstance(exc, ServerSelectionTimeoutError):
+            message = "MongoDB is unreachable. Check that the server is running and network access is allowed."
+        else:
+            message = "MongoDB connection failed. Check MONGODB_URI and network connectivity."
+        logger.error("MongoDB connection failed", error_type=type(exc).__name__)
+        raise RuntimeError(message) from None
+    _client = client
+    _db = client[settings.mongodb_db]
     logger.info("Connected to MongoDB", db=settings.mongodb_db)
 
 
 async def close_mongo_connection() -> None:
-    global _client
+    global _client, _db
     if _client:
         _client.close()
         _client = None
         logger.info("Closed MongoDB connection")
+    _db = None
 
 
 def get_database() -> AsyncIOMotorDatabase:

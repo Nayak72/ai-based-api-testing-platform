@@ -183,12 +183,12 @@ export function ReportView() {
               </div>
 
               {summaryQuery.data?.data && (
-                <div className="border-t border-zinc-200 dark:border-zinc-800 pt-5 space-y-2 text-sm">
+                <div className="border-t border-zinc-200 dark:border-zinc-800 pt-5 space-y-2 text-sm text-[var(--app-text)]">
                   <h3 className="font-semibold">Persisted results and findings</h3>
                   <p>{summaryQuery.data.data.summary.passed} passed · {summaryQuery.data.data.summary.failed} failed · {summaryQuery.data.data.summary.errors} errors · {summaryQuery.data.data.summary.skipped} skipped · {summaryQuery.data.data.summary.blocked} blocked</p>
                   <p>Test pass rate: {summaryQuery.data.data.summary.pass_rate === null ? 'N/A' : `${summaryQuery.data.data.summary.pass_rate.toFixed(1)}%`} · Assertion pass rate: {summaryQuery.data.data.summary.assertion_pass_rate === null ? 'N/A' : `${summaryQuery.data.data.summary.assertion_pass_rate.toFixed(1)}%`}</p>
                   <p>Confirmed: {summaryQuery.data.data.finding_summary.confirmed} · Suspected: {summaryQuery.data.data.finding_summary.suspected} · Inconclusive: {summaryQuery.data.data.finding_summary.inconclusive}</p>
-                  {summaryQuery.data.data.summary.persisted_summary_mismatch && <p className="text-amber-700">The stored run summary differs from persisted results; these totals use persisted evidence.</p>}
+                  {summaryQuery.data.data.summary.persisted_summary_mismatch && <p className="text-amber-700 dark:text-amber-300">The stored run summary differs from persisted results; these totals use persisted evidence.</p>}
                 </div>
               )}
               {summaryQuery.isError && <p className="text-sm text-red-600">Report data could not be loaded.</p>}

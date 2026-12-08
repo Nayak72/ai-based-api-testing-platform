@@ -58,8 +58,8 @@ class SentenceTransformerEmbedder(Embedder):
 
                 self._model = SentenceTransformer(self.model_name)
                 logger.info("SentenceTransformer loaded", model=self.model_name)
-            except ImportError:
-                raise ImportError("sentence-transformers is not installed. Run: pip install sentence-transformers")
+            except ImportError as exc:
+                raise ImportError("Local RAG dependencies are unavailable. From backend, run: python -m pip install -e '.[rag]'") from exc
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         import asyncio

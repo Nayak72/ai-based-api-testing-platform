@@ -131,7 +131,7 @@ async def test_private_docker_host_requires_session_ownership_attestation(monkey
 
     monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(None, None, None, None, ("192.168.1.1", 0))])
     monkeypatch.setattr(config, "get_settings", lambda: SimpleNamespace(
-        owned_host_allowlist=["host.docker.internal"], ai_snapshot=lambda: {"enabled": False},
+        owned_host_allowlist=[], ai_snapshot=lambda: {"enabled": False},
     ))
     monkeypatch.setattr(spec_repository, "get_by_id", AsyncMock(return_value=SimpleNamespace(
         status="ready", parsed_spec={"paths": {"/items": {"get": {}}}}, base_url=None,
@@ -149,3 +149,68 @@ async def test_private_docker_host_requires_session_ownership_attestation(monkey
     result = await sessions.create_session(body, BackgroundTasks(), ObjectId())
     assert result["status"] == "pending"
     inserted.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_online_security_allows_attested_public_host_without_allowlist(monkeypatch):
+    import socket
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from bson import ObjectId
+    from fastapi import BackgroundTasks, HTTPException
+    from app.api.routes import sessions
+    from app.db.repositories import spec_repository
+    import app.config as config
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(None, None, None, None, ("93.184.216.34", 0))])
+    settings = SimpleNamespace(owned_host_allowlist=[], ai_snapshot=lambda: {"enabled": False})
+    monkeypatch.setattr(config, "get_settings", lambda: settings)
+    monkeypatch.setattr(spec_repository, "get_by_id", AsyncMock(return_value=SimpleNamespace(
+        status="ready", parsed_spec={"paths": {"/items": {"get": {}}}}, base_url=None,
+    )))
+    inserted = AsyncMock(return_value=SimpleNamespace(inserted_id=ObjectId()))
+    monkeypatch.setattr(sessions, "get_collection", lambda name: SimpleNamespace(insert_one=inserted))
+    body = sessions.SessionCreate(spec_id=str(ObjectId()), name="Fixture", mode="online",
+                                  base_url="https://fixture.example", categories=["security"], owned_host_attestation=True)
+
+    assert (await sessions.create_session(body, BackgroundTasks(), ObjectId()))["status"] == "pending"
+    inserted.assert_awaited_once()
+
+
+def test_online_security_still_requires_attestation():
+    from bson import ObjectId
+    from pydantic import ValidationError
+    from app.api.routes.sessions import SessionCreate
+
+    with pytest.raises(ValidationError, match="attestation"):
+        SessionCreate(spec_id=str(ObjectId()), name="Fixture", mode="online",
+                      base_url="https://fixture.example", categories=["security"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,address", [("online", "93.184.216.34"), ("local", "192.168.1.10")])
+async def test_quick_test_requires_attestation_but_not_allowlist(monkeypatch, mode, address):
+    import socket
+    from types import SimpleNamespace
+    import httpx
+    import app.config as config
+    from app.api.routes import quick_test as quick
+    from bson import ObjectId
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(None, None, None, None, (address, 0))])
+    monkeypatch.setattr(config, "get_settings", lambda: SimpleNamespace(max_response_body_bytes=1024))
+    requests = []
+    original_client = httpx.AsyncClient
+    def client(**kwargs):
+        return original_client(transport=httpx.MockTransport(
+            lambda request: (requests.append(request), httpx.Response(200, json={"ok": True}))[1]), **kwargs)
+    monkeypatch.setattr(quick.httpx, "AsyncClient", client)
+    body = quick.QuickTestRequest(url="http://fixture.example/api", mode=mode)
+    with pytest.raises(HTTPException, match="ownership attestation"):
+        await quick.quick_test(body, ObjectId())
+    assert not requests
+    body.owned_host_attestation = True
+    result = await quick.quick_test(body, ObjectId())
+    assert result.status_code == 200 and result.body == {"ok": True}
+    assert len(requests) == 1

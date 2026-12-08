@@ -14,14 +14,20 @@ def _sanitize_result(result) -> dict:
 
 
 def deduplicate_findings(records: list[dict]) -> list[dict]:
-    """Prefer upgraded rows over legacy rows they explicitly reference."""
+    """Deduplicate unreviewed rows without discarding explicit review decisions."""
+    reviewed = {"confirmed", "dismissed"}
     upgraded = [row for row in records if row.get("triage_version") == 2]
     covered = {str(item) for row in upgraded for item in row.get("evidence_result_ids", [])}
-    selected = upgraded + [row for row in records if row.get("triage_version") != 2 and str(row.get("result_id")) not in covered]
+    selected = upgraded + [row for row in records if row.get("triage_version") != 2 and
+                           (row.get("confirmation_status") in reviewed or str(row.get("result_id")) not in covered)]
     output = []
     seen = set()
     for row in selected:
-        key = str(row.get("finding_id") or row.get("result_id") or row.get("_id"))
+        state = row.get("confirmation_status")
+        # A reviewed row is not interchangeable with a later, unreviewed
+        # observation, and conflicting review states must remain visible.
+        key = (str(row.get("finding_id") or row.get("result_id") or row.get("_id")),
+               state if state in reviewed else "unreviewed", str(row.get("result_id") or "") if state in reviewed else "")
         if key in seen:
             continue
         seen.add(key)

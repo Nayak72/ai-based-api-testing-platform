@@ -52,11 +52,12 @@ class TargetGuard:
             self.mode = TargetPolicy(mode.lower())
         else:
             self.mode = mode
-        self.owned_allowlist = set(owned_allowlist or [])
+        # Accepted for compatibility with older callers; per-host lists are
+        # no longer used to decide whether a target is allowed.
 
     def check_url(self, url: str) -> tuple[bool, str]:
         """Convenience method returning (allowed, reason)."""
-        decision = self.check(url, self.mode, self.owned_allowlist)
+        decision = self.check(url, self.mode)
         return decision.allowed, decision.reason
 
     def check(
@@ -100,16 +101,12 @@ class TargetGuard:
 
         classification = self._classify_host(host)
 
-        # An allowlist can narrow which targets a deployment permits, but it
-        # must never bypass IP-class safety checks.
-        allowlisted = host.casefold() in {entry.casefold() for entry in allowlist}
-
         if policy == TargetPolicy.LOCAL:
             allowed = classification in ("loopback", "private", "local_special")
             if not allowed:
                 return GuardDecision(
                     False,
-                    f"LOCAL mode: public host '{host}' is not allowed (use ONLINE mode or add to allowlist)",
+                    f"LOCAL mode: public host '{host}' is not allowed (use ONLINE mode)",
                     classification,
                 )
             return GuardDecision(True, f"LOCAL mode: {classification} host allowed", classification)
@@ -123,8 +120,7 @@ class TargetGuard:
                 )
             if classification == "invalid":
                 return GuardDecision(False, f"Cannot resolve host '{host}'", classification)
-            suffix = " (allowlisted)" if allowlisted else ""
-            return GuardDecision(True, f"ONLINE mode: public host allowed{suffix}", classification)
+            return GuardDecision(True, "ONLINE mode: public host allowed", classification)
 
         return GuardDecision(False, "Unknown policy", "invalid")
 

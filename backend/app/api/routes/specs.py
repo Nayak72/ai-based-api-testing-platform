@@ -288,7 +288,7 @@ async def import_spec_from_url(
     if not url:
         raise HTTPException(status_code=422, detail="url is required")
 
-    guard = TargetGuard(mode=body.mode, owned_allowlist=[])
+    guard = TargetGuard(mode=body.mode)
     allowed, reason = guard.check_url(url)
     if not allowed:
         raise HTTPException(status_code=403, detail=f"Target blocked: {reason}")

@@ -118,16 +118,12 @@ async def create_session(
         raise HTTPException(status_code=422, detail="Target must be an HTTP(S) base URL without credentials, query, or fragment")
     from app.config import get_settings
     settings = get_settings()
-    guard = TargetGuard(mode=body.mode, owned_allowlist=settings.owned_host_allowlist)
-    decision = guard.check(effective_base_url, body.mode, guard.owned_allowlist)
+    guard = TargetGuard(mode=body.mode)
+    decision = guard.check(effective_base_url, body.mode)
     if not decision.allowed:
         raise HTTPException(status_code=403, detail=f"Target blocked: {decision.reason}")
-    target_host = (urlsplit(effective_base_url).hostname or "").casefold()
-    allowlist = {host.casefold() for host in settings.owned_host_allowlist}
-    if body.mode == TargetPolicy.ONLINE and "security" in body.categories and target_host not in allowlist:
-        raise HTTPException(status_code=403, detail="Online security testing requires a host in OWNED_HOST_ALLOWLIST")
-    if body.mode == TargetPolicy.LOCAL and decision.classification == "private" and (not body.owned_host_attestation or target_host not in allowlist):
-        raise HTTPException(status_code=403, detail="Private targets require ownership attestation and OWNED_HOST_ALLOWLIST")
+    if body.mode == TargetPolicy.LOCAL and decision.classification == "private" and not body.owned_host_attestation:
+        raise HTTPException(status_code=403, detail="Private targets require ownership attestation")
 
     try:
         auth_token_encrypted = encrypt_value(body.auth_token) if body.auth_token else None

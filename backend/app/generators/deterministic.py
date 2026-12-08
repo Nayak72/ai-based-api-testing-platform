@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from copy import deepcopy
 
 from bson import ObjectId
 
@@ -96,14 +97,29 @@ class DeterministicGenerator:
         return None
 
     @staticmethod
+    def _response_schema(endpoint: dict, status_code: int) -> dict | None:
+        """Select only the JSON schema documented for this exact response."""
+        response = (endpoint.get("responses") or {}).get(str(status_code))
+        if not isinstance(response, dict):
+            return None
+        content = response.get("content") or {}
+        if not isinstance(content, dict):
+            return None
+        media = content.get("application/json") or {}
+        if not isinstance(media, dict) or not isinstance(media.get("schema"), dict):
+            return None
+        return deepcopy(media["schema"])
+
+    @staticmethod
     def _case(spec_id: ObjectId, endpoint_id: str, category: str, subcategory: str, title: str, description: str, request: RequestTemplate, status_code: int, endpoint: dict) -> TestCaseCreate:
         request_data = request.model_dump()
+        response_schema = DeterministicGenerator._response_schema(endpoint, status_code) if category in {"functional", "edge"} else None
         fingerprint = {"endpoint_id": endpoint_id, "category": category, "subcategory": subcategory,
-                       "request": request_data, "expected_status": status_code, "identity": "primary"}
+                       "request": request_data, "expected_status": status_code, "response_schema": response_schema, "identity": "primary"}
         request_hash = "sha256:" + hashlib.sha256(json.dumps(fingerprint, sort_keys=True, default=str).encode()).hexdigest()
         return TestCaseCreate(
             spec_id=spec_id, endpoint_id=endpoint_id, category=category, subcategory=subcategory,
             title=title, description=description, request=request,
-            expected=ExpectedResponse(status_code=status_code),
+            expected=ExpectedResponse(status_code=status_code, response_schema=response_schema),
             metadata=TestCaseMetadata(generated_by="deterministic", generation_prompt_hash="contract-derived-v1", tokens_used=0, request_hash=request_hash),
         )

@@ -114,11 +114,9 @@ class TestExecutor:
         # TargetGuard check before sending any request
         try:
             from app.safety.target_guard import TargetGuard, TargetPolicy
-            from app.config import get_settings
-
             policy = TargetPolicy(getattr(run_context.config, "mode", ""))
-            guard = TargetGuard(mode=policy, owned_allowlist=get_settings().owned_host_allowlist)
-            decision = guard.check(url, policy, guard.owned_allowlist)
+            guard = TargetGuard(mode=policy)
+            decision = guard.check(url, policy)
             if not decision.allowed:
                 return TestResultBase(
                     run_id=run_context.run_id,

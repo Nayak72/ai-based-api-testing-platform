@@ -16,8 +16,8 @@ Documented flaws (see GROUND_TRUTH.json):
 from __future__ import annotations
 
 import os
-import time
-from datetime import datetime, timedelta
+from copy import deepcopy
+from datetime import datetime
 from typing import Any
 
 import uvicorn
@@ -80,6 +80,17 @@ PRODUCTS: list[dict] = [
     {"id": i, "name": f"Product {i}", "price": round(9.99 + i * 0.5, 2), "stock": 100 - i}
     for i in range(1, 201)
 ]
+
+# Snapshots stay separate from mutable request data, so a reset also removes
+# attacker-supplied fields and restores the original password hashes.
+_INITIAL_USERS = deepcopy(USERS)
+_INITIAL_PRODUCTS = deepcopy(PRODUCTS)
+
+
+def _reset_demo_state() -> None:
+    USERS.clear()
+    USERS.update(deepcopy(_INITIAL_USERS))
+    PRODUCTS[:] = deepcopy(_INITIAL_PRODUCTS)
 
 # Tokens: env-configurable for test automation
 ALICE_TOKEN = os.environ.get("ALICE_TOKEN", "alice-demo-token-insecure")
@@ -169,8 +180,10 @@ async def update_user(user_id: int, body: dict, auth_user_id: int = Depends(_req
 async def admin_reset(auth_user_id: int = Depends(_require_auth)):
     """
     FLAW (API5 — BFLA): No role check — any authenticated user can call this admin endpoint.
-    Should require role=admin but doesn't check.
+    Should require role=admin but doesn't check. Restores this process's
+    in-memory user and product fixtures to their startup state.
     """
+    _reset_demo_state()
     return {"status": "reset complete", "timestamp": datetime.now().isoformat()}
 
 
@@ -273,9 +286,5 @@ if __name__ == "__main__":
     print("VulnShop — Intentionally Vulnerable Demo API")
     print("⚠️  FOR LOCAL TESTING ONLY — DO NOT EXPOSE TO INTERNET")
     print("=" * 60)
-    print(f"Alice token: {ALICE_TOKEN}")
-    print(f"Bob token:   {BOB_TOKEN}")
-    print(f"Admin token: {ADMIN_TOKEN}")
-    print("=" * 60)
-    uvicorn.run(app, host="127.0.0.1", port=9000)
+    uvicorn.run(app, host="127.0.0.1", port=8001)
 

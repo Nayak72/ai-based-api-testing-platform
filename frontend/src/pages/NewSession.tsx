@@ -200,7 +200,8 @@ export function NewSession() {
       toast.success('Test Session initiated!')
       navigate(`/sessions/${res.data.session_id || res.data.id}`)
     } catch (err: any) {
-      toast.error(err.response?.data?.detail || err.message || 'Failed to start session')
+      const detail = err.response?.data?.detail
+      toast.error(typeof detail === 'string' ? detail : err.message || 'Failed to start session')
     } finally {
       setLaunching(false)
     }
@@ -531,30 +532,28 @@ export function NewSession() {
             )}
           </div>
 
-          {/* Owned Host Attestation for Online mode */}
-          {mode === 'online' && (
-            <div className="p-4 rounded-12 border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 space-y-2">
+          {/* Private local targets require attestation too; loopback does not. */}
+          <div className="p-4 rounded-12 border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 space-y-2">
               <label className="flex items-start gap-2.5 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={ownedAttestation}
                   onChange={(e) => {
                     setOwnedAttestation(e.target.checked)
-                    if (!e.target.checked) setCategories((current) => current.filter((category) => category !== 'security'))
+                    if (!e.target.checked && mode === 'online') setCategories((current) => current.filter((category) => category !== 'security'))
                   }}
                   className="mt-0.5 rounded text-brand-600 focus:ring-brand-500"
                 />
                 <div className="text-xs">
                   <span className="font-semibold text-zinc-900 dark:text-zinc-100">
-                    Owned Host Attestation
+                    Authorization attestation
                   </span>
                   <p className="text-zinc-500 dark:text-zinc-400 mt-0.5 leading-relaxed">
-                    I attest that I own or have written authorization to perform security testing against this host. (Security categories will be disabled in Online mode without this).
+                    I attest that I own or have written authorization to test this host. {mode === 'online' ? 'This is required for online security testing.' : 'This is required for private-network targets; loopback targets do not require it.'}
                   </p>
                 </div>
               </label>
-            </div>
-          )}
+          </div>
         </Card>
       )}
 
@@ -682,7 +681,7 @@ export function NewSession() {
             </div>
             <div className="flex justify-between text-xs">
               <span className="text-zinc-600 dark:text-zinc-300">Authorization:</span>
-              <span className="font-semibold text-zinc-900 dark:text-zinc-100">{mode === 'online' ? (ownedAttestation ? 'Attested' : 'Not attested') : 'Local mode policy'}</span>
+              <span className="font-semibold text-zinc-900 dark:text-zinc-100">{ownedAttestation ? 'Attested' : mode === 'local' ? 'Not attested (required for private targets)' : 'Not attested'}</span>
             </div>
           </div>
 
