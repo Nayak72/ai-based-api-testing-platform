@@ -14,6 +14,7 @@ import json
 from datetime import UTC, datetime
 
 import structlog
+from bson import ObjectId
 
 from app.ai import GenerationRequest, create_orchestrator
 from app.config import get_settings
@@ -47,22 +48,33 @@ def _validate(payload, batch_ids: set[str], supplied: set[str]) -> dict[str, dic
         if not isinstance(item, dict) or item.get("finding_id") not in batch_ids:
             continue
         explanation = {field: str(item.get(field) or "")[:1200] for field in _FIELDS}
+        if not explanation["plain_language"].strip():
+            continue
         for field in _LISTS:
             values = item.get(field) or []
             explanation[field] = [str(value)[:400] for value in values[:5]] if isinstance(values, list) else []
         refs = [str(ref) for ref in item.get("referenced_knowledge_ids") or [] if isinstance(ref, (str, int))]
         explanation["referenced_knowledge_ids"] = [ref for ref in refs if ref in supplied]
         explanation["rejected_reference_ids"] = [ref for ref in refs if ref not in supplied]
+        # Source ID membership establishes only that the source was supplied,
+        # not that it semantically supports the model's explanation.
+        explanation["reference_status"] = {ref: "reference_unverified" if ref in supplied else "reference_rejected"
+                                           for ref in refs}
         accepted[item["finding_id"]] = explanation
+    if not accepted:
+        raise ValueError("No usable explanations returned")
     return accepted
 
 
 async def explain_findings(run, user_id, collection, service=None) -> dict:
     settings = get_settings()
-    stats = {"calls": 0, "explained": 0, "failed_calls": 0}
+    stats = {"calls": 0, "explained": 0, "failed_calls": 0, "error": None}
     if not (settings.ai_enabled and settings.ai_triage_enabled and settings.ai_max_triage_calls_per_session > 0):
         return stats
-    query = {"run_id": str(run.id), "user_id": str(user_id), "ai_explanation": {"$exists": False},
+    run_ids = [str(run.id)] + ([ObjectId(str(run.id))] if ObjectId.is_valid(str(run.id)) else [])
+    owner_ids = [str(user_id)] + ([ObjectId(str(user_id))] if ObjectId.is_valid(str(user_id)) else [])
+    # Equality to null matches both missing and explicit null legacy fields.
+    query = {"run_id": {"$in": run_ids}, "user_id": {"$in": owner_ids}, "ai_explanation": None,
              "interpretation": {"$nin": ["environment_error"]}}
     findings = await collection.find(query, {"_id": 0}).to_list(length=500)
     if not findings:
@@ -78,8 +90,9 @@ async def explain_findings(run, user_id, collection, service=None) -> dict:
         for batch in batches:
             supplied = {source.get("id"): source for finding in batch for source in finding.get("rag_sources") or []
                         if isinstance(source, dict) and source.get("id")}
+            supplied = dict(list(supplied.items())[:6])
             prompt = json.dumps({"observations": [_summary(f) for f in batch],
-                                 "reference_passages": [{"id": ref, "text": str(src.get("text") or src.get("excerpt") or "")[:500]}
+                                 "reference_passages": [{"id": ref, "text": redact(str(src.get("text") or src.get("excerpt") or "")[:500])}
                                                         for ref, src in list(supplied.items())[:6]],
                                  "output": {"explanations": [{"finding_id": "str", "plain_language": "str",
                                                               "technical_interpretation": "str",
@@ -97,6 +110,7 @@ async def explain_findings(run, user_id, collection, service=None) -> dict:
                     _validate(BaseGenerator._parse_json_response(r.content), set(ids), set(refs)))
             except Exception as exc:
                 stats["failed_calls"] += 1
+                stats["error"] = getattr(exc, "code", None) or type(exc).__name__
                 logger.warning("Grouped AI explanation failed; findings retained", error_type=type(exc).__name__)
                 break
             stats["calls"] += 1
@@ -108,9 +122,10 @@ async def explain_findings(run, user_id, collection, service=None) -> dict:
                                    tokens_used=response.tokens_used, grouped_with=sorted(batch_ids - {finding_id}),
                                    note="AI explanation; it does not change the deterministic classification or evidence.")
                 # Only the explanation field is written; confirmation state is untouched by design.
-                await collection.update_one({"run_id": str(run.id), "user_id": str(user_id), "finding_id": finding_id},
-                                            {"$set": {"ai_explanation": explanation}})
-                stats["explained"] += 1
+                result = await collection.update_one({"run_id": {"$in": run_ids}, "user_id": {"$in": owner_ids},
+                                                      "finding_id": finding_id, "ai_explanation": None},
+                                                     {"$set": {"ai_explanation": explanation}})
+                stats["explained"] += result.modified_count
             if used_tokens >= token_budget:
                 break
     finally:

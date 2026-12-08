@@ -52,6 +52,12 @@ export interface TestCase {
   id: string
   spec_id: string
   endpoint_id: string
+  session_id?: string | null
+  generation_scope?: string | null
+  validation_status?: string | null
+  validation_errors?: string[]
+  required_fixtures?: string[]
+  approval_status?: string | null
   category: string
   subcategory: string
   title: string
@@ -71,6 +77,12 @@ export interface TestCase {
     assertions: any[]
   }
   metadata: {
+    scenario_intent?: string
+    provider?: string
+    model?: string
+    rag_sources?: unknown[]
+    depends_on?: string[]
+    identity?: string
     owasp_category: string | null
     severity: string
     generated_by: string
@@ -204,6 +216,7 @@ export interface Result {
     evidence?: any
   }>
   error: string | null
+  analysis?: { status?: string; deterministic_summary?: string; interpretation?: string; assertion_summary?: unknown; related_findings?: Array<any>; ai_explanations?: Array<any>; knowledge_references?: Array<any>; limitations?: string[]; analysis_error?: string | null; generated_at?: string | null } | null
   llm_analysis: any | null
   retried: boolean
   attempt: number
@@ -261,8 +274,8 @@ export const testCasesApi = {
     prompt_version?: string
     dry_run?: boolean
   }) => api.post(`/specs/${specId}/test-cases/generate`, data),
-  list: (specId: string, params?: { endpoint_id?: string; category?: string; page?: number; page_size?: number }) =>
-    api.get<{ test_cases: TestCase[]; total: number; page: number; page_size: number; generation_status?: string | null; generation_error?: string | null }>(`/specs/${specId}/test-cases`, { params }),
+  list: (specId: string, params?: { endpoint_id?: string; category?: string; session_id?: string; generation_scope?: string; generation_source?: string; validation_status?: string; page?: number; page_size?: number }) =>
+    api.get<{ test_cases: TestCase[]; total: number; page: number; page_size: number; generation_status?: string | null; generation_error?: string | null; generation_job_id?: string | null; generation_summary?: Record<string, unknown> | null; unreadable_records_on_page?: number }>(`/specs/${specId}/test-cases`, { params }),
   get: (specId: string, testCaseId: string) => api.get<TestCase>(`/specs/${specId}/test-cases/${testCaseId}`),
   update: (specId: string, testCaseId: string, data: Partial<TestCase>) => api.patch<TestCase>(`/specs/${specId}/test-cases/${testCaseId}`, data),
   editForReview: (specId: string, testCaseId: string, data: { title?: string; description?: string; request?: TestCase['request']; expected?: TestCase['expected']; metadata?: { identity?: 'primary' | 'secondary' | 'anonymous'; fixture_confirmed?: boolean; depends_on?: string[]; extract?: Array<{ name: string; path: string }> } }) =>
@@ -310,6 +323,10 @@ export interface CoverageEntry {
 export interface GenerationMetrics extends Partial<CoverageSummary> {
   strategy?: string; generated_cases?: number; validated_cases?: number | null; rejected_cases?: number | null
   validation_acceptance_rate?: number | null; duplicate_cases?: number; ai_calls?: number
+  provider_metrics_source?: string; provider_attempts?: number | null; completed_provider_calls?: number | null
+  failed_provider_calls?: number | null; unresolved_provider_calls?: number | null; provider_retries?: number | null
+  fallback_calls?: number | null; actual_reported_tokens?: number | null; unresolved_usage_attempts?: number | null
+  unresolved_token_reservations?: number | null
   retrieval_operations?: number; retrieval_cache_hits?: number; retrieval_cache_hit_rate?: number | null
   generation_cache_hits?: number; generation_cache_lookups?: number; generation_cache_hit_rate?: number | null
   tokens_total?: number | null; prompt_tokens?: number | null; completion_tokens?: number | null
@@ -435,6 +452,7 @@ export interface Session {
   current_stage?: 'ingest' | 'plan' | 'generate' | 'execute' | 'triage' | 'report'
   heartbeat_at?: string
   plan_version: number
+  suite_version?: number
   waiting_reason?: string | null
   stages?: Record<string, {
     status: 'pending' | 'running' | 'waiting' | 'completed' | 'completed_with_errors' | 'failed' | 'skipped' | 'cancelled'
@@ -522,10 +540,17 @@ export const sessionsApi = {
     suite_version: number
     cases: Array<{ id: string; title: string; category: string; endpoint_id: string; request: any; expected: any; metadata: any; execution_eligible: boolean; validation_errors: string[]; validation_warnings?: string[]; requires_fixture?: boolean }>
     coverage?: { summary: CoverageSummary | null; entries: CoverageEntry[]; complete: boolean }
+    constraint_coverage?: {
+      covered: number; denominator: number; percentage: number | null; enumerated_total: number
+      omitted_due_to_limit: number; unsupported_targets_excluded: number; denominator_label: string; limitations: string
+      entries: Array<{ endpoint_id: string; location: string; target: string; constraint: string; intent: string; case_ids: string[] }>
+    }
     generation_metrics?: GenerationMetrics | null
   }>(`/sessions/${sessionId}/suite`),
   approveSuite: (sessionId: string, suite_version: number, test_case_ids: string[]) =>
     api.post(`/sessions/${sessionId}/approve-suite`, { suite_version, test_case_ids }),
+  regenerateSuite: (sessionId: string, suite_version: number, endpoint_id: string, category: string, bypass_cache: boolean) =>
+    api.post(`/sessions/${sessionId}/regenerate-suite`, { suite_version, endpoint_id, category, bypass_cache, authorize: true }),
   provideAuth: (sessionId: string, token: string) =>
     api.post(`/sessions/${sessionId}/provide-auth`, { token }),
   cancel: (sessionId: string) => api.post(`/sessions/${sessionId}/cancel`),
@@ -536,6 +561,11 @@ export const sessionsApi = {
 
 // Knowledge Base
 export interface KBStatus {
+  corpus?: { documents: number | null; chunks: number | null; collections: Record<string, number> }
+  indexing?: { status: string; started_at?: string | null; completed_at?: string | null; report?: unknown; error?: string | null; total_documents?: number | null; processed_documents?: number; failed_documents?: number; current_document?: string | null }
+  vector_state?: string
+  embedding_error?: string | null
+  dependency_preflight?: { discoverable: Record<string, boolean>; missing: string[]; message?: string | null; scope: string }
   owasp_count: number | null
   http_kb_count: number | null
   spec_chunks_count: number | null

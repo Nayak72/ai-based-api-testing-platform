@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import httpx
 
 from app.db.models import (
+    Assertion,
     BodyEvidence,
     ResponseReceived,
     TestCaseInDB,
@@ -214,8 +215,14 @@ class TestExecutor:
                     # The normalized contract, not the case, supplies the schema for the received status.
                     schema, result.validated_contract = resolver(test_case, response.status_code,
                                                                  response.headers.get("content-type"))
+                # Required headers are part of the received status contract. They
+                # must affect the result even when status and schema both pass;
+                # otherwise classification never sees the missing-header defect.
+                required_headers = (result.validated_contract or {}).get("required_headers") or []
+                contract_headers = [Assertion(type="header", path=header, operator="exists", origin="contract")
+                                    for header in required_headers if isinstance(header, str)]
                 assertions = evaluate_assertions(
-                    test_case.expected.assertions,
+                    [*test_case.expected.assertions, *contract_headers],
                     response.status_code,
                     dict(response.headers),
                     raw.decode("utf-8", errors="replace") if raw else None,

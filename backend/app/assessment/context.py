@@ -86,10 +86,19 @@ def build_assessment_context(session: dict | None, spec, *, user_id: str, plan: 
     plan = plan if plan is not None else session.get("plan")
     categories = categories or session.get("categories") or ["functional", "edge", "malformed", "security"]
     fixtures = {str(k): str(v) for k, v in (session.get("path_fixtures") or {}).items()}
-    identities = identity_availability(session, spec) if session else {"primary": True, "secondary": True, "anonymous": True}
-    key = (str(session.get("_id")), spec_hash, json.dumps(plan, sort_keys=True, default=str), json.dumps(identities, sort_keys=True),
-           json.dumps(fixtures, sort_keys=True), knowledge_version, tuple(categories), session.get("intensity"))
-    if key in _CACHE:
+    identities = identity_availability(session, spec) if session else {"primary": False, "secondary": False, "anonymous": True}
+    snapshot = session.get("ai_config_snapshot") or settings.ai_snapshot()
+    policy = (settings.ai_generation_strategy, settings.generation_cache_enabled, settings.ai_enabled,
+              settings.rag_enabled, settings.ai_max_calls_per_endpoint, settings.ai_max_additional_cases_per_endpoint,
+              str(session.get("mode", "local")), session.get("owned_host_attestation"),
+              session.get("max_total_requests", 200))
+    key = (str(user_id), str(getattr(spec, "id", "") or session.get("spec_id") or ""),
+           str(session.get("_id")), spec_hash, json.dumps(plan, sort_keys=True, default=str),
+           json.dumps(identities, sort_keys=True), knowledge_version, tuple(categories),
+           session.get("intensity"), hashlib.sha256(json.dumps(snapshot, sort_keys=True, default=str).encode()).hexdigest(), policy)
+    # A cached context would retain runtime fixture values. Rebuild fixture-bearing
+    # contexts instead of retaining those values or placing them in cache keys.
+    if not fixtures and key in _CACHE:
         _CACHE.move_to_end(key)
         return _CACHE[key]
 
@@ -120,7 +129,6 @@ def build_assessment_context(session: dict | None, spec, *, user_id: str, plan: 
                 sources.append("workflow")
             fixture_refs.setdefault(name, [])
             fixture_refs[name] = sorted(set(fixture_refs[name]) | set(sources))
-    snapshot = session.get("ai_config_snapshot") or settings.ai_snapshot()
     context = AssessmentContext(
         session_id=str(session["_id"]) if session.get("_id") else None, user_id=str(user_id),
         specification_id=str(getattr(spec, "id", "") or session.get("spec_id") or ""), specification_hash=spec_hash,
@@ -137,9 +145,10 @@ def build_assessment_context(session: dict | None, spec, *, user_id: str, plan: 
                           "intensity": intensity, "owned_host_attestation": bool(session.get("owned_host_attestation")),
                           "max_total_requests": session.get("max_total_requests", 200)},
     )
-    _CACHE[key] = context
-    while len(_CACHE) > _CACHE_LIMIT:
-        _CACHE.popitem(last=False)
+    if not fixtures:
+        _CACHE[key] = context
+        while len(_CACHE) > _CACHE_LIMIT:
+            _CACHE.popitem(last=False)
     return context
 
 

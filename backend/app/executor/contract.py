@@ -105,12 +105,17 @@ def contract_mismatches(schema: dict, body, *, limit: int = 25, max_items: int =
     def walk(value, node, path: list[str], pointer: str, depth: int) -> None:
         if depth > 12 or not isinstance(node, dict) or _SKIP.intersection(node):
             return
-        if value is None:
-            if node.get("nullable") or node.get("type") in {None, "null"}:
-                return
-            add("type", path, f"{pointer}/type", str(node.get("type")))
-            return
         kind = node.get("type")
+        if value is None:
+            nullable_type = (kind is None or kind == "null" or isinstance(kind, list) and "null" in kind
+                             or node.get("nullable") is True and isinstance(kind, str))
+            if nullable_type and isinstance(node.get("enum"), list) and None not in node["enum"]:
+                add("constraint", path, f"{pointer}/enum", "enum")
+                return
+            if nullable_type:
+                return
+            add("type", path, f"{pointer}/type", str(kind))
+            return
         if isinstance(kind, str) and kind in _JSON_TYPES:
             expected = _JSON_TYPES[kind]
             if not isinstance(value, expected) or (kind in {"integer", "number"} and isinstance(value, bool)):

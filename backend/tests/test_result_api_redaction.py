@@ -2,6 +2,7 @@
 from unittest.mock import AsyncMock
 
 import httpx
+import mongomock_motor
 import pytest
 from bson import ObjectId
 
@@ -13,6 +14,8 @@ from app.main import app
 
 @pytest.mark.asyncio
 async def test_result_endpoints_redact_legacy_evidence_and_keep_owner_scope(monkeypatch):
+    from app.db import mongo
+    monkeypatch.setattr(mongo, "_db", mongomock_motor.AsyncMongoMockClient()["redaction"])
     owner, outsider, run_id, case_id = ObjectId(), ObjectId(), ObjectId(), ObjectId()
     run = TestRunInDB(_id=run_id, user_id=owner, spec_id=ObjectId(), name="Fixture", config=RunConfig())
     legacy = TestResultInDB(

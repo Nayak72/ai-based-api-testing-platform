@@ -33,16 +33,10 @@ async def kb_status(_user_id: CurrentUserId):
 @router.post("/reindex")
 async def reindex_kb(background_tasks: BackgroundTasks, _user_id: CurrentUserId, rebuild: bool = False):
     """Incrementally index the knowledge base in the background (single in-flight run)."""
-    from app.rag.ingest_kb import reindex_lock
-
-    if reindex_lock().locked():
+    service = _service()
+    if not service.reserve_indexing():
         return {"status": "already_running"}
-
-    async def _run():
-        report = await _service().reindex(rebuild=rebuild)
-        logger.info("KB re-index finished", **{k: v for k, v in report.as_dict().items() if k != "errors"})
-
-    background_tasks.add_task(_run)
+    background_tasks.add_task(service.run_reserved_indexing, rebuild=rebuild)
     return {"status": "reindex_started", "rebuild": rebuild}
 
 

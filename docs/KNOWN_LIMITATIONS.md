@@ -11,7 +11,7 @@ Limitations that could be closed in code have been closed (see [Closed in V2.2](
 | Automated tests use `mongomock-motor`; the opt-in real-MongoDB lifecycle test was not rerun for V2.2. | Start a dedicated local MongoDB and run `tests/test_real_local_lifecycle.py` with the variables in [RUN_GUIDE.md](../RUN_GUIDE.md#tests-and-evaluation). |
 | PDF export was not rendered (WeasyPrint needs native libraries). | Install the WeasyPrint system dependencies for Windows/GTK and generate a report. |
 | The retrieval set (24 positive, 4 negative queries) and the ContractShop fixture were authored during this implementation. Thresholds are now chosen on a tuning split and reported on a held-out split, but both splits come from the same author and corpus. | For an independent estimate, have someone else label queries or point the accuracy harness at an API with independently reviewed defects. |
-| VulnShop's generated specification documents only 200/422 and untyped bodies, so deterministic security recall on it is 0/7. | Document the expected 401/403/404 responses and body schemas in the target's specification (the catalogue tests documented behaviour), or enable AI generation with a live model. |
+| VulnShop's generated specification omits security denial responses and typed bodies, yielding 0/7 security review-candidate recall in the original evaluation. A separate proposed assessment policy now yields 1/7 in a narrower read-only comparison; it has not been independently approved and the candidate has not been independently reviewed. | Review intended policies with the fixture owner and assess the untested checks separately; do not treat candidate recall as confirmed security coverage. |
 
 ## Design boundaries (not bugs)
 

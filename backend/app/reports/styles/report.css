@@ -193,7 +193,9 @@ code { font-family: "SFMono-Regular", Consolas, monospace; color: #1e3a8a; font-
 @media print {
     .results-table thead { display: table-header-group; }
     .results-table tr { break-inside: avoid; }
-    .section { page-break-inside: auto; break-inside: auto; }
+    /* Keep a section together when it fits on one page; oversized sections
+       can still flow across pages rather than being clipped. */
+    .section { page-break-inside: avoid; break-inside: avoid; }
     .container { padding: 0; }
 }
 
@@ -234,4 +236,6 @@ code { font-family: "SFMono-Regular", Consolas, monospace; color: #1e3a8a; font-
     .result-detail pre { background: #f0f3f7; color: #162535; }
     .summary-table { border-spacing: 2pt; width: 100%; margin: 0; }
     .summary-card { padding: 4pt 1pt; }
+    .facts-table td:nth-child(odd) { width: 22%; overflow-wrap: normal; word-break: normal; }
+    .facts-table td:nth-child(even) { width: 28%; }
 }

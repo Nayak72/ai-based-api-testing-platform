@@ -30,3 +30,6 @@ class SessionState(TypedDict, total=False):
     intensity: str
     max_tests_per_endpoint: int
     max_total_requests: int
+    force_regenerate: bool
+    selected_endpoint_id: str | None
+    regeneration_category: str | None

@@ -1,0 +1,264 @@
+{
+  "dataset": "retrieval_dataset.json",
+  "k": 4,
+  "configurations": {
+    "section_lexical": {
+      "positive_queries": 27,
+      "negative_queries": 6,
+      "recall_at_4": 0.9444,
+      "mrr": 0.9444,
+      "section_hit_rate": 0.8333,
+      "section_labelled_queries": 12,
+      "empty_retrieval_frequency": 0.0,
+      "negative_rejection_rate": 1.0,
+      "by_split": {
+        "tune": {
+          "positive_queries": 14,
+          "negative_queries": 3,
+          "recall_at_4": 1.0,
+          "mrr": 0.9643,
+          "section_hit_rate": 0.8571,
+          "section_labelled_queries": 7,
+          "empty_retrieval_frequency": 0.0,
+          "negative_rejection_rate": 1.0
+        },
+        "holdout": {
+          "positive_queries": 13,
+          "negative_queries": 3,
+          "recall_at_4": 0.8846,
+          "mrr": 0.9231,
+          "section_hit_rate": 0.8,
+          "section_labelled_queries": 5,
+          "empty_retrieval_frequency": 0.0,
+          "negative_rejection_rate": 1.0
+        }
+      },
+      "latency_ms_median": 0.778,
+      "latency_ms_first": 9.155,
+      "latency_ms_p95": 1.197,
+      "retrieved": {
+        "q01": [
+          "kb:owasp_api_top10_2023/api1_bola:003:fbe58a6f83",
+          "kb:owasp_api_top10_2023/api1_bola:000:8dc87e27a4",
+          "kb:owasp_api_top10_2023/api3_bopla:002:9771024f7e",
+          "kb:owasp_api_top10_2023/api3_bopla:000:486955d3d5"
+        ],
+        "q02": [
+          "kb:owasp_api_top10_2023/api2_broken_auth:001:2b29eef014",
+          "kb:owasp_api_top10_2023/api2_broken_auth:000:57b469ad7e",
+          "kb:owasp_api_top10_2023/api3_bopla:002:9771024f7e",
+          "kb:owasp_api_top10_2023/api6_business_flow:000:1dae947d66"
+        ],
+        "q03": [
+          "kb:owasp_api_top10_2023/api3_bopla:001:abd7d0ed3d",
+          "kb:owasp_api_top10_2023/api3_bopla:002:9771024f7e",
+          "kb:http_kb/assertion_patterns:003:ef037eec95",
+          "kb:owasp_api_top10_2023/api5_bfla:000:9299d5d542"
+        ],
+        "q04": [
+          "kb:owasp_api_top10_2023/api3_bopla:000:486955d3d5",
+          "kb:owasp_api_top10_2023/api3_bopla:002:9771024f7e",
+          "kb:owasp_api_top10_2023/api1_bola:004:612cfa4cba",
+          "kb:owasp_api_top10_2023/api1_bola:002:1f220103f6"
+        ],
+        "q05": [
+          "kb:owasp_api_top10_2023/api4_resource_consumption:001:69ecbe50ea",
+          "kb:http_kb/rest_conventions:003:c9af9aa907",
+          "kb:owasp_api_top10_2023/api7_ssrf:002:5eab717c84",
+          "kb:owasp_api_top10_2023/api7_ssrf:000:28dacf6f93"
+        ],
+        "q06": [
+          "kb:owasp_api_top10_2023/api5_bfla:000:9299d5d542",
+          "kb:owasp_api_top10_2023/api5_bfla:001:313191589c",
+          "kb:http_kb/assertion_patterns:003:ef037eec95",
+          "kb:owasp_api_top10_2023/api3_bopla:002:9771024f7e"
+        ],
+        "q07": [
+          "kb:owasp_api_top10_2023/api6_business_flow:000:1dae947d66",
+          "kb:owasp_api_top10_2023/api6_business_flow:001:c6b509d2b8",
+          "kb:owasp_api_top10_2023/api3_bopla:002:9771024f7e",
+          "kb:owasp_api_top10_2023/api10_unsafe_consumption:001:c168d9d8b5"
+        ],
+        "q08": [
+          "kb:owasp_api_top10_2023/api7_ssrf:000:28dacf6f93",
+          "kb:owasp_api_top10_2023/api7_ssrf:001:dba5b4e3b5",
+          "kb:owasp_api_top10_2023/api10_unsafe_consumption:001:c168d9d8b5",
+          "kb:http_kb/status_codes:003:b9d76deafa"
+        ],
+        "q09": [
+          "kb:owasp_api_top10_2023/api8_misconfiguration:000:1280244d29",
+          "kb:owasp_api_top10_2023/api8_misconfiguration:001:6f145f510e",
+          "kb:owasp_api_top10_2023/api7_ssrf:002:5eab717c84",
+          "kb:http_kb/assertion_patterns:001:8046691603"
+        ],
+        "q10": [
+          "kb:owasp_api_top10_2023/api9_inventory:000:2a9e817615",
+          "kb:owasp_api_top10_2023/api9_inventory:001:91194880b1",
+          "kb:http_kb/assertion_patterns:003:ef037eec95",
+          "kb:owasp_api_top10_2023/api8_misconfiguration:001:6f145f510e"
+        ],
+        "q11": [
+          "kb:owasp_api_top10_2023/api10_unsafe_consumption:000:fddc217572",
+          "kb:owasp_api_top10_2023/api10_unsafe_consumption:002:dfe8128bb3",
+          "kb:owasp_api_top10_2023/api3_bopla:000:486955d3d5",
+          "kb:owasp_api_top10_2023/api6_business_flow:000:1dae947d66"
+        ],
+        "q12": [
+          "kb:http_kb/status_codes:000:53169e82d4",
+          "kb:http_kb/assertion_patterns:003:ef037eec95",
+          "kb:http_kb/assertion_patterns:000:7f96522434",
+          "kb:owasp_api_top10_2023/api1_bola:003:fbe58a6f83"
+        ],
+        "q13": [
+          "kb:http_kb/assertion_patterns:001:8046691603",
+          "kb:http_kb/assertion_patterns:002:591a1fc565",
+          "kb:http_kb/rest_conventions:002:96be2b6db6",
+          "kb:owasp_api_top10_2023/api3_bopla:002:9771024f7e"
+        ],
+        "q14": [
+          "kb:http_kb/status_codes:003:b9d76deafa",
+          "kb:owasp_api_top10_2023/api7_ssrf:002:5eab717c84",
+          "kb:owasp_api_top10_2023/api8_misconfiguration:000:1280244d29",
+          "kb:http_kb/status_codes:004:46cbdece8f"
+        ],
+        "q15": [
+          "kb:http_kb/status_codes:002:7172ae7faa",
+          "kb:http_kb/assertion_patterns:000:7f96522434",
+          "kb:http_kb/rest_conventions:002:96be2b6db6",
+          "kb:http_kb/status_codes:004:46cbdece8f"
+        ],
+        "q16": [
+          "kb:http_kb/status_codes:000:53169e82d4",
+          "kb:http_kb/rest_conventions:002:96be2b6db6",
+          "kb:http_kb/rest_conventions:001:0565ff776d",
+          "kb:http_kb/assertion_patterns:000:7f96522434"
+        ],
+        "q17": [
+          "kb:http_kb/assertion_patterns:002:591a1fc565",
+          "kb:http_kb/rest_conventions:001:0565ff776d",
+          "kb:http_kb/status_codes:000:53169e82d4",
+          "kb:owasp_api_top10_2023/api2_broken_auth:001:2b29eef014"
+        ],
+        "q18": [
+          "kb:http_kb/rest_conventions:000:9fb1dea243",
+          "kb:http_kb/status_codes:000:53169e82d4",
+          "kb:http_kb/rest_conventions:001:0565ff776d",
+          "kb:owasp_api_top10_2023/api5_bfla:000:9299d5d542"
+        ],
+        "q19": [
+          "kb:owasp_api_top10_2023/api2_broken_auth:000:57b469ad7e",
+          "kb:owasp_api_top10_2023/api2_broken_auth:001:2b29eef014",
+          "kb:http_kb/rest_conventions:001:0565ff776d",
+          "kb:http_kb/status_codes:002:7172ae7faa"
+        ],
+        "q20": [
+          "kb:owasp_api_top10_2023/api1_bola:001:b991b3164f",
+          "kb:owasp_api_top10_2023/api6_business_flow:001:c6b509d2b8",
+          "kb:owasp_api_top10_2023/api1_bola:000:8dc87e27a4",
+          "kb:http_kb/status_codes:002:7172ae7faa"
+        ],
+        "q21": [
+          "kb:owasp_api_top10_2023/api4_resource_consumption:000:9ff1e41f57",
+          "kb:http_kb/status_codes:002:7172ae7faa",
+          "kb:owasp_api_top10_2023/api4_resource_consumption:001:69ecbe50ea",
+          "kb:owasp_api_top10_2023/api2_broken_auth:001:2b29eef014"
+        ],
+        "q22": [
+          "kb:owasp_api_top10_2023/api8_misconfiguration:000:1280244d29",
+          "kb:owasp_api_top10_2023/api8_misconfiguration:001:6f145f510e",
+          "kb:owasp_api_top10_2023/api2_broken_auth:000:57b469ad7e",
+          "kb:http_kb/rest_conventions:001:0565ff776d"
+        ],
+        "q23": [
+          "kb:http_kb/assertion_patterns:001:8046691603",
+          "kb:http_kb/rest_conventions:003:c9af9aa907",
+          "kb:owasp_api_top10_2023/api4_resource_consumption:001:69ecbe50ea",
+          "kb:http_kb/rest_conventions:002:96be2b6db6"
+        ],
+        "q24": [
+          "kb:http_kb/status_codes:001:6863bc2a9b",
+          "kb:owasp_api_top10_2023/api9_inventory:001:91194880b1"
+        ],
+        "n01": [],
+        "n02": [],
+        "n03": [],
+        "n04": [],
+        "q25": [
+          "kb:http_kb/status_codes:000:53169e82d4",
+          "kb:http_kb/rest_conventions:002:96be2b6db6",
+          "kb:http_kb/status_codes:002:7172ae7faa",
+          "kb:http_kb/rest_conventions:000:9fb1dea243"
+        ],
+        "q26": [
+          "kb:http_kb/rest_conventions:001:0565ff776d",
+          "kb:owasp_api_top10_2023/api3_bopla:002:9771024f7e",
+          "kb:http_kb/rest_conventions:002:96be2b6db6",
+          "kb:owasp_api_top10_2023/api8_misconfiguration:001:6f145f510e"
+        ],
+        "q27": [
+          "kb:http_kb/rest_conventions:000:9fb1dea243",
+          "kb:http_kb/status_codes:002:7172ae7faa",
+          "kb:http_kb/status_codes:001:6863bc2a9b",
+          "kb:owasp_api_top10_2023/api8_misconfiguration:000:1280244d29"
+        ],
+        "n05": [],
+        "n06": []
+      }
+    }
+  },
+  "notes": [],
+  "threshold_sweep": [
+    {
+      "min_vector_similarity": null,
+      "min_lexical_score": 0.5,
+      "recall_at_4": 1.0,
+      "mrr": 0.9643,
+      "negative_rejection_rate": 1.0,
+      "empty_retrieval_frequency": 0.0
+    },
+    {
+      "min_vector_similarity": null,
+      "min_lexical_score": 1.0,
+      "recall_at_4": 1.0,
+      "mrr": 0.9643,
+      "negative_rejection_rate": 1.0,
+      "empty_retrieval_frequency": 0.0
+    },
+    {
+      "min_vector_similarity": null,
+      "min_lexical_score": 1.5,
+      "recall_at_4": 1.0,
+      "mrr": 0.9643,
+      "negative_rejection_rate": 1.0,
+      "empty_retrieval_frequency": 0.0
+    },
+    {
+      "min_vector_similarity": null,
+      "min_lexical_score": 2.0,
+      "recall_at_4": 1.0,
+      "mrr": 0.9643,
+      "negative_rejection_rate": 1.0,
+      "empty_retrieval_frequency": 0.0
+    },
+    {
+      "min_vector_similarity": null,
+      "min_lexical_score": 3.0,
+      "recall_at_4": 1.0,
+      "mrr": 0.9643,
+      "negative_rejection_rate": 1.0,
+      "empty_retrieval_frequency": 0.0
+    }
+  ],
+  "selected_thresholds": {
+    "min_vector_similarity": 0.35,
+    "min_lexical_score": 1.0
+  },
+  "cache": {
+    "hits": 33,
+    "misses": 33,
+    "hit_rate": 0.5,
+    "cold_median_ms": 1.009,
+    "warm_median_ms": 0.604,
+    "method": "lexical"
+  }
+}

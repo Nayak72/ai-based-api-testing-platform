@@ -280,6 +280,62 @@ NEGATIVE_INTENTS = frozenset({"negative.missing_required", "negative.type_mismat
                               "negative.boundary_violation", "security.mass_assignment"})
 
 
+def _negative_intent_error(case: dict, endpoint: dict, violations: list[tuple[str, str]]) -> str | None:
+    """Check an explicit negative against the actual documented input and mutation.
+
+    Titles, descriptions and model-provided labels are never proof of a violation.
+    Ambiguous names and unsupported/nested schema shapes fail closed for review.
+    """
+    metadata = case.get("metadata") or {}
+    intent = metadata.get("scenario_intent")
+    if not isinstance(intent, str) or not intent.startswith("negative."):
+        return None
+    if intent not in NEGATIVE_INTENTS:
+        return "Negative scenario intent is unsupported"
+    target = metadata.get("negative_target") or metadata.get("target_field")
+    location = metadata.get("target_location")
+    if not isinstance(target, str) or not target:
+        return "Negative scenario must identify its documented target input"
+    from app.generators.catalogue import input_targets
+    matches = [(place, schema, required) for place, name, schema, required in input_targets(endpoint)
+               if name == target and (not location or place == location)]
+    if len(matches) != 1:
+        return "Negative scenario target is absent from or ambiguous in the documented contract"
+    place, schema, required = matches[0]
+    request = case.get("request") or {}
+    sentinel = object()
+    if place == "query":
+        value = (request.get("query_params") or {}).get(target, sentinel)
+    elif place == "header":
+        headers = {str(key).casefold(): value for key, value in (request.get("headers") or {}).items()}
+        value = headers.get(target.casefold(), sentinel)
+    else:
+        value = request.get("body", sentinel)
+        for part in target.split("."):
+            value = value.get(part, sentinel) if isinstance(value, dict) else sentinel
+    if len(violations) != 1:
+        return "Negative scenario must violate exactly one documented input constraint"
+    if intent == "negative.missing_required":
+        if required and value is sentinel:
+            return None
+        return "Negative scenario does not omit the specified required input"
+    if value is sentinel:
+        return "Negative scenario target value is missing instead of violating the specified constraint"
+    if place in {"query", "header"}:
+        value = _parameter_value(value, schema)
+    target_errors = _schema_errors(value, schema, target)
+    if len(target_errors) != 1:
+        return "Negative scenario does not violate exactly one supported constraint on its target"
+    message = target_errors[0][1]
+    valid = ((intent == "negative.type_mismatch" and " must be " in message)
+             or (intent == "negative.invalid_enum" and "outside the documented enum" in message)
+             or (intent == "negative.boundary_violation" and any(part in message for part in (
+                 "below the documented minimum", "above the documented maximum", "documented exclusive minimum",
+                 "documented exclusive maximum", "violates minLength", "violates maxLength",
+                 "violates minItems", "violates maxItems"))))
+    return None if valid else "Negative scenario mutation does not match its declared constraint violation"
+
+
 class ValidationContext:
     """One validation context shared by generation, review, approval, editing and execution.
 
@@ -402,6 +458,8 @@ def validate_case(case: dict, endpoint: dict | None, intensity: str, identities:
             success = all(isinstance(code, int) and 200 <= code < 300 for code in allowed)
             if intent_value.startswith("negative.") and any(isinstance(code, int) and 200 <= code < 300 for code in allowed):
                 errors.append("A negative scenario cannot accept a success status")
+            if intent_value.startswith("negative.") and (undocumented or any(code not in {400, 422} for code in allowed)):
+                errors.append("A negative scenario must expect a documented 400 or 422 validation response")
             if intent_value.startswith("positive.") and not success:
                 errors.append("A positive scenario must expect documented success statuses only")
 
@@ -442,6 +500,9 @@ def validate_case(case: dict, endpoint: dict | None, intensity: str, identities:
         metadata = case.get("metadata") or {}
         structured_intent = metadata.get("scenario_intent")
         negative_target = metadata.get("negative_target")
+        intent_error = _negative_intent_error(case, endpoint, violations)
+        if intent_error:
+            errors.append(intent_error)
         intent = f"{case.get('title', '')} {case.get('description', '')} {case.get('subcategory', '')}".casefold()
         negative = case.get("category") in {"malformed", "security"} or structured_intent in NEGATIVE_INTENTS
         for field, message in violations:
@@ -503,6 +564,11 @@ def suite_hash(cases: list[dict]) -> str:
         if isinstance(request, dict) and request.get("json_null") is False:
             # Preserve approved hashes created before explicit JSON null was supported.
             item["request"] = {key: value for key, value in request.items() if key != "json_null"}
+        metadata = item.get("metadata")
+        if isinstance(metadata, dict):
+            # Preserve hashes frozen before optional structured target fields existed.
+            item["metadata"] = {key: value for key, value in metadata.items() if not (
+                key in {"target_location", "target_field", "intended_constraint_violation"} and value is None)}
     relevant.sort(key=lambda item: item["id"])
     encoded = json.dumps(relevant, sort_keys=True, separators=(",", ":"), default=str).encode()
     return hashlib.sha256(encoded).hexdigest()

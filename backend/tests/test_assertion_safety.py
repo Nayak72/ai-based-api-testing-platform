@@ -55,3 +55,30 @@ def test_regex_assertions_are_not_evaluable():
     result = evaluate_assertions([assertion], 200, {"X-Value": "a" * 100}, None)
     # Regex operators are unsupported definitions and are never executed.
     assert result[0].outcome == "invalid_definition" and result[0].result is False
+
+
+@pytest.mark.parametrize("schema,body,outcome", [
+    ({"type": "object", "required": ["value"], "properties": {"value": {"type": "string", "nullable": True}}},
+     '{"value": null}', "passed"),
+    ({"type": "object", "properties": {"value": {"type": "string"}}}, '{"value": null}', "failed"),
+    ({"type": "object", "properties": {"value": {"type": "string", "nullable": True, "enum": ["a"]}}},
+     '{"value": null}', "failed"),
+    ({"type": "object", "properties": {"value": {"type": "string", "nullable": True, "enum": ["a", None]}}},
+     '{"value": null}', "passed"),
+    ({"$defs": {"item": {"type": "string", "nullable": True}}, "$ref": "#/$defs/item"}, "null", "passed"),
+    ({"type": "array", "items": {"type": "string", "nullable": True}}, '[null, "ok"]', "passed"),
+])
+def test_openapi_nullable_preserves_constraints_and_supports_nested_schemas(schema, body, outcome):
+    from copy import deepcopy
+
+    original = deepcopy(schema)
+    result = evaluate_assertions([], 200, {}, body, response_schema=schema)
+    assert result[0].outcome == outcome
+    assert schema == original, "the contract must not be changed for evidence or later requests"
+
+
+def test_nullable_does_not_rewrite_data_inside_schema_enum_or_examples():
+    schema = {"type": "object", "enum": [{"type": "string", "nullable": True}],
+              "example": {"type": "string", "nullable": True}}
+    result = evaluate_assertions([], 200, {}, '{"type": "string", "nullable": true}', response_schema=schema)
+    assert result[0].outcome == "passed"

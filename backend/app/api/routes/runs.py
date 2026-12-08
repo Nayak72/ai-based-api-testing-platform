@@ -172,6 +172,17 @@ async def get_result(run_id: str, result_id: str, user_id: CurrentUserId):
 
     detail = _result_response(result)
     detail.attempt_history = await result_repository.attempt_history(run_obj_id, result.test_case_id)
+    from app.analyzer.result_analysis import build_result_analysis
+    from app.db.mongo import get_collection
+
+    # The run is owner-checked above; scope the secondary query as well. Legacy
+    # databases may contain either BSON or string versions of these IDs.
+    findings = await get_collection("assessment_findings").find({
+        "run_id": {"$in": [str(run_obj_id), run_obj_id]},
+        "user_id": {"$in": [str(user_id), user_id]},
+        "evidence_result_ids": {"$in": [str(result_obj_id), result_obj_id]},
+    }).to_list(length=1000)
+    detail.analysis = build_result_analysis(result, run, findings)
     return detail
 
 
@@ -222,16 +233,20 @@ async def analyze_run(run_id: str, user_id: CurrentUserId, background_tasks: Bac
         return {"message": "Analysis is already running", "run_id": run_id}
 
     from datetime import UTC, datetime
+    from uuid import uuid4
     from app.analyzer.review import manual_review
     from app.db.mongo import get_collection
 
+    analysis_job_id = str(uuid4())
+    now = datetime.now(UTC)
     claimed = await get_collection("test_runs").update_one(
         {"_id": obj_id, "user_id": user_id, "analysis_status": {"$ne": "running"}},
         {"$set": {"analysis_status": "running", "analysis_completed": 0, "analysis_error_count": 0,
-                  "analysis_error": None, "analysis_started_at": datetime.now(UTC), "analysis_completed_at": None}},
+                  "analysis_error": None, "analysis_started_at": now, "analysis_completed_at": None,
+                  "analysis_job_id": analysis_job_id, "analysis_heartbeat": now}},
     )
     if claimed.modified_count:
-        background_tasks.add_task(manual_review, obj_id, user_id)
+        background_tasks.add_task(manual_review, obj_id, user_id, analysis_job_id)
     return {"message": "Analysis started", "run_id": run_id}
 
 

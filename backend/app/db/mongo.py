@@ -106,6 +106,7 @@ async def create_indexes() -> None:
 
     # Correlated findings: lookups by stable finding identifier and owner.
     await db.assessment_findings.create_index([("run_id", 1), ("user_id", 1), ("finding_id", 1)])
+    await db.assessment_findings.create_index([("run_id", 1), ("user_id", 1), ("evidence_result_ids", 1)])
     await db.assessment_findings.create_index([("session_id", 1), ("confirmation_status", 1)])
 
     await db.generation_units.create_index(
@@ -145,5 +146,8 @@ async def create_indexes() -> None:
 
     # provider_profiles
     await db.provider_profiles.create_index([("user_id", 1)])
+
+    # Standalone generation call telemetry remains attributable after a job ends.
+    await db.ai_calls.create_index([("generation_job_id", 1), ("spec_id", 1), ("user_id", 1), ("stage", 1)])
 
     logger.info("All indexes created")

@@ -113,7 +113,8 @@ def _validate_definition(assertion: Assertion, body: str | None, response_schema
         if response_schema is None:
             raise ValueError("Response schema is missing")
         _reject_external_schema_references(response_schema)
-        validator_for(response_schema).check_schema(response_schema)
+        schema = _json_schema_for_openapi(response_schema)
+        validator_for(schema).check_schema(schema)
     if assertion.type == "response_time" and duration_ms is None:
         raise ValueError("Response time is unavailable")
 
@@ -148,6 +149,45 @@ def _reject_external_schema_references(value: Any) -> None:
     elif isinstance(value, list):
         for nested in value:
             _reject_external_schema_references(nested)
+
+
+def _json_schema_for_openapi(schema: dict) -> dict:
+    """Translate OpenAPI 3.0 nullable types while retaining other constraints.
+
+    ``nullable`` modifies the declared type only; enum, composition and other
+    constraints remain in force. Convert schema locations, not arbitrary example,
+    default or enum data. The original contract remains unchanged for evidence.
+    """
+    from copy import deepcopy
+
+    result = deepcopy(schema)
+
+    def visit(node):
+        if isinstance(node, bool) or not isinstance(node, dict):
+            return
+        kind = node.get("type")
+        if node.get("nullable") is True and isinstance(kind, str) and kind != "null":
+            node["type"] = [kind, "null"]
+        for key in ("properties", "patternProperties", "definitions", "$defs", "dependentSchemas"):
+            values = node.get(key)
+            if isinstance(values, dict):
+                for nested in values.values():
+                    visit(nested)
+        for key in ("items", "additionalProperties", "additionalItems", "contains", "not", "if", "then", "else",
+                    "propertyNames", "unevaluatedProperties", "unevaluatedItems"):
+            nested = node.get(key)
+            if isinstance(nested, dict):
+                visit(nested)
+            elif isinstance(nested, list):
+                for child in nested:
+                    visit(child)
+        for key in ("allOf", "anyOf", "oneOf", "prefixItems"):
+            if isinstance(node.get(key), list):
+                for nested in node[key]:
+                    visit(nested)
+
+    visit(result)
+    return result
 
 
 def _actual_value(assertion: Assertion, status_code: int, headers: dict, body: str | None, duration_ms: int | None) -> Any:
@@ -222,7 +262,8 @@ def _evaluate_single_assertion(
         data = json.loads(body)
         # An empty registry has no network retrieval callback. This also blocks
         # retrieval if a local reference inherits an external schema base URI.
-        validator = validator_for(response_schema)(response_schema, registry=Registry())
+        schema = _json_schema_for_openapi(response_schema)
+        validator = validator_for(schema)(schema, registry=Registry())
         return validator.is_valid(data)
 
     elif assertion.type == "response_time":

@@ -277,7 +277,57 @@
       "query": "train timetable from the central station",
       "relevant_documents": [],
       "split": "holdout"
+    },
+    {
+      "id": "q25",
+      "purpose": "contract_interpretation",
+      "query": "Which HTTP response indicates that a resource was created successfully?",
+      "relevant_documents": [
+        "http_kb/status_codes"
+      ],
+      "relevant_sections": [
+        "2xx — Success"
+      ],
+      "split": "tune"
+    },
+    {
+      "id": "q26",
+      "purpose": "evidence_requirements",
+      "query": "How should an API test check that JSON includes a required property?",
+      "relevant_documents": [
+        "http_kb/assertion_patterns"
+      ],
+      "relevant_sections": [
+        "JSON Path Assertions"
+      ],
+      "split": "holdout"
+    },
+    {
+      "id": "q27",
+      "purpose": "contract_interpretation",
+      "query": "What does it mean for an HTTP request method to be idempotent?",
+      "relevant_documents": [
+        "http_kb/rest_conventions"
+      ],
+      "relevant_sections": [
+        "HTTP Methods"
+      ],
+      "split": "tune"
+    },
+    {
+      "id": "n05",
+      "purpose": "search",
+      "query": "beginner watercolor techniques for painting landscapes",
+      "relevant_documents": [],
+      "split": "holdout"
+    },
+    {
+      "id": "n06",
+      "purpose": "search",
+      "query": "the best varieties of indoor houseplants",
+      "relevant_documents": [],
+      "split": "tune"
     }
   ],
-  "splits": "Odd-numbered queries form the tuning split used for the threshold sweep; even-numbered queries are held out and only scored with the selected thresholds."
+  "splits": "The tune split is used for the threshold sweep; holdout queries are only scored with selected thresholds."
 }

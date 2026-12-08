@@ -29,6 +29,7 @@ export function useRunResult(runId: string, resultId: string) {
     queryKey: ['run-result', runId, resultId],
     queryFn: () => runsApi.result(runId, resultId),
     enabled: !!runId && !!resultId,
+    refetchInterval: (query) => query.state.data?.data.analysis?.status === 'running' ? 1800 : false,
   })
 }
 

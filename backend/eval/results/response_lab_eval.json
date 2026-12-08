@@ -1,0 +1,242 @@
+{
+  "target": "ResponseLab (in-process MockTransport)",
+  "scoring_unit": "scenario",
+  "metrics": {
+    "true_positives": 6,
+    "false_positives": 0,
+    "false_negatives": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0,
+    "inconclusive_observations": 1,
+    "invalid_test_definitions": 1,
+    "environment_observations": 1,
+    "missing_fixture_cases": 1,
+    "correctly_classified_cases": 14,
+    "manually_specified_cases": 14,
+    "externally_reviewed_findings": 0,
+    "cases": [
+      {
+        "id": "ok",
+        "feature": "valid nested values and nullable property",
+        "expected": "clean",
+        "correctly_classified": true,
+        "observed": {
+          "id": "ok",
+          "result_status": "passed",
+          "dispatch": true,
+          "findings": []
+        }
+      },
+      {
+        "id": "accepted",
+        "feature": "alternative 202 success",
+        "expected": "clean",
+        "correctly_classified": true,
+        "observed": {
+          "id": "accepted",
+          "result_status": "passed",
+          "dispatch": true,
+          "findings": []
+        }
+      },
+      {
+        "id": "empty",
+        "feature": "empty 204 success",
+        "expected": "clean",
+        "correctly_classified": true,
+        "observed": {
+          "id": "empty",
+          "result_status": "passed",
+          "dispatch": true,
+          "findings": []
+        }
+      },
+      {
+        "id": "validation",
+        "feature": "documented 422 response",
+        "expected": "clean",
+        "correctly_classified": true,
+        "observed": {
+          "id": "validation",
+          "result_status": "passed",
+          "dispatch": true,
+          "findings": []
+        }
+      },
+      {
+        "id": "bad_type",
+        "feature": "nested number type",
+        "expected": "defect",
+        "correctly_classified": true,
+        "observed": {
+          "id": "bad_type",
+          "result_status": "failed",
+          "dispatch": true,
+          "findings": [
+            {
+              "interpretation": "confirmed_contract_violation",
+              "mismatch": "type:record.score:number"
+            }
+          ]
+        }
+      },
+      {
+        "id": "bad_enum",
+        "feature": "nested enum",
+        "expected": "defect",
+        "correctly_classified": true,
+        "observed": {
+          "id": "bad_enum",
+          "result_status": "failed",
+          "dispatch": true,
+          "findings": [
+            {
+              "interpretation": "confirmed_contract_violation",
+              "mismatch": "constraint:record.state:enum"
+            }
+          ]
+        }
+      },
+      {
+        "id": "bad_number",
+        "feature": "nested numeric minimum",
+        "expected": "defect",
+        "correctly_classified": true,
+        "observed": {
+          "id": "bad_number",
+          "result_status": "failed",
+          "dispatch": true,
+          "findings": [
+            {
+              "interpretation": "confirmed_contract_violation",
+              "mismatch": "constraint:record.score:minimum"
+            }
+          ]
+        }
+      },
+      {
+        "id": "bad_string",
+        "feature": "nested string length",
+        "expected": "defect",
+        "correctly_classified": true,
+        "observed": {
+          "id": "bad_string",
+          "result_status": "failed",
+          "dispatch": true,
+          "findings": [
+            {
+              "interpretation": "confirmed_contract_violation",
+              "mismatch": "constraint:record.name:minLength"
+            }
+          ]
+        }
+      },
+      {
+        "id": "bad_null",
+        "feature": "nonnullable nested property",
+        "expected": "defect",
+        "correctly_classified": true,
+        "observed": {
+          "id": "bad_null",
+          "result_status": "failed",
+          "dispatch": true,
+          "findings": [
+            {
+              "interpretation": "confirmed_contract_violation",
+              "mismatch": "type:record.name:string"
+            }
+          ]
+        }
+      },
+      {
+        "id": "missing_header",
+        "feature": "required response header",
+        "expected": "defect",
+        "correctly_classified": true,
+        "observed": {
+          "id": "missing_header",
+          "result_status": "failed",
+          "dispatch": true,
+          "findings": [
+            {
+              "interpretation": "confirmed_contract_violation",
+              "mismatch": "missing_header:x-trace-id"
+            }
+          ]
+        }
+      },
+      {
+        "id": "invalid_definition",
+        "feature": "malformed assertion",
+        "expected": "invalid_definition",
+        "correctly_classified": true,
+        "observed": {
+          "id": "invalid_definition",
+          "result_status": "error",
+          "dispatch": true,
+          "findings": [
+            {
+              "interpretation": "test_definition_error",
+              "mismatch": "invalid_assertion_definition"
+            }
+          ]
+        }
+      },
+      {
+        "id": "incomplete_body",
+        "feature": "incomplete JSON response evidence",
+        "expected": "inconclusive",
+        "correctly_classified": true,
+        "observed": {
+          "id": "incomplete_body",
+          "result_status": "error",
+          "dispatch": true,
+          "findings": [
+            {
+              "interpretation": "inconclusive_observation",
+              "mismatch": "not_evaluable"
+            }
+          ]
+        }
+      },
+      {
+        "id": "transport_failure",
+        "feature": "transport failure",
+        "expected": "environment",
+        "correctly_classified": true,
+        "observed": {
+          "id": "transport_failure",
+          "result_status": "error",
+          "dispatch": true,
+          "findings": [
+            {
+              "interpretation": "environment_error",
+              "mismatch": "transport:ConnectError"
+            }
+          ]
+        }
+      },
+      {
+        "id": "missing_fixture",
+        "feature": "missing required path fixture",
+        "expected": "missing_fixture",
+        "correctly_classified": true,
+        "observed": {
+          "id": "missing_fixture",
+          "result_status": "not_executed",
+          "dispatch": false,
+          "validation_errors": [
+            "A verified fixture is required for path parameter scenario"
+          ],
+          "findings": []
+        }
+      }
+    ]
+  },
+  "limitations": [
+    "Ground truth was manually authored separately but has no independent external review.",
+    "Hand-authored cases assess the executor and classifier, not autonomous test-generation recall.",
+    "This bounded fixture does not establish general API accuracy or security coverage."
+  ]
+}

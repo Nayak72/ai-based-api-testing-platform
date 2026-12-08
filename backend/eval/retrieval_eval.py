@@ -65,7 +65,7 @@ def score_queries(dataset: dict, retrieved: dict[str, list], k: int, split: str 
     }
 
 
-async def run(lexical_only: bool, output: Path | None) -> dict:
+async def run(lexical_only: bool, output: Path | None, real_vector: bool = False) -> dict:
     from app.config import Settings
     from app.rag import service as service_module
     from app.rag.embeddings import SentenceTransformerEmbedder
@@ -78,7 +78,7 @@ async def run(lexical_only: bool, output: Path | None) -> dict:
     k = dataset["k"]
     results: dict = {"dataset": str(DATASET.name), "k": k, "configurations": {}, "notes": []}
     embedder = None
-    if not lexical_only:
+    if real_vector and not lexical_only:
         try:
             import sentence_transformers  # noqa: F401
             embedder = SentenceTransformerEmbedder(Settings(_env_file=None, ai_enabled=False).embedding_model)
@@ -185,7 +185,12 @@ async def run(lexical_only: bool, output: Path | None) -> dict:
     results["selected_thresholds"] = {"min_vector_similarity": original_thresholds[0], "min_lexical_score": original_thresholds[1]}
 
     # Cache: the same queries twice through one cached service.
-    cached = service_module.RAGService(Settings(**{**base, "rag_cache_enabled": True}),
+    cached_settings = {**base, "rag_cache_enabled": True}
+    if embedder is None:
+        # Measure configured lexical-only caching, not a simulated vector
+        # failure (whose fallback outcomes are deliberately not cached).
+        cached_settings["embedding_provider"] = "none"
+    cached = service_module.RAGService(Settings(**cached_settings),
                                        **({"store": section_store, "embedder": embedder} if embedder is not None else {"embedder": None}))
     timings = {"cold": [], "warm": []}
     for phase in ("cold", "warm"):
@@ -207,9 +212,11 @@ async def run(lexical_only: bool, output: Path | None) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--lexical-only", action="store_true")
+    parser.add_argument("--real-vector", action="store_true",
+                        help="opt in to sentence-transformers vector comparison (may download/load a model)")
     parser.add_argument("--output", type=Path, default=Path(__file__).parent / "results" / "retrieval_eval.json")
     args = parser.parse_args()
-    results = asyncio.run(run(args.lexical_only, args.output))
+    results = asyncio.run(run(args.lexical_only, args.output, args.real_vector))
     summary = {name: {key: value for key, value in metrics.items() if key != "retrieved"}
                for name, metrics in results["configurations"].items()}
     print(json.dumps({"configurations": summary, "cache": results["cache"], "notes": results["notes"]}, indent=2))

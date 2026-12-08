@@ -1,7 +1,9 @@
 import { useState } from 'react'
 import type { BodyEvidence } from '../api/endpoints'
 import { Link, useParams } from 'react-router-dom'
-import { useRunResult } from '../hooks/useRuns'
+import { useRunResult, useAnalyzeRun } from '../hooks/useRuns'
+import { Button } from '../components/ui/Button'
+import toast from 'react-hot-toast'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/Card'
 import { Badge, SeverityBadge, StatusBadge } from '../components/ui/Badge'
 
@@ -26,7 +28,8 @@ function Tabs({ tabs, current, select }: { tabs: string[]; current: string; sele
 
 export function RunResultDetail() {
   const { runId = '', resultId = '' } = useParams<{ runId: string; resultId: string }>()
-  const { data, isLoading, error } = useRunResult(runId, resultId)
+  const { data, isLoading, error, refetch } = useRunResult(runId, resultId)
+  const analyze = useAnalyzeRun()
   const result = data?.data
   const [requestTab, setRequestTab] = useState('Overview')
   const [responseTab, setResponseTab] = useState('Overview')
@@ -92,19 +95,31 @@ export function RunResultDetail() {
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader><CardTitle>Analysis</CardTitle><CardDescription>AI assessment saved for this test result</CardDescription></CardHeader>
+      {result.analysis && <Card>
+        <CardHeader><CardTitle>Evidence assessment</CardTitle><CardDescription>Recorded interpretation and related findings</CardDescription></CardHeader>
+        <CardContent className="space-y-4 text-sm">
+          <p>{result.analysis.deterministic_summary || result.analysis.interpretation || 'No deterministic interpretation recorded.'}</p>
+          {result.analysis.interpretation && result.analysis.deterministic_summary && <p>{result.analysis.interpretation}</p>}
+          <p>Analysis status: {result.analysis.status || 'not recorded'}{result.analysis.analysis_error ? ` · ${result.analysis.analysis_error}` : ''}</p>
+          {['failed', 'partially_completed', 'provider_unavailable', 'budget_exhausted', 'pending'].includes(result.analysis.status || '') && <Button variant="secondary" size="sm" loading={analyze.isPending} onClick={async () => { try { await analyze.mutateAsync(runId); await refetch(); toast.success('Analysis started') } catch { toast.error('Could not start analysis; check the run status and try again.') } }}>Retry analysis</Button>}
+          {(result.analysis.related_findings || []).map((finding, i) => <div key={finding.finding_id || i} className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800"><h3 className="font-semibold">{finding.title || finding.finding_type || 'Finding'}</h3><p>{finding.description}</p><p className="text-xs text-zinc-500">{finding.severity || 'Severity unknown'} · {finding.confirmation_status || 'Review status unknown'}</p>{finding.ai_explanation && <div><h4 className="mt-2 font-semibold">AI explanation</h4><Json value={finding.ai_explanation} /></div>}</div>)}
+          {!!result.analysis.ai_explanations?.length && <div><h3 className="font-semibold">AI explanations</h3><Json value={result.analysis.ai_explanations} /></div>}
+          {!!result.analysis.knowledge_references?.length && <div><h3 className="font-semibold">Knowledge references</h3><Json value={result.analysis.knowledge_references} /></div>}
+          {!!result.analysis.limitations?.length && <p>{result.analysis.limitations.join(' ')}</p>}
+        </CardContent>
+      </Card>}
+
+      {analysis && <Card>
+        <CardHeader><CardTitle>Historical AI analysis</CardTitle><CardDescription>Earlier unverified analysis saved for this test result</CardDescription></CardHeader>
         <CardContent>
-          {!analysis ? <p className="text-sm text-zinc-500">No historical AI explanation was recorded. Findings from evidence review are available in the assessment report.</p> : (
             <div className="space-y-4">
               <p className="text-zinc-800 dark:text-zinc-200">{analysis.summary}</p>
               {analysis.findings?.length > 0 && <div><h3 className="mb-2 font-semibold">Unverified AI suggestions</h3><ul className="list-disc space-y-2 pl-5">{analysis.findings.map((finding: any, index: number) => <li key={index} className="text-sm"><span className="font-medium">{finding.type}: </span>{finding.description}{finding.evidence && <p className="mt-1 text-zinc-500">Evidence: {finding.evidence}</p>}</li>)}</ul></div>}
               {analysis.recommendations?.length > 0 && <div><h3 className="mb-2 font-semibold">Recommendations</h3><ul className="list-disc space-y-1 pl-5 text-sm">{analysis.recommendations.map((item: string, index: number) => <li key={index}>{item}</li>)}</ul></div>}
               <p className="text-xs text-zinc-500">AI analysis is a suggestion and requires evidence review.</p>
             </div>
-          )}
         </CardContent>
-      </Card>
+      </Card>}
     </div>
   )
 }

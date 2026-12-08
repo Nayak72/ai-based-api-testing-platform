@@ -46,6 +46,9 @@ export function SessionDetail() {
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editText, setEditText] = useState('')
   const [savingCase, setSavingCase] = useState(false)
+  const [regenerationUnit, setRegenerationUnit] = useState('')
+  const [bypassCache, setBypassCache] = useState(true)
+  const [regenerating, setRegenerating] = useState(false)
   const [aiCalls, setAiCalls] = useState<AICall[]>([])
 
   const fetchSession = useCallback(async () => {
@@ -72,7 +75,7 @@ export function SessionDetail() {
       setSelectedCases(data.cases.filter((item) => item.execution_eligible).map((item) => item.id))
       setApprovalErrors({})
     }).catch(() => toast.error('Could not load the generated suite'))
-  }, [id, session?.waiting_reason])
+  }, [id, session?.waiting_reason, session?.suite_version])
 
   const handleApproveSuite = async () => {
     if (!id || !suite) return
@@ -86,6 +89,19 @@ export function SessionDetail() {
       if (detail?.cases && typeof detail.cases === 'object') setApprovalErrors(detail.cases)
       toast.error(typeof detail === 'string' ? detail : detail?.message || 'Suite approval failed; refresh and review the selected cases')
     } finally { setApproving(false) }
+  }
+
+  const handleRegenerate = async () => {
+    if (!id || !suite || !regenerationUnit) return
+    const [endpointId, category] = JSON.parse(regenerationUnit) as [string, string]
+    setRegenerating(true)
+    try {
+      await sessionsApi.regenerateSuite(id, suite.suite_version, endpointId, category, bypassCache)
+      toast.success('Regeneration started; review the updated suite before approval')
+      await fetchSession()
+    } catch (err: any) {
+      toast.error(typeof err.response?.data?.detail === 'string' ? err.response.data.detail : 'Could not start regeneration')
+    } finally { setRegenerating(false) }
   }
 
   const saveCase = async () => {
@@ -311,13 +327,37 @@ export function SessionDetail() {
             <div><h2 className="font-semibold">Review generated tests</h2><p className="text-sm">Only selected eligible cases will execute. Review requests, expectations, and potential state changes before approval.</p></div>
             {suite?.generation_metrics && <div className="rounded-lg border p-3 text-xs space-y-1">
               <p className="font-semibold">Generation activity · {suite.generation_metrics.strategy}</p>
-              <p>{suite.generation_metrics.applicable_checks ?? 'N/A'} applicable checks · {suite.generation_metrics.blocked_checks ?? 0} blocked (missing fixtures/identities) · baseline coverage {suite.generation_metrics.baseline_check_coverage == null ? 'N/A' : `${suite.generation_metrics.baseline_check_coverage}%`} · overall {suite.generation_metrics.overall_generation_coverage == null ? 'N/A' : `${suite.generation_metrics.overall_generation_coverage}%`}</p>
+              <p>{suite.generation_metrics.applicable_checks ?? 'N/A'} applicable checks · {suite.generation_metrics.blocked_checks ?? 0} blocked · baseline {suite.generation_metrics.baseline_check_coverage == null ? 'N/A' : `${suite.generation_metrics.baseline_check_coverage}%`} of {suite.generation_metrics.executable_checks ?? 'N/A'} executable checks · validated {suite.generation_metrics.overall_generation_coverage == null ? 'N/A' : `${suite.generation_metrics.overall_generation_coverage}%`} of executable checks</p>
               <p>{suite.generation_metrics.generated_cases ?? 0} generated · {suite.generation_metrics.validated_cases ?? 'N/A'} validated · {suite.generation_metrics.rejected_cases ?? 'N/A'} rejected · {suite.generation_metrics.duplicate_cases ?? 0} duplicates · {suite.generation_metrics.ai_calls ?? 0} AI calls · {suite.generation_metrics.retrieval_operations ?? 0} retrievals ({suite.generation_metrics.retrieval_cache_hits ?? 0} cache hits) · generation cache {suite.generation_metrics.generation_cache_hits ?? 0}/{suite.generation_metrics.generation_cache_lookups ?? 0}</p>
+              {suite.generation_metrics.provider_metrics_source === 'session_ledger' && <p>Provider attempts {suite.generation_metrics.provider_attempts} · completed {suite.generation_metrics.completed_provider_calls} · failed {suite.generation_metrics.failed_provider_calls} · unresolved {suite.generation_metrics.unresolved_provider_calls} · retries {suite.generation_metrics.provider_retries} · fallback attempts {suite.generation_metrics.fallback_calls} · reported tokens {suite.generation_metrics.actual_reported_tokens} · unresolved usage {suite.generation_metrics.unresolved_usage_attempts}</p>}
               {suite.generation_metrics.timings_ms && <p>Timings (ms): {Object.entries(suite.generation_metrics.timings_ms).map(([key, value]) => `${key.replace(/_ms$/, '')} ${Number(value).toFixed(0)}`).join(' · ')}</p>}
               {suite.coverage?.entries?.some((entry) => entry.applicability_status !== 'not_applicable' && entry.applicability_status !== 'applicable') && <details>
                 <summary>Checks that need prerequisites</summary>
                 {suite.coverage.entries.filter((entry) => !['not_applicable', 'applicable'].includes(entry.applicability_status)).map((entry) => <p key={`${entry.endpoint_id}-${entry.check_id}`}>{entry.endpoint_id} · {entry.check_id}: {entry.reason}</p>)}
               </details>}
+            </div>}
+            {suite?.constraint_coverage && <details className="rounded-lg border p-3 text-xs space-y-1">
+              <summary className="font-semibold">Representative input constraints: {suite.constraint_coverage.covered} / {suite.constraint_coverage.denominator} ({suite.constraint_coverage.percentage == null ? 'N/A' : `${suite.constraint_coverage.percentage}%`})</summary>
+              <p>{suite.constraint_coverage.denominator_label}. {suite.constraint_coverage.limitations}</p>
+              <p>{suite.constraint_coverage.omitted_due_to_limit} omitted at the display limit · {suite.constraint_coverage.unsupported_targets_excluded} unsupported targets excluded. Blocked targets are included as uncovered.</p>
+              {suite.constraint_coverage.entries.map((entry, index) => <p key={`${entry.endpoint_id}-${entry.location}-${entry.target}-${entry.constraint}-${entry.intent}-${index}`}>{entry.endpoint_id} · {entry.location} {entry.target} · {entry.constraint} · {entry.intent} · {entry.case_ids.length ? 'validated case available' : 'no validated case'}</p>)}
+            </details>}
+            {suite && <div className="rounded-lg border p-3 text-sm space-y-2">
+              <p className="font-semibold">Regenerate a planned endpoint category</p>
+              <p className="text-xs">Existing cases are retained. Review the suite again before execution.</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <select className="input max-w-lg" value={regenerationUnit} onChange={(event) => setRegenerationUnit(event.target.value)} aria-label="Endpoint and category to regenerate">
+                  <option value="">Choose an endpoint and category</option>
+                  {Array.from(new Set([...(suite.coverage?.entries || []), ...suite.cases]
+                    .filter((item) => ['functional', 'edge', 'malformed'].includes(item.category))
+                    .map((item) => JSON.stringify([item.endpoint_id, item.category])))).sort().map((unit) => {
+                      const [endpoint, category] = JSON.parse(unit) as [string, string]
+                      return <option key={unit} value={unit}>{endpoint} · {category}</option>
+                    })}
+                </select>
+                <label className="flex items-center gap-1 text-xs"><input type="checkbox" checked={bypassCache} onChange={(event) => setBypassCache(event.target.checked)} /> Bypass generation cache</label>
+                <Button size="sm" variant="secondary" disabled={!regenerationUnit} loading={regenerating} onClick={handleRegenerate}>Regenerate</Button>
+              </div>
             </div>}
             {!suite ? <p>Loading suite…</p> : <div className="max-h-96 overflow-auto space-y-3">{suite.cases.map((item) => (
               <div key={item.id} className="block rounded-lg border p-3 text-sm">

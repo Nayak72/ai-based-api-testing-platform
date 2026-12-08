@@ -129,3 +129,95 @@ class SessionAIBudget:
             raise
         except Exception as exc:
             raise BudgetError("budget_unavailable", "AI accounting could not be finalized") from exc
+
+
+class StandaloneGenerationBudget:
+    """Atomic owner/spec/job-scoped budget for an active standalone generation job.
+
+    Reservations and the active job ID share the specification record so a
+    stale worker cannot spend the budget of its replacement. Call records stay
+    in the durable ledger after the next job replaces the active counters.
+    """
+    def __init__(self, spec_id, user_id, job_id: str, max_calls: int, max_tokens: int, snapshot: dict):
+        self.spec_id, self.user_id, self.job_id = ObjectId(spec_id), ObjectId(user_id), str(job_id)
+        self.max_calls, self.max_tokens, self.snapshot = max_calls, max_tokens, snapshot
+
+    @property
+    def specs(self):
+        from app.db.mongo import get_collection
+        return get_collection("api_specs")
+
+    @property
+    def calls(self):
+        from app.db.mongo import get_collection
+        return get_collection("ai_calls")
+
+    def _scope(self):
+        return {"_id": self.spec_id, "user_id": self.user_id, "test_generation_job_id": self.job_id}
+
+    async def start_attempt(self, request, *, requested_provider: str, requested_model: str,
+                            provider: str, model: str, retry_count: int, fallback: bool):
+        if request.stage != "generation":
+            raise BudgetError("budget_unavailable", "Standalone budget permits generation calls only")
+        reserve = token_reservation(request)
+        actual_and_reserved = {"$add": [{"$ifNull": ["$test_generation_ai_usage.actual_tokens", 0]},
+                                        {"$ifNull": ["$test_generation_ai_usage.reserved_tokens", 0]}, reserve]}
+        try:
+            scope = self._scope()
+            updated = await self.specs.find_one_and_update(
+                {**scope, "test_generation_status": "running", "test_generation_ai_snapshot": self.snapshot,
+                 "$expr": {"$and": [
+                     {"$lt": [{"$ifNull": ["$test_generation_ai_usage.attempts", 0]}, self.max_calls]},
+                     {"$lte": [actual_and_reserved, self.max_tokens]}]}},
+                {"$inc": {"test_generation_ai_usage.attempts": 1, "test_generation_ai_usage.reserved_tokens": reserve}},
+                return_document=ReturnDocument.AFTER)
+            if not updated:
+                spec = await self.specs.find_one(scope, {"test_generation_status": 1, "test_generation_ai_snapshot": 1})
+                if not spec or spec.get("test_generation_status") != "running" or spec.get("test_generation_ai_snapshot") != self.snapshot:
+                    raise BudgetError("budget_unavailable", "Standalone generation job lease or AI configuration is unavailable")
+                raise BudgetError("budget_exhausted", "Standalone generation AI request or token budget is exhausted")
+            inserted = await self.calls.insert_one({
+                "generation_job_id": self.job_id, "spec_id": str(self.spec_id), "user_id": str(self.user_id),
+                "generation_scope": "standalone", "stage": request.stage, "requested_provider": requested_provider,
+                "actual_provider": provider, "requested_model": requested_model, "actual_model": None,
+                "attempted_model": model, "retry_count": retry_count, "fallback": fallback,
+                "started_at": datetime.now(UTC), "duration_ms": None, "tokens_used": None,
+                "token_reservation": reserve, "status": "started", "error_category": None})
+            return inserted.inserted_id, reserve
+        except BudgetError:
+            raise
+        except Exception as exc:
+            # An uncertain reservation is never refunded automatically.
+            raise BudgetError("budget_unavailable", "Standalone AI accounting could not be persisted") from exc
+
+    async def finish_attempt(self, call_id: ObjectId, reserve: int, *, duration_ms: int,
+                             tokens_used: int | None, actual_model: str | None, error_category: str | None) -> None:
+        if tokens_used is not None and (not isinstance(tokens_used, int) or isinstance(tokens_used, bool) or tokens_used < 0):
+            tokens_used = None
+        updates = {"test_generation_ai_usage.completed_attempts": 1}
+        if tokens_used is None:
+            updates["test_generation_ai_usage.unknown_usage_attempts"] = 1
+        else:
+            updates["test_generation_ai_usage.reserved_tokens"] = -reserve
+            updates["test_generation_ai_usage.actual_tokens"] = tokens_used
+            if tokens_used > reserve:
+                updates["test_generation_ai_usage.reservation_overruns"] = 1
+        try:
+            recorded = await self.calls.update_one(
+                {"_id": call_id, "generation_job_id": self.job_id, "spec_id": str(self.spec_id),
+                 "user_id": str(self.user_id), "status": "started"},
+                {"$set": {"status": "failed" if error_category else "completed", "finished_at": datetime.now(UTC),
+                          "duration_ms": duration_ms, "tokens_used": tokens_used, "actual_model": actual_model,
+                          "error_category": error_category,
+                          "reservation_exceeded": tokens_used is not None and tokens_used > reserve}})
+            if recorded.modified_count != 1:
+                raise BudgetError("budget_unavailable", "Standalone AI telemetry record is unavailable")
+            # No status guard: a completed attempt may finalize after recovery,
+            # but the job ID and owner still fence it from a replacement job.
+            result = await self.specs.update_one(self._scope(), {"$inc": updates})
+            if result.matched_count != 1:
+                raise BudgetError("budget_unavailable", "Standalone generation job lease was replaced")
+        except BudgetError:
+            raise
+        except Exception as exc:
+            raise BudgetError("budget_unavailable", "Standalone AI accounting could not be finalized") from exc

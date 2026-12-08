@@ -261,6 +261,9 @@ async def test_generation_cache_avoids_model_calls_and_revalidates(monkeypatch):
     results = []
     for _ in range(2):
         orchestrator, settings = make_orchestrator(monkeypatch, spec=SECURED_SPEC, cache=cache)
+        # The response below is a NIM fixture; cache reuse requires a matching
+        # configured primary and model rather than unknown provider provenance.
+        settings.ai_provider, settings.nim_default_model = "nim", "fixture-model"
         orchestrator.ai_orchestrator.generate = generate
         context = build_assessment_context(session, SimpleNamespace(parsed_spec=SECURED_SPEC, auth_config=None),
                                            user_id=owner, settings=settings)
@@ -273,6 +276,7 @@ async def test_generation_cache_avoids_model_calls_and_revalidates(monkeypatch):
     # Re-validation: the same cached template is rejected once the session policy no longer allows it.
     clear_context_cache()
     orchestrator, settings = make_orchestrator(monkeypatch, spec=SECURED_SPEC, cache=cache)
+    settings.ai_provider, settings.nim_default_model = "nim", "fixture-model"
     orchestrator.ai_orchestrator.generate = generate
     safe = {**session, "_id": ObjectId(), "intensity": "safe"}
     context = build_assessment_context(safe, SimpleNamespace(parsed_spec=SECURED_SPEC, auth_config=None), user_id=owner,

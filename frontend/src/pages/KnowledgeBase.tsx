@@ -52,15 +52,19 @@ export function KnowledgeBase() {
     fetchStatus()
   }, [])
 
+  useEffect(() => {
+    if (!status?.indexing || !['pending', 'running'].includes(status.indexing.status)) return
+    const timer = window.setInterval(() => void fetchStatus(), 2000)
+    return () => window.clearInterval(timer)
+  }, [status?.indexing?.status])
+
   const handleReindex = async () => {
     setReindexing(true)
     try {
-      await kbApi.reindex()
-      toast.success('Knowledge Base re-indexing started in background')
-      setTimeout(() => {
-        fetchStatus()
-        setReindexing(false)
-      }, 2000)
+      const response = await kbApi.reindex()
+      toast.success(response.data.status === 'already_running' ? 'Knowledge Base indexing is already running' : 'Knowledge Base re-indexing started')
+      await fetchStatus()
+      setReindexing(false)
     } catch {
       toast.error('Failed to trigger re-index')
       setReindexing(false)
@@ -108,7 +112,7 @@ export function KnowledgeBase() {
 
         <Button
           onClick={handleReindex}
-          loading={reindexing}
+          loading={reindexing || ['pending', 'running'].includes(status?.indexing?.status || '')}
           variant="secondary"
           size="sm"
           className="self-start"
@@ -122,25 +126,25 @@ export function KnowledgeBase() {
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <Card className="p-4">
-          <p className="text-xs text-zinc-500 dark:text-zinc-400">Total Indexed Chunks</p>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">Corpus Chunks</p>
           <div className="mt-1 text-2xl font-bold text-zinc-900 dark:text-zinc-50">
-            {loading ? <Skeleton className="h-7 w-10" /> : status?.total ?? '—'}
+            {loading ? <Skeleton className="h-7 w-10" /> : status?.corpus?.chunks ?? '—'}
           </div>
         </Card>
         <Card className="p-4">
-          <p className="text-xs text-zinc-500 dark:text-zinc-400">OWASP Top 10 Chunks</p>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">OWASP Vector Chunks</p>
           <div className="mt-1 text-2xl font-bold text-brand-600">
             {loading ? <Skeleton className="h-7 w-10" /> : status?.owasp_count ?? '—'}
           </div>
         </Card>
         <Card className="p-4">
-          <p className="text-xs text-zinc-500 dark:text-zinc-400">HTTP Standards Chunks</p>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">HTTP Vector Chunks</p>
           <div className="mt-1 text-2xl font-bold text-zinc-900 dark:text-zinc-50">
             {loading ? <Skeleton className="h-7 w-10" /> : status?.http_kb_count ?? '—'}
           </div>
         </Card>
         <Card className="p-4">
-          <p className="text-xs text-zinc-500 dark:text-zinc-400">Spec Endpoints & Schemas</p>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">Private Spec Vector Chunks</p>
           <div className="mt-1 text-2xl font-bold text-zinc-900 dark:text-zinc-50">
             {loading ? <Skeleton className="h-7 w-10" /> : status?.spec_chunks_count ?? '—'}
           </div>
@@ -150,9 +154,13 @@ export function KnowledgeBase() {
       {status && (
         <Card className="p-4 text-sm space-y-1">
           <p>Retrieval {status.rag_enabled ? 'enabled' : 'disabled'} · embeddings {status.embedding_provider === 'none' ? 'off (lexical only)' : status.embedding_model || 'unknown'} · lexical fallback {status.lexical_fallback_enabled ? 'on' : 'off'}</p>
-          <p className="break-all">Knowledge version {status.knowledge_version || 'unknown'} · vector index {status.index_current ? 'current' : `not current (indexed ${status.indexed_knowledge_version || 'never'}); re-index to refresh vectors`}</p>
+          <p>Corpus: {status.corpus?.documents ?? 'unknown'} documents · {status.corpus?.chunks ?? 'unknown'} chunks · vector retrieval: {status.vector_state || 'unknown'}</p>
+          <p className="break-all">Knowledge version {status.knowledge_version || 'unknown'} · {status.vector_state === 'disabled' ? 'vector indexing disabled' : status.index_current ? 'vector index current' : `vector index not current (indexed ${status.indexed_knowledge_version || 'never'})`}</p>
+          {status.indexing && <p role="status">Indexing: {status.indexing.status.replace(/_/g, ' ')}{status.indexing.total_documents != null ? ` · ${status.indexing.processed_documents || 0}/${status.indexing.total_documents} documents processed · ${status.indexing.failed_documents || 0} failed` : ''}{status.indexing.current_document ? ` · processing ${status.indexing.current_document}` : ''}{status.indexing.error ? ` · ${status.indexing.error}` : ''}</p>}
+          {status.embedding_error && <p role="alert" className="text-red-700">Embedding: {status.embedding_error}</p>}
           {status.manifest && <p>Manifest: {status.manifest.documents} documents · {status.manifest.chunks} chunks{status.manifest.updated_at ? ` · updated ${status.manifest.updated_at}` : ''}</p>}
           {status.cache && <p>Retrieval cache: {status.cache.entries} entries · {status.cache.hits} hits / {status.cache.misses} misses</p>}
+          {!!status.dependency_preflight?.missing.length && <p className="text-amber-700" role="alert">Vector dependencies unavailable: {status.dependency_preflight.missing.join(', ')}. {status.dependency_preflight.message} Lexical retrieval {status.lexical_fallback_enabled ? 'remains available when enabled' : 'is disabled'}.</p>}
           {status.collection_errors && Object.keys(status.collection_errors).length > 0 && <p className="text-red-700">Collection errors: {Object.entries(status.collection_errors).map(([name, error]) => `${name}: ${error}`).join(', ')}</p>}
         </Card>
       )}
@@ -161,7 +169,7 @@ export function KnowledgeBase() {
       <Card className="p-6">
         <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-2 mb-3">
           <Sparkle className="w-5 h-5 text-brand-600" />
-          Semantic Vector Search
+          Knowledge Search
         </h2>
         <form onSubmit={handleSearch} className="flex gap-2">
           <div className="flex-1">
@@ -229,7 +237,7 @@ export function KnowledgeBase() {
                 </span>
                 <span className="inline-flex items-center gap-1 text-[11px] text-zinc-500 font-medium">
                   <CheckCircle className="w-3.5 h-3.5 text-brand-600" />
-                  Embedded in KB
+                  Reference topic
                 </span>
               </div>
               <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 mt-2">

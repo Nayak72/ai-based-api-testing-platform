@@ -116,6 +116,41 @@ class RunListResponse(BaseModel):
     page_size: int
 
 
+class FindingAnalysis(BaseModel):
+    finding_id: str
+    title: str | None = None
+    finding_type: str | None = None
+    confirmation_status: str | None = None
+    severity: str | None = None
+    description: str | None = None
+    confidence_reason: str | None = None
+    supporting_evidence_ids: list[str] = Field(default_factory=list)
+    remediation: str | None = None
+    ai_explanation: dict | None = None
+    knowledge_references: list[dict] = Field(default_factory=list)
+
+
+class AssertionSummary(BaseModel):
+    total: int = 0
+    passed: int = 0
+    failed: int = 0
+    not_evaluable: int = 0
+    invalid_definition: int = 0
+
+
+class ResultAnalysis(BaseModel):
+    status: str
+    deterministic_summary: str
+    interpretation: str | None = None
+    assertion_summary: AssertionSummary
+    related_findings: list[FindingAnalysis] = Field(default_factory=list)
+    ai_explanations: list[dict] = Field(default_factory=list)
+    knowledge_references: list[dict] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+    analysis_error: str | None = None
+    generated_at: datetime | None = None
+
+
 class ResultResponse(BaseModel):
     id: str
     run_id: str
@@ -131,6 +166,7 @@ class ResultResponse(BaseModel):
     dispatch_state: str | None = None
     dispatch_attempted: bool | None = None
     attempt_history: list[dict] = Field(default_factory=list)
+    analysis: ResultAnalysis | None = None
     evidence_version: int = 1
     attempt_id: str | None = None
     started_at: datetime | None = None

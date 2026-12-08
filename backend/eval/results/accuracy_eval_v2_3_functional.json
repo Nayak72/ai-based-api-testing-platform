@@ -1,0 +1,75 @@
+{
+  "evaluation": "V2.3 independent functional contract accuracy",
+  "contractshop": {
+    "target": "ContractShop (in-process MockTransport)",
+    "execution": {
+      "approved_cases": 9,
+      "rejected_cases": 0,
+      "executed": 9,
+      "passed": 7,
+      "failed": 2,
+      "errors": 0
+    },
+    "findings": 3,
+    "by_interpretation": {
+      "confirmed_contract_violation": 3
+    },
+    "scores": [
+      {
+        "level": "confirmed",
+        "true_positives": 3,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "missed": [],
+        "unmatched_findings": []
+      },
+      {
+        "level": "flagged",
+        "true_positives": 3,
+        "false_positives": 0,
+        "false_negatives": 2,
+        "precision": 1.0,
+        "recall": 0.6,
+        "f1": 0.75,
+        "missed": [
+          "GT-3",
+          "GT-5"
+        ],
+        "unmatched_findings": []
+      }
+    ],
+    "not_counted": {
+      "inconclusive_or_review": 0
+    },
+    "findings_detail": [
+      {
+        "endpoint_id": "get_products_{productId}",
+        "interpretation": "confirmed_contract_violation",
+        "observed_mismatch": "type:price:number",
+        "occurrences": 1
+      },
+      {
+        "endpoint_id": "get_products_{productId}",
+        "interpretation": "confirmed_contract_violation",
+        "observed_mismatch": "missing_header:x-request-id",
+        "occurrences": 1
+      },
+      {
+        "endpoint_id": "get_orders_{orderId}",
+        "interpretation": "confirmed_contract_violation",
+        "observed_mismatch": "constraint:state:enum",
+        "occurrences": 1
+      }
+    ]
+  },
+  "scope": {
+    "categories": [
+      "functional"
+    ],
+    "security_fixtures_executed": false
+  },
+  "strategy": "deterministic_only (AI-generated scenarios are not scored: no live model was used)"
+}

@@ -83,7 +83,9 @@ class ReportGenerator:
 
         results = await result_repository.all_by_run(run_id)
         from app.db.mongo import get_collection
-        findings = await get_collection("assessment_findings").find({"run_id": str(run.id), "user_id": str(user_id)}).to_list(length=10000)
+        findings = await get_collection("assessment_findings").find({
+            "run_id": {"$in": [str(run.id), run.id]}, "user_id": {"$in": [str(user_id), user_id]},
+        }).to_list(length=10000)
         data = make_report_data(run, results, findings, self.settings.report_disclaimer)
         session_id = run.config.session_id
         if session_id and ObjectId.is_valid(session_id):

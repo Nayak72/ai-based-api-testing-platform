@@ -131,6 +131,34 @@ async def test_supported_functional_contract_violations_are_confirmed_and_groupe
 
 
 @pytest.mark.asyncio
+async def test_missing_required_header_fails_otherwise_valid_response_case_insensitively():
+    from app.analyzer.findings import classify_results
+
+    body = {"id": "a", "count": 1}
+    present = await run_case(lambda r: httpx.Response(200, json=body, headers={"x-ReQueSt-iD": "fixture"}))
+    assert present.status == "passed"
+    assert classify_results([present], user_id="u", session_id=None, run_id="r") == []
+    missing = await run_case(lambda r: httpx.Response(200, json=body))
+    assert missing.status == "failed"
+    findings = classify_results([missing], user_id="u", session_id=None, run_id="r")
+    assert [(f["interpretation"], f["observed_mismatch"]) for f in findings] == [
+        ("confirmed_contract_violation", "missing_header:x-request-id")]
+
+
+@pytest.mark.asyncio
+async def test_required_header_is_not_a_defect_when_no_response_was_received():
+    from app.analyzer.findings import classify_results
+
+    def disconnected(request):
+        raise httpx.ConnectError("controlled disconnect", request=request)
+
+    result = await run_case(disconnected)
+    findings = classify_results([result], user_id="u", session_id=None, run_id="r")
+    assert result.status == "error" and result.response is None
+    assert {f["interpretation"] for f in findings} == {"environment_error"}
+
+
+@pytest.mark.asyncio
 async def test_incomplete_evidence_and_invalid_definitions_are_not_defects():
     from app.analyzer.findings import classify_results
     from app.db.models import Assertion

@@ -23,7 +23,7 @@ from app.safety.redaction import redact
 
 logger = structlog.get_logger()
 
-VALIDATION_POLICY_VERSION = "validation-v2.2"
+VALIDATION_POLICY_VERSION = "validation-v2.3-cache-scope-1"
 COLLECTION = "generation_cache_v2"
 
 
@@ -33,27 +33,60 @@ def stable_hash(value) -> str:
 
 def cache_key_fields(*, specification_hash: str, endpoint: dict, applicable_check_ids: list[str], gap_ids: list[str],
                      strategy: str, provider: str | None, model: str | None, prompt_version: str,
-                     knowledge_version: str | None, retrieved_chunk_ids: list[str]) -> dict:
+                     knowledge_version: str | None, retrieved_chunk_ids: list[str],
+                     identity_context: dict | None = None, fixture_context: dict | None = None,
+                     generation_settings: dict | None = None, validation_context: dict | None = None,
+                     baseline_summary: list | None = None, provider_endpoint: str | None = None) -> dict:
     return {
         "specification_hash": specification_hash,
         "normalized_endpoint_hash": stable_hash({k: endpoint.get(k) for k in (
             "endpoint_id", "method", "path", "parameters", "request_body", "responses", "security_requirements")}),
         "applicable_check_ids": sorted(applicable_check_ids), "coverage_gap_hash": stable_hash(sorted(gap_ids)),
-        "generation_strategy": strategy, "provider": provider, "resolved_model": model,
+        "generation_strategy": strategy, "requested_provider": provider, "requested_model": model,
+        # Only a digest is retained, including when a compatible service uses a private URL.
+        "provider_endpoint_hash": stable_hash(provider_endpoint),
         "prompt_version": prompt_version, "knowledge_version": knowledge_version,
         "retrieved_context_hash": stable_hash(sorted(retrieved_chunk_ids)),
+        "identity_context_hash": stable_hash(identity_context or {}),
+        # Fixture values do not affect prompts: names and availability do. Never
+        # include raw values or their reversible low-entropy hashes in the key.
+        "fixture_context_hash": stable_hash({str(k): v is not None for k, v in (fixture_context or {}).items()}),
+        "generation_settings_hash": stable_hash(generation_settings or {}),
+        "validation_context_hash": stable_hash(validation_context or {}),
+        "baseline_summary_hash": stable_hash(baseline_summary or []),
         "validation_policy_version": VALIDATION_POLICY_VERSION,
     }
 
 
-def cacheable(case) -> bool:
+def cacheable(case, *, fixture_values=()) -> bool:
     """Only reusable templates: no workflow variables, fixtures or credential-bearing values."""
+    fixture_values = tuple(fixture_values)
     metadata = case.metadata
-    if metadata.depends_on or metadata.extract or metadata.fixture_confirmed or metadata.required_fixtures:
+    if (metadata.depends_on or metadata.run_after or metadata.extract or metadata.workflow_id
+            or metadata.fixture_confirmed or metadata.required_fixtures):
         return False
-    if "{{" in json.dumps(case.request.model_dump(), default=str):
+    # Inspect the entire reusable artifact, including title, expected assertions,
+    # descriptions, RAG references and provenance, not just the request.
+    artifact = case.model_dump(mode="json", exclude={"session_id", "unit_id", "spec_id"})
+    serialized = json.dumps(artifact, ensure_ascii=False, default=str)
+    if "{{" in serialized:
         return False
-    return redact(case.request.model_dump()) == case.request.model_dump()
+    if redact(artifact) != artifact:
+        return False
+    # Runtime fixture values can be sensitive even in unconventional fields.
+    # Short values are checked as complete scalar values to avoid matching every
+    # incidental digit in hashes, timestamps and normal text.
+    def contains_fixture(value):
+        if isinstance(value, dict):
+            return any(contains_fixture(k) or contains_fixture(v) for k, v in value.items())
+        if isinstance(value, list):
+            return any(contains_fixture(item) for item in value)
+        if not isinstance(value, str):
+            return False
+        return any((str(secret) in value if len(str(secret)) >= 4 else str(secret) == value)
+                   for secret in fixture_values if secret is not None and str(secret))
+
+    return not contains_fixture(artifact)
 
 
 class GenerationCache:
@@ -82,7 +115,14 @@ class GenerationCache:
         except Exception as exc:
             logger.warning("Generation cache unavailable", error_type=type(exc).__name__)
             entry = None
-        if entry and entry.get("key_fields") == key_fields:
+        provenance = (entry or {}).get("provenance") or {}
+        if (entry and entry.get("key_fields") == key_fields
+                and provenance.get("fallback") is False
+                and provenance.get("requested_provider") == key_fields.get("requested_provider")
+                and provenance.get("requested_model") == key_fields.get("requested_model")
+                and provenance.get("actual_provider") == key_fields.get("requested_provider")
+                and provenance.get("actual_model") == key_fields.get("requested_model")
+                and provenance.get("actual_provider") and provenance.get("actual_model")):
             self.hits += 1
             await self._touch(entry["_id"])
             return entry
@@ -96,11 +136,19 @@ class GenerationCache:
         except Exception:
             pass
 
-    async def store(self, key_fields: dict, *, owner: str, cases: list, provider: str | None, model: str | None) -> bool:
+    async def store(self, key_fields: dict, *, owner: str, cases: list, provider: str | None, model: str | None,
+                    fixture_values=()) -> bool:
         if not self.enabled:
             return False
-        templates = [case.model_dump(mode="json", exclude={"session_id", "unit_id", "spec_id"})
-                     for case in cases if cacheable(case)]
+        requested_provider, requested_model = key_fields.get("requested_provider"), key_fields.get("requested_model")
+        # Fallback or model-routed results are useful for the current suite, but
+        # cannot masquerade as reusable output from the configured primary.
+        if not requested_provider or not requested_model or provider != requested_provider or model != requested_model:
+            return False
+        templates = [case.model_dump(mode="json", exclude={"session_id", "unit_id", "spec_id", "validation_status", "validation_errors"})
+                     for case in cases if cacheable(case, fixture_values=fixture_values)
+                     and case.metadata.generation.get("actual_provider") == requested_provider
+                     and case.metadata.generation.get("actual_model") == requested_model]
         if not templates:
             return False
         now = datetime.now(UTC)
@@ -108,6 +156,8 @@ class GenerationCache:
             await self.collection.update_one(
                 {"key": stable_hash(key_fields), "owner": owner},
                 {"$set": {"key_fields": key_fields, "templates": templates, "provider": provider, "model": model,
+                          "provenance": {"requested_provider": requested_provider, "requested_model": requested_model,
+                                         "actual_provider": provider, "actual_model": model, "fallback": False},
                           "created_at": now, "expires_at": now + timedelta(seconds=self.ttl_seconds)},
                  "$setOnInsert": {"hit_count": 0}},
                 upsert=True)

@@ -13,6 +13,10 @@ class AssertionSchema(BaseModel):
 
 class ExpectedResponseSchema(BaseModel):
     status_code: int
+    allowed_status_codes: list[int] = Field(default_factory=list)
+    response_contract_references: list[str] = Field(default_factory=list)
+    scenario_intent: str | None = None
+    assertion_suggestions: list[AssertionSchema] = Field(default_factory=list)
     response_schema: dict | None = None
     assertions: list[AssertionSchema] = []
 
@@ -33,15 +37,24 @@ class TestCaseMetadataSchema(BaseModel):
     __test__ = False
     owasp_category: str | None = None
     severity: str = "medium"
-    generated_by: str
-    generation_prompt_hash: str
-    tokens_used: int | None
-    request_hash: str
+    generated_by: str = "unknown"
+    generation_prompt_hash: str = ""
+    tokens_used: int | None = None
+    request_hash: str = ""
     identity: Literal["primary", "secondary", "anonymous"] = "primary"
     fixture_confirmed: bool = False
     depends_on: list[str] = Field(default_factory=list)
     extract: list[dict] = Field(default_factory=list)
     rag_sources: list[dict] = Field(default_factory=list)
+    scenario_intent: str | None = None
+    negative_target: str | None = None
+    coverage_check_ids: list[str] = Field(default_factory=list)
+    contract_reference: str | None = None
+    required_fixtures: list[str] = Field(default_factory=list)
+    evidence_requirements: list[str] = Field(default_factory=list)
+    workflow_id: str | None = None
+    run_after: list[str] = Field(default_factory=list)
+    generation: dict = Field(default_factory=dict)
 
 
 class ExtractionRuleSchema(BaseModel):
@@ -70,6 +83,9 @@ class TestCaseResponse(BaseModel):
     __test__ = False
     id: str
     spec_id: str
+    session_id: str | None = None
+    unit_id: str | None = None
+    generation_scope: str = "template"
     endpoint_id: str
     category: str
     subcategory: str
@@ -81,6 +97,8 @@ class TestCaseResponse(BaseModel):
     created_at: datetime
     validation_status: Literal["valid", "invalid"] | None = None
     validation_errors: list[str] = Field(default_factory=list)
+    required_fixtures: list[str] = Field(default_factory=list)
+    approval_status: str | None = None
 
 
 class TestCaseUpdateRequest(BaseModel):
@@ -101,3 +119,6 @@ class TestCaseListResponse(BaseModel):
     page_size: int
     generation_status: str | None = None
     generation_error: str | None = None
+    generation_job_id: str | None = None
+    generation_summary: dict | None = None
+    unreadable_records_on_page: int = 0

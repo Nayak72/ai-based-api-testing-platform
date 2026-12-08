@@ -103,7 +103,7 @@ def score(findings: list[dict], defects: list[dict], level: str) -> dict:
                                    if f["finding_id"] not in matched_findings]}
 
 
-async def contractshop() -> dict:
+async def contractshop(*, functional_only: bool = False) -> dict:
     import httpx
 
     from app.parsers.openapi import parse_openapi_spec
@@ -112,7 +112,8 @@ async def contractshop() -> dict:
     spec, *_ = await parse_openapi_spec((HERE / "fixtures" / "contractshop.json").read_text(encoding="utf-8"))
     truth = json.loads((HERE / "fixtures" / "contractshop_ground_truth.json").read_text(encoding="utf-8"))
     findings, stats = await assess(spec, httpx.MockTransport(handle), token=TOKEN, fixtures=truth["fixtures"],
-                                   base_url="http://127.0.0.1:8009")
+                                   base_url="http://127.0.0.1:8009",
+                                   categories=("functional",) if functional_only else ("functional", "edge", "malformed", "security"))
     by_interpretation: dict[str, int] = {}
     for finding in findings:
         by_interpretation[finding["interpretation"]] = by_interpretation.get(finding["interpretation"], 0) + 1
@@ -156,6 +157,20 @@ async def vulnshop() -> dict:
                            "test the authorization and resource flaws against."}
 
 
+async def evaluate_functional(output: Path | None) -> dict:
+    """Run V2.3 functional-contract accuracy only; never import or run security targets."""
+    result = {
+        "evaluation": "V2.3 independent functional contract accuracy",
+        "contractshop": await contractshop(functional_only=True),
+        "scope": {"categories": ["functional"], "security_fixtures_executed": False},
+        "strategy": "deterministic_only (AI-generated scenarios are not scored: no live model was used)",
+    }
+    if output:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    return result
+
+
 async def evaluate(output: Path | None) -> dict:
     result = {"contractshop": await contractshop(), "vulnshop": await vulnshop(),
               "strategy": "deterministic_only (AI-generated scenarios are not scored: no live model was used)"}
@@ -168,12 +183,16 @@ async def evaluate(output: Path | None) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output", type=Path, default=HERE / "results" / "accuracy_eval.json")
+    parser.add_argument("--functional-only", action="store_true",
+                        help="run the independent V2.3 functional-contract evaluation only")
     args = parser.parse_args()
     import logging
 
     import structlog
     structlog.configure(wrapper_class=structlog.make_filtering_bound_logger(logging.WARNING))
-    result = asyncio.run(evaluate(args.output))
+    if args.functional_only and args.output == HERE / "results" / "accuracy_eval.json":
+        args.output = HERE / "results" / "accuracy_eval_v2_3_functional.json"
+    result = asyncio.run(evaluate_functional(args.output) if args.functional_only else evaluate(args.output))
     printable = {name: {k: v for k, v in part.items() if k != "findings_detail"} for name, part in result.items() if isinstance(part, dict)}
     print(json.dumps(printable, indent=2))
     return 0

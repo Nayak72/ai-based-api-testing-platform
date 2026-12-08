@@ -28,7 +28,7 @@ from app.ai import create_orchestrator
 from app.ai.providers.base import ProviderError
 from app.config import get_settings
 from app.db.repositories import generation_unit_repository
-from app.generators.cache import GenerationCache, cache_key_fields
+from app.generators.cache import GenerationCache, cache_key_fields, cacheable
 from app.generators.coverage import build_matrix, coverage_gaps
 from app.generators.deterministic import DeterministicGenerator
 from app.generators.enhancer import PROMPT_VERSION, EndpointEnhancer
@@ -74,7 +74,25 @@ def _case_data(case) -> dict:
 
 
 def _reasons(reasons: dict) -> list[dict]:
-    return [{"fingerprint": key, "errors": value[:5]} for key, value in list(reasons.items())[:50]]
+    return [{"fingerprint": key, "errors": _safe_validation_errors(value)} for key, value in list(reasons.items())[:50]]
+
+
+def _safe_validation_errors(errors: list[str]) -> list[str]:
+    """Persist non-sensitive categories, never model- or fixture-supplied text."""
+    categories = []
+    for error in errors:
+        text = str(error).lower()
+        if "fixture" in text:
+            category = "A verified fixture is required or invalid."
+        elif "identity" in text or "credential" in text or "authentication" in text:
+            category = "The required identity or credentials are unavailable or invalid."
+        elif "unsupported" in text or "cannot automatically validate" in text:
+            category = "This case contains an unsupported constraint or operation."
+        else:
+            category = "The case failed contract or safety validation; review it before approval."
+        if category not in categories:
+            categories.append(category)
+    return categories
 
 
 async def _race_cancel(coroutine, cancel_token):
@@ -99,10 +117,15 @@ async def _race_cancel(coroutine, cancel_token):
 
 class GenerationOrchestrator:
     def __init__(self, primary_provider: str | None = None, model: str | None = None, api_key: str | None = None, *,
-                 session_id: str | None = None, rag_service=None, generation_cache: GenerationCache | None = None):
+                 session_id: str | None = None, rag_service=None, generation_cache: GenerationCache | None = None,
+                 ai_budget=None):
+        if session_id and ai_budget is not None:
+            raise ValueError("A generation worker cannot have both session and standalone AI budgets")
         self.model = model
         self.settings = get_settings()
         self.ai_orchestrator = create_orchestrator(primary_provider=primary_provider, model=model, api_key=api_key, session_id=session_id)
+        if ai_budget is not None and self.settings.ai_enabled:
+            self.ai_orchestrator.budget = ai_budget
         # Category generators are used only by the ``legacy_category`` benchmark strategy.
         self.generators = {
             "functional": FunctionalGenerator(self.ai_orchestrator),
@@ -144,7 +167,11 @@ class GenerationOrchestrator:
         cancel_token=None,
         context=None,
         force_regenerate: bool = False,
+        selected_endpoint_id: str | None = None,
+        regeneration_category: str | None = None,
     ) -> dict:
+        if self.strategy == "legacy_category" and selected_endpoint_id is not None:
+            raise ValueError("Targeted regeneration is unavailable for the legacy generation strategy")
         if self.strategy == "legacy_category":
             return await self._generate_legacy(spec_id, user_id, categories, prompt_version=prompt_version,
                                                dry_run=dry_run, model=model, progress_callback=progress_callback,
@@ -177,6 +204,10 @@ class GenerationOrchestrator:
         validation = context.validation_context()
         endpoints = context.normalized_endpoints
         scope = [endpoint_id for endpoint_id in context.approved_scope if endpoint_id in endpoints]
+        if selected_endpoint_id is not None:
+            if selected_endpoint_id not in scope or regeneration_category not in context.approved_scope[selected_endpoint_id]:
+                raise ValueError("Requested regeneration is outside the approved plan")
+            scope = [selected_endpoint_id]
         if not scope:
             raise ValueError("Approved plan contains no supported generation units")
 
@@ -199,7 +230,7 @@ class GenerationOrchestrator:
                 endpoint=endpoints[endpoint_id], context=context, validation=validation, spec_obj_id=spec_obj_id,
                 session_id=session_id, user_id=str(user_id), dry_run=dry_run, only_failed=only_failed,
                 cancel_token=cancel_token, semaphore=semaphore, report=report, force_regenerate=force_regenerate,
-                knowledge_version=knowledge_version)
+                knowledge_version=knowledge_version, regeneration_category=regeneration_category)
             async with progress_lock:
                 records.append(record)
                 progress["done"] += 1
@@ -209,8 +240,13 @@ class GenerationOrchestrator:
                     progress["degraded"] += 1
                 if record.get("error"):
                     errors.append(f"{endpoint_id}: {record['error']}")
+                unit_metrics = self.metrics(records)
                 await report(ENDPOINT_UNIT, "progress", f"Generation progress {progress['done']}/{total}",
-                             {"done": progress["done"], "failed": progress["failed"], "total": total})
+                             {"done": progress["done"], "failed": progress["failed"], "total": total,
+                              "degraded": progress["degraded"], "generated_cases": unit_metrics["generated_cases"],
+                              "validated_cases": unit_metrics["validated_cases"],
+                              "rejected_cases": unit_metrics["rejected_cases"],
+                              "error_code": record.get("error_code")})
 
         results = await asyncio.gather(*(run_unit(endpoint_id) for endpoint_id in scope), return_exceptions=True)
         if any(isinstance(result, asyncio.CancelledError) for result in results):
@@ -219,7 +255,7 @@ class GenerationOrchestrator:
         if unexpected:
             raise unexpected
 
-        if session_id and not dry_run and context.resource_relationships:
+        if session_id and not dry_run and context.resource_relationships and selected_endpoint_id is None:
             try:
                 await self._build_workflows(context=context, validation=validation, spec_obj_id=spec_obj_id,
                                             session_id=session_id, report=report)
@@ -281,6 +317,12 @@ class GenerationOrchestrator:
             "validation_acceptance_rate": round(100 * len(accepted) / (len(accepted) + len(rejected)), 2)
             if (accepted or rejected) else None,
             "duplicate_cases": counters["duplicate_cases"], "ai_calls": counters["ai_calls"],
+            # Standalone and dry-run generation has no session ledger. Do not
+            # present unit-level successful responses as durable provider attempts.
+            "provider_metrics_source": "unavailable", "provider_attempts": None,
+            "completed_provider_calls": None, "failed_provider_calls": None, "unresolved_provider_calls": None,
+            "provider_retries": None, "fallback_calls": None, "actual_reported_tokens": None,
+            "unresolved_usage_attempts": None, "unresolved_token_reservations": None,
             "retrieval_operations": retrievals, "retrieval_cache_hits": counters["retrieval_cache_hits"],
             "retrieval_cache_hit_rate": round(counters["retrieval_cache_hits"] / retrievals, 4) if retrievals else None,
             "generation_cache_hits": counters["generation_cache_hits"], "generation_cache_lookups": lookups,
@@ -293,7 +335,8 @@ class GenerationOrchestrator:
         }
 
     async def _endpoint_unit(self, *, endpoint, context, validation, spec_obj_id, session_id, user_id, dry_run,
-                             only_failed, cancel_token, semaphore, report, force_regenerate, knowledge_version) -> dict:
+                             only_failed, cancel_token, semaphore, report, force_regenerate, knowledge_version,
+                             regeneration_category=None) -> dict:
         from app.db.repositories import test_case_repository
 
         endpoint_id = endpoint["endpoint_id"]
@@ -302,7 +345,7 @@ class GenerationOrchestrator:
             unit = await generation_unit_repository.ensure(session_id=session_id, spec_id=spec_obj_id,
                                                            endpoint_id=endpoint_id, category=ENDPOINT_UNIT,
                                                            subcategory="all")
-            if unit.get("status") == "done" and not only_failed:
+            if unit.get("status") == "done" and not only_failed and regeneration_category is None:
                 await report(ENDPOINT_UNIT, "progress", f"Skipped completed unit {endpoint_id}")
                 return unit
             if only_failed and unit.get("status") not in {"failed", "pending", "degraded", "running"}:
@@ -317,40 +360,61 @@ class GenerationOrchestrator:
                         "tokens": 0, "prompt_tokens": None, "completion_tokens": None, "generated_cases": 0,
                         "duplicate_cases": 0, "retrieval_operations": 0, "retrieval_cache_hits": 0,
                         "generation_cache_hits": 0, "generation_cache_lookups": 0, "error": None, "error_code": None,
-                        "strategy": self.strategy}
+                        "strategy": self.strategy, "ai_rejection_diagnostics": {"raw_model_scenarios": 0,
+                        "structurally_rejected": 0, "semantically_rejected": 0, "uninspected_scenarios": 0,
+                        "unknown_responses": 0, "reason_counts": {}}}
         queued = perf_counter()
         async with semaphore:
             timings.add("ai_queue_wait_ms", (perf_counter() - queued) * 1000)
             if unit:
                 await generation_unit_repository.start(unit["_id"])
             checks = context.checks_for(endpoint_id)
+            preserved_coverage = []
+            if regeneration_category is not None:
+                preserved_coverage = [item for item in (unit or {}).get("coverage", [])
+                                      if item.get("category") != regeneration_category]
+                checks = [check for check in checks if check.category == regeneration_category]
             with timings.measure("deterministic_generation_ms"):
                 deterministic = self.deterministic.generate_for_checks(spec_id=spec_obj_id, endpoint=endpoint,
                                                                        checks=checks, fixtures=context.declared_fixtures)
             baseline = deterministic.cases
             for case in baseline:
                 case.session_id, case.unit_id = session_id, unit_id
+            new_baseline = baseline
+            if regeneration_category is not None and session_id and not dry_run:
+                existing_cases = await test_case_repository.list_by_session(session_id, endpoint_id=endpoint_id)
+                existing_keys = {(case.category, case.subcategory, case.metadata.request_hash) for case in existing_cases}
+                new_baseline = [case for case in baseline if
+                                (case.category, case.subcategory, case.metadata.request_hash) not in existing_keys]
+                baseline = existing_cases + new_baseline
+            new_baseline_objects = {id(case) for case in new_baseline}
             accepted: set = set()
             rejected: set = set()
             rejection_reasons: dict = {}
             with timings.measure("baseline_validation_ms"):
                 for case in baseline:
                     problems = validation.validate(_case_data(case))
+                    # Existing cases may belong to an approved revision; only
+                    # annotate newly generated objects before insertion.
+                    if id(case) in new_baseline_objects:
+                        case.validation_status = "invalid" if problems else "valid"
+                        case.validation_errors = _safe_validation_errors(problems)
                     (rejected if problems else accepted).add(case.metadata.request_hash)
                     if problems:
                         rejection_reasons[case.metadata.request_hash] = problems
-            if baseline and not dry_run:
+            if new_baseline and not dry_run:
                 with timings.measure("database_write_ms"):
-                    await test_case_repository.bulk_upsert(baseline)
-            record["generated_cases"] += len(baseline)
-            await report(ENDPOINT_UNIT, "progress", f"Saved deterministic baseline: {len(baseline)} cases for {endpoint_id}",
-                         {"baseline_cases": len(baseline), "unit_id": unit_id, "publish": True})
+                    await test_case_repository.bulk_upsert(new_baseline)
+            record["generated_cases"] += len(new_baseline)
+            await report(ENDPOINT_UNIT, "progress", f"Saved deterministic baseline: {len(new_baseline)} cases for {endpoint_id}",
+                         {"baseline_cases": len(new_baseline), "unit_id": unit_id, "publish": True})
             with timings.measure("coverage_gap_analysis_ms"):
                 matrix = build_matrix(checks, baseline, accepted)
                 gaps = coverage_gaps(matrix, checks, strategy=self.strategy)
             if unit:
                 await self._persist_unit(unit, accepted=accepted, rejected=rejected, matrix=matrix, gaps=gaps,
-                                         notes=deterministic.notes, reasons=rejection_reasons)
+                                         notes=deterministic.notes, reasons=rejection_reasons,
+                                         preserved_coverage=preserved_coverage)
             ai_cases: list = []
             ai_attempted = bool(gaps) and self.settings.ai_enabled and self.strategy in {"gap_based", "comprehensive"} \
                 and self.settings.ai_max_calls_per_endpoint > 0 and self.settings.ai_max_additional_cases_per_endpoint > 0
@@ -365,19 +429,27 @@ class GenerationOrchestrator:
             else:
                 try:
                     uncovered = {entry.check_id for entry in matrix if not entry.validated_case_ids}
-                    ai_cases = await self._enhance(endpoint=endpoint, context=context, validation=validation, uncovered=uncovered,
+                    await self._enhance(endpoint=endpoint, context=context, validation=validation, uncovered=uncovered,
                                                    spec_obj_id=spec_obj_id, session_id=session_id, unit_id=unit_id,
                                                    user_id=user_id, gaps=gaps, checks=checks, baseline=baseline,
                                                    accepted=accepted, rejected=rejected, reasons=rejection_reasons,
                                                    record=record, timings=timings, activity=activity,
                                                    cancel_token=cancel_token, force_regenerate=force_regenerate,
-                                                   knowledge_version=knowledge_version, report=report)
+                                                   knowledge_version=knowledge_version, report=report,
+                                                   stored=ai_cases, unit=unit, dry_run=dry_run,
+                                                   notes=deterministic.notes, preserved_coverage=preserved_coverage)
                 except asyncio.CancelledError:
                     if unit:
                         await generation_unit_repository.finish(unit["_id"], status="cancelled", error="Session cancelled")
                     raise
                 except (ProviderError, ValueError, TimeoutError, RuntimeError) as exc:
                     code = getattr(exc, "code", None) or ("timeout" if isinstance(exc, TimeoutError) else "ai_error")
+                    record["ai_rejection_diagnostics"]["unknown_responses"] += 1
+                    if unit:
+                        await generation_unit_repository.collection.update_one({"_id": unit["_id"]},
+                            {"$set": {"ai_rejection_diagnostics": record["ai_rejection_diagnostics"]}})
+                    await report(ENDPOINT_UNIT, "progress", "AI generation unavailable",
+                                 {"ai_rejection_delta": {"unknown_responses": 1}})
                     record["error_code"] = code
                     if accepted and self.settings.ai_failure_policy == "deterministic":
                         record["status"] = "degraded"
@@ -388,12 +460,10 @@ class GenerationOrchestrator:
                     await report(ENDPOINT_UNIT, "progress", f"Unit failed: {endpoint_id} · {record['error']}",
                                  {"error_code": code, "publish": True})
                     logger.warning("AI enhancement failed", endpoint_id=endpoint_id, error_type=type(exc).__name__)
-            if ai_cases and not dry_run:
-                with timings.measure("database_write_ms"):
-                    await test_case_repository.bulk_upsert(ai_cases)
             all_cases = baseline + ai_cases
             enhanced = {case.metadata.request_hash for case in ai_cases} & accepted
             matrix = build_matrix(checks, all_cases, accepted)
+            gaps = coverage_gaps(matrix, checks, strategy=self.strategy)
             if record["status"] == "running":
                 record["status"] = "done" if accepted else "failed"
                 if not accepted:
@@ -403,7 +473,7 @@ class GenerationOrchestrator:
                                        else "No generated case passed contract and safety validation")
             record.update(validation={"accepted": sorted(accepted), "rejected": sorted(rejected - accepted),
                                       "baseline": sorted(accepted - enhanced), "enhanced": sorted(enhanced)},
-                          coverage=[entry.as_dict() for entry in matrix], gaps=[gap.check_id for gap in gaps],
+                          coverage=preserved_coverage + [entry.as_dict() for entry in matrix], gaps=[gap.check_id for gap in gaps],
                           timings=timings.as_dict(), retrieval_activity=activity, notes=deterministic.notes)
             if unit:
                 persisted_ids = [str(tc.id) for tc in await test_case_repository.list_by_session(
@@ -413,7 +483,9 @@ class GenerationOrchestrator:
                     "completion_tokens", "generated_cases", "duplicate_cases", "retrieval_operations",
                     "retrieval_cache_hits", "generation_cache_hits", "generation_cache_lookups", "strategy")}
                 fields.update(ai_selected=self.settings.ai_enabled, rejection_reasons=_reasons(rejection_reasons),
-                              provider=record.get("provider"), model=record.get("model"))
+                              provider=record.get("provider"), model=record.get("model"),
+                              cache_status=record.get("cache_status"),
+                              ai_rejection_diagnostics=record["ai_rejection_diagnostics"])
                 await generation_unit_repository.collection.update_one({"_id": unit["_id"]}, {"$set": fields})
                 await generation_unit_repository.finish(unit["_id"], status=record["status"], error_code=record["error_code"],
                                                         error=record["error"], tokens=record["tokens"],
@@ -424,18 +496,54 @@ class GenerationOrchestrator:
                           "latency_ms": int(sum(timings.values.values())), "publish": True})
         return record
 
-    async def _persist_unit(self, unit, *, accepted, rejected, matrix, gaps, notes, reasons) -> None:
+    async def _persist_unit(self, unit, *, accepted, rejected, matrix, gaps, notes, reasons, enhanced=(),
+                            preserved_coverage=()) -> None:
         """Persist the validated baseline state before any optional AI work."""
         await generation_unit_repository.collection.update_one({"_id": unit["_id"]}, {"$set": {
             "validation": {"accepted": sorted(accepted), "rejected": sorted(rejected - accepted),
-                           "baseline": sorted(accepted), "enhanced": []},
-            "coverage": [entry.as_dict() for entry in matrix], "gaps": [gap.check_id for gap in gaps],
+                           "baseline": sorted(accepted - set(enhanced)), "enhanced": sorted(enhanced)},
+            "coverage": list(preserved_coverage) + [entry.as_dict() for entry in matrix], "gaps": [gap.check_id for gap in gaps],
             "notes": notes, "rejection_reasons": _reasons(reasons), "ai_selected": self.settings.ai_enabled}})
 
     async def _enhance(self, *, endpoint, context, validation, uncovered=frozenset(), spec_obj_id, session_id, unit_id,
                        user_id, gaps, checks,
                        baseline, accepted, rejected, reasons, record, timings, activity, cancel_token,
-                       force_regenerate, knowledge_version, report) -> list:
+                       force_regenerate, knowledge_version, report, stored, unit, dry_run, notes,
+                       preserved_coverage=()) -> list:
+        from app.db.repositories import test_case_repository
+
+        async def commit(candidates, *, diagnose_ai=False):
+            # Validation updates coverage sets in memory. Publish them only after
+            # the batch has been durably written; never claim a failed write.
+            old_accepted, old_rejected = set(accepted), set(rejected)
+            kept = self._accept(candidates, validation, existing, accepted, rejected, reasons, record, timings,
+                                checks=checks, endpoint=endpoint)
+            newly_rejected = rejected - old_rejected if diagnose_ai else set()
+            rejection_codes = Counter()
+            for fingerprint in newly_rejected:
+                for text in _safe_validation_errors(reasons.get(fingerprint, [])):
+                    code = ("fixture_required" if text.startswith("A verified fixture") else
+                            "identity_unavailable" if text.startswith("The required identity") else
+                            "unsupported_constraint" if text.startswith("This case contains") else "contract_or_safety")
+                    rejection_codes[code] += 1
+            try:
+                if kept and not dry_run:
+                    with timings.measure("database_write_ms"):
+                        await test_case_repository.bulk_upsert(kept)
+            except BaseException:
+                accepted.clear(); accepted.update(old_accepted)
+                rejected.clear(); rejected.update(old_rejected)
+                raise
+            stored.extend(kept)
+            current = build_matrix(checks, baseline + stored, accepted)
+            current_gaps = coverage_gaps(current, checks, strategy=self.strategy)
+            if unit and not dry_run:
+                await self._persist_unit(unit, accepted=accepted, rejected=rejected, matrix=current,
+                                         gaps=current_gaps, notes=notes, reasons=reasons,
+                                         enhanced={case.metadata.request_hash for case in stored},
+                                         preserved_coverage=preserved_coverage)
+            return current_gaps, len(newly_rejected), rejection_codes
+
         endpoint_id = endpoint["endpoint_id"]
         passages = []
         if self.settings.rag_enabled:
@@ -459,32 +567,56 @@ class GenerationOrchestrator:
             applicable_check_ids=[c.check_id for c in checks if c.status == "applicable"],
             gap_ids=[gap.check_id for gap in gaps], strategy=self.strategy, provider=snapshot.get("provider"),
             model=snapshot.get("model"), prompt_version=PROMPT_VERSION, knowledge_version=knowledge_version,
-            retrieved_chunk_ids=[chunk.id for chunk in passages])
+            retrieved_chunk_ids=[chunk.id for chunk in passages], provider_endpoint=snapshot.get("base_url"),
+            identity_context=context.available_identity_references, fixture_context=context.declared_fixtures,
+            generation_settings={"temperature": 0.1, "response_format": "json_object",
+                                 "max_output_tokens": self.settings.ai_max_output_tokens,
+                                 "max_calls_per_endpoint": self.settings.ai_max_calls_per_endpoint,
+                                 "max_additional_cases_per_endpoint": self.settings.ai_max_additional_cases_per_endpoint},
+            validation_context=getattr(context, "execution_policy", {}),
+            baseline_summary=[{"checks": ",".join(case.metadata.coverage_check_ids), "title": case.title,
+                               "statuses": case.expected.accepted_statuses()} for case in baseline])
         existing = {case.metadata.request_hash for case in baseline}
         cached = None
         if not force_regenerate:
             record["generation_cache_lookups"] += 1
             cached = await self.cache.lookup(key_fields, owner=user_id)
+        record["cache_status"] = "miss"
         if cached:
             from app.db.models import TestCaseCreate
+            from pydantic import ValidationError
             record["generation_cache_hits"] += 1
             candidates = []
             for template in cached.get("templates") or []:
-                case = TestCaseCreate(**{**template, "spec_id": spec_obj_id, "session_id": session_id, "unit_id": unit_id})
+                try:
+                    case = TestCaseCreate(**{**template, "spec_id": spec_obj_id, "session_id": session_id, "unit_id": unit_id})
+                except (TypeError, ValidationError):
+                    logger.warning("Skipping invalid cached generation template", endpoint_id=endpoint_id)
+                    continue
+                provenance = cached.get("provenance") or {}
+                if (case.metadata.generation.get("actual_provider") != provenance.get("actual_provider")
+                        or case.metadata.generation.get("actual_model") != provenance.get("actual_model")
+                        or not cacheable(case, fixture_values=context.declared_fixtures.values())):
+                    logger.warning("Skipping unsafe cached generation template", endpoint_id=endpoint_id)
+                    continue
                 case.metadata.generation.update(cache_hit=True, cached_provider=cached.get("provider"),
                                                 cached_model=cached.get("model"), cached_at=str(cached.get("created_at")))
                 case.metadata.generated_by = f"cache:{cached.get('provider') or 'ai'}"
                 candidates.append(case)
             record.update(provider=cached.get("provider"), model=cached.get("model"))
             # Cached templates are re-validated against the current fixtures, identities, scope and policy.
-            kept = self._accept(candidates, validation, existing, accepted, rejected, reasons, record, timings)
+            before = len(stored)
+            remaining, _, _ = await commit(candidates)
+            kept = stored[before:]
+            record["cache_status"] = "full_hit" if not remaining else "partial_hit" if kept else "invalid_hit"
             await report(ENDPOINT_UNIT, "progress",
                          f"Reused {len(kept)} of {len(candidates)} cached validated templates for {endpoint_id}",
                          {"publish": True, "cache_hit": True})
-            return kept
-        stored: list = []
-        remaining = list(gaps)
-        budget = self.settings.ai_max_additional_cases_per_endpoint
+            if not remaining:
+                return stored
+        else:
+            remaining = list(gaps)
+        budget = self.settings.ai_max_additional_cases_per_endpoint - len(stored)
         for _ in range(self.settings.ai_max_calls_per_endpoint):
             if not remaining or budget <= 0:
                 break
@@ -512,24 +644,49 @@ class GenerationOrchestrator:
             record["generated_cases"] += len(result.cases)
             for case in result.cases:
                 case.session_id, case.unit_id = session_id, unit_id
-            newly = self._accept(result.cases, validation, existing, accepted, rejected, reasons, record, timings)
-            stored.extend(newly)
+                case.metadata.generation.update(
+                    requested_provider=snapshot.get("provider"), requested_model=snapshot.get("model"),
+                    fallback=(result.provider != snapshot.get("provider")
+                              if result.provider and snapshot.get("provider") else None))
+            before = len(stored)
+            remaining, semantic_rejections, semantic_codes = await commit(result.cases, diagnose_ai=True)
+            structural = Counter(item.get("code", "invalid_structure") for item in getattr(result, "rejected", []))
+            allowed_codes = {"invalid_structure", "invalid_coverage_target", "invalid_scenario_intent", "identity_mismatch",
+                             "identity_unavailable", "invalid_request_method", "invalid_expected_status", "invalid_request_body"}
+            structural = Counter({key: count for key, count in structural.items() if key in allowed_codes})
+            raw = getattr(result, "raw_scenarios", 0)
+            raw = raw if isinstance(raw, int) and raw >= 0 else 0
+            structural_count = sum(structural.values())
+            delta = {"raw_model_scenarios": raw, "structurally_rejected": structural_count,
+                     "semantically_rejected": semantic_rejections,
+                     "uninspected_scenarios": max(0, raw - len(result.cases) - structural_count),
+                     "reason_counts": dict(structural + semantic_codes)}
+            diagnostics = record.setdefault("ai_rejection_diagnostics", {"raw_model_scenarios": 0,
+                "structurally_rejected": 0, "semantically_rejected": 0, "uninspected_scenarios": 0,
+                "unknown_responses": 0, "reason_counts": {}})
+            for key in ("raw_model_scenarios", "structurally_rejected", "semantically_rejected", "uninspected_scenarios"):
+                diagnostics[key] += delta[key]
+            diagnostics["reason_counts"] = dict(Counter(diagnostics["reason_counts"]) + Counter(delta["reason_counts"]))
+            if unit and not dry_run:
+                await generation_unit_repository.collection.update_one({"_id": unit["_id"]},
+                    {"$set": {"ai_rejection_diagnostics": diagnostics}})
+            await report(ENDPOINT_UNIT, "progress", "AI candidate diagnostics recorded", {"ai_rejection_delta": delta})
+            newly = stored[before:]
             budget -= len(newly)
             covered = {check for case in newly for check in case.metadata.coverage_check_ids}
             uncovered = set(uncovered) - covered
-            remaining = [gap for gap in remaining if gap.check_id not in covered]
             if not result.cases:
                 break
         if stored:
             await self.cache.store(key_fields, owner=user_id, cases=stored, provider=record.get("provider"),
-                                   model=record.get("model"))
+                                   model=record.get("model"), fixture_values=context.declared_fixtures.values())
         await report(ENDPOINT_UNIT, "progress",
                      f"Enhanced {endpoint_id}: {len(stored)} validated AI cases for {len(gaps)} gaps",
                      {"publish": True, "provider": record.get("provider"), "model": record.get("model")})
         return stored
 
     @staticmethod
-    def _accept(cases, validation, existing, accepted, rejected, reasons, record, timings) -> list:
+    def _accept(cases, validation, existing, accepted, rejected, reasons, record, timings, *, checks=(), endpoint=None) -> list:
         kept = []
         with timings.measure("final_validation_ms"):
             for case in cases:
@@ -543,6 +700,14 @@ class GenerationOrchestrator:
                     rejected.add(fingerprint)
                     reasons[fingerprint] = problems
                     continue
+                case.validation_status = "valid"
+                case.validation_errors = []
+                from app.generators.coverage import attribute_ai_case
+                verified, unverified = attribute_ai_case(case, checks, endpoint or {})
+                case.metadata.coverage_check_ids = verified
+                case.metadata.generation["verified_coverage_check_ids"] = verified
+                case.metadata.generation["unverified_coverage_check_ids"] = list(dict.fromkeys(
+                    (case.metadata.generation.get("unverified_coverage_check_ids") or []) + unverified))
                 accepted.add(fingerprint)
                 kept.append(case)
         return kept
@@ -816,6 +981,12 @@ class GenerationOrchestrator:
                 if baseline and not dry_run:
                     new_baseline = [case for case in baseline if not getattr(case, "id", None)]
                     if new_baseline:
+                        from app.agents.suite_review import validate_case
+                        for case in new_baseline:
+                            problems = validate_case({**case.model_dump(), "id": "generation-preview"},
+                                                     endpoint, self._intensity(session_id))
+                            case.validation_status = "invalid" if problems else "valid"
+                            case.validation_errors = _safe_validation_errors(problems)
                         await test_case_repository.bulk_upsert(new_baseline)
                     await record_validation(baseline)
                     await report(category, "progress", "Saved deterministic baseline",
@@ -887,6 +1058,12 @@ class GenerationOrchestrator:
                         testcase.session_id = session_id
                         testcase.unit_id = unit_id
                     if not dry_run and test_cases[len(baseline):]:
+                        from app.agents.suite_review import validate_case
+                        for case in test_cases[len(baseline):]:
+                            problems = validate_case({**case.model_dump(), "id": "generation-preview"},
+                                                     endpoint, self._intensity(session_id))
+                            case.validation_status = "invalid" if problems else "valid"
+                            case.validation_errors = _safe_validation_errors(problems)
                         await test_case_repository.bulk_upsert(test_cases[len(baseline):])
                     persisted_cases = await test_case_repository.list_by_session(
                         session_id, endpoint_id=endpoint["endpoint_id"], category=category

@@ -77,6 +77,7 @@ export function AssessmentEvidence({ data, runId }: { data: ReportData; runId: s
     <section>
       <h3 className="mb-2 font-semibold">Generation</h3>
       <p>Strategy {metrics?.strategy || data.assessment?.generation_strategy || 'not recorded (historical assessment)'} · {metrics?.validated_cases ?? 'N/A'} validated · {metrics?.rejected_cases ?? 'N/A'} rejected · {metrics?.ai_calls ?? 'N/A'} AI calls</p>
+      {metrics?.provider_metrics_source === 'session_ledger' && <p>Provider attempts {metrics.provider_attempts} · completed {metrics.completed_provider_calls} · failed {metrics.failed_provider_calls} · unresolved {metrics.unresolved_provider_calls} · retries {metrics.provider_retries} · fallback attempts {metrics.fallback_calls} · reported tokens {metrics.actual_reported_tokens} · unresolved usage {metrics.unresolved_usage_attempts}</p>}
       {coverage?.complete && coverage.summary ? <p>
         {coverage.summary.applicable_checks} applicable checks ({coverage.summary.blocked_checks} blocked by prerequisites) · baseline coverage {pct(coverage.summary.baseline_check_coverage)} · overall {pct(coverage.summary.overall_generation_coverage)} · AI enhancement {pct(coverage.summary.ai_enhancement_coverage)}
       </p> : <p>Check-level coverage is unavailable for this assessment.</p>}

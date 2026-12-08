@@ -1,0 +1,19 @@
+{
+  "description": "Scenario-level expected outcomes written separately from the fixture handler and detector. Manually specified for this repository; no independent external reviewer has yet signed off these labels.",
+  "cases": [
+    {"id": "ok", "expect": "clean", "feature": "valid nested values and nullable property"},
+    {"id": "accepted", "expect": "clean", "feature": "alternative 202 success"},
+    {"id": "empty", "expect": "clean", "feature": "empty 204 success"},
+    {"id": "validation", "expect": "clean", "feature": "documented 422 response"},
+    {"id": "bad_type", "expect": "defect", "feature": "nested number type", "expected_mismatch": "type:record.score:number"},
+    {"id": "bad_enum", "expect": "defect", "feature": "nested enum", "expected_mismatch": "constraint:record.state:enum"},
+    {"id": "bad_number", "expect": "defect", "feature": "nested numeric minimum", "expected_mismatch": "constraint:record.score:minimum"},
+    {"id": "bad_string", "expect": "defect", "feature": "nested string length", "expected_mismatch": "constraint:record.name:minLength"},
+    {"id": "bad_null", "expect": "defect", "feature": "nonnullable nested property", "expected_mismatch": "type:record.name:string"},
+    {"id": "missing_header", "expect": "defect", "feature": "required response header", "expected_mismatch": "missing_header:x-trace-id"},
+    {"id": "invalid_definition", "expect": "invalid_definition", "feature": "malformed assertion"},
+    {"id": "incomplete_body", "expect": "inconclusive", "feature": "incomplete JSON response evidence"},
+    {"id": "transport_failure", "expect": "environment", "feature": "transport failure"},
+    {"id": "missing_fixture", "expect": "missing_fixture", "feature": "missing required path fixture"}
+  ]
+}

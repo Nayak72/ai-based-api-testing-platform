@@ -124,6 +124,11 @@ class PipelineRunner:
                 "interrupts": [],
                 "human_input": {"plan_approved": bool(doc.get("plan_approved"))},
             }
+            regeneration = doc.get("suite_regeneration") or {}
+            if regeneration.get("status") == "pending" and not doc.get("run_id"):
+                state.update({"selected_endpoint_id": regeneration.get("endpoint_id"),
+                              "regeneration_category": regeneration.get("category"),
+                              "force_regenerate": bool(regeneration.get("bypass_cache", True))})
             if from_stage and from_stage != "ingest":
                 state["resume_from_stage"] = from_stage
             elif not from_stage and doc.get("current_stage") and doc.get("current_stage") != "ingest":

@@ -1,5 +1,7 @@
 # V2.2 implementation matrix
 
+> V2.3 update (2026-12-08): the V2.2 entries below are historical and do not establish completion of the newer corrective prompts. See [V2.3 audit](V2_3_AUDIT.md) and [runtime verification](V2_3_RUNTIME_FIXES.md) for changes, tests, and remaining gaps. Generation isolation, leased recovery, targeted regeneration, prompt/cache provenance, result detail, and lexical status received fixes; full validation/metrics, complete regeneration support, end-to-end assessment and real-provider verification remain partial or open.
+
 Status values: **Done** (implemented, wired into the active workflow and covered by a test), **Partial** (implemented with a stated gap), **Not done** (with the blocker). "Before" describes the V2.1 code that was audited, not the documentation.
 
 Test paths are relative to `backend/tests/`. "Lifecycle" means `test_v22_lifecycle.py::test_full_lifecycle_in_every_ai_rag_configuration`, which runs the complete API workflow (session → plan → generation → suite approval → execution → triage → report) in all four AI × RAG configurations.

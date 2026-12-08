@@ -76,7 +76,7 @@ class RetrievalOutcome:
 
 @dataclass
 class IngestReport:
-    status: Literal["completed", "completed_with_errors", "failed", "already_running", "unavailable"]
+    status: Literal["completed", "completed_with_errors", "failed", "already_running", "unavailable", "disabled"]
     indexed: int = 0
     updated: int = 0
     unchanged: int = 0

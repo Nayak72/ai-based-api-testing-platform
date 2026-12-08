@@ -55,12 +55,12 @@ export function useDeleteSpec() {
   })
 }
 
-export function useTestCases(specId: string, page = 1, pageSize = 50, endpointId?: string, category?: string) {
+export function useTestCases(specId: string, page = 1, pageSize = 50, endpointId?: string, category?: string, sessionId?: string, scope?: string, source?: string, validationStatus?: string) {
   return useQuery({
-    queryKey: ['test-cases', specId, page, pageSize, endpointId, category],
-    queryFn: () => testCasesApi.list(specId, { page, page_size: pageSize, endpoint_id: endpointId, category }),
+    queryKey: ['test-cases', specId, page, pageSize, endpointId, category, sessionId, scope, source, validationStatus],
+    queryFn: () => testCasesApi.list(specId, { page, page_size: pageSize, endpoint_id: endpointId, category, session_id: sessionId, generation_scope: scope, generation_source: source, validation_status: validationStatus }),
     enabled: !!specId,
-    refetchInterval: (query) => query.state.data?.data.generation_status === 'running' ? 1800 : false,
+    refetchInterval: (query) => ['pending', 'queued', 'running'].includes(query.state.data?.data.generation_status || '') ? 1800 : false,
   })
 }
 
@@ -70,6 +70,8 @@ export function useGenerateTestCases() {
     mutationFn: ({ specId, data }: { specId: string; data: any }) => testCasesApi.generate(specId, data),
     onSuccess: (_, { specId }) => {
       queryClient.invalidateQueries({ queryKey: ['test-cases', specId] })
+      queryClient.invalidateQueries({ queryKey: ['spec', specId] })
+      queryClient.invalidateQueries({ queryKey: ['specs'] })
     },
   })
 }

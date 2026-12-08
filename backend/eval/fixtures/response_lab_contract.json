@@ -1,0 +1,30 @@
+{
+  "openapi": "3.0.3",
+  "info": {"title": "ResponseLab controlled functional contract", "version": "1.0.0"},
+  "servers": [{"url": "http://127.0.0.1:8091"}],
+  "paths": {
+    "/cases/{scenario}": {
+      "get": {
+        "parameters": [{"name": "scenario", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {
+          "200": {"description": "Complete record", "headers": {"X-Trace-Id": {"required": true, "schema": {"type": "string"}}},
+            "content": {"application/json": {"schema": {"type": "object", "required": ["record"], "properties": {
+              "record": {"type": "object", "required": ["name", "state", "score", "comment"], "properties": {
+                "name": {"type": "string", "minLength": 2, "maxLength": 12},
+                "state": {"type": "string", "enum": ["open", "closed"]},
+                "score": {"type": "number", "minimum": 0, "maximum": 10},
+                "comment": {"type": "string", "nullable": true}
+              }}
+            }}}}},
+          "202": {"description": "Accepted for processing", "content": {"application/json": {"schema": {
+            "type": "object", "required": ["job"], "properties": {"job": {"type": "string"}}
+          }}}},
+          "204": {"description": "No content"},
+          "422": {"description": "Documented validation response", "content": {"application/json": {"schema": {
+            "type": "object", "required": ["detail"], "properties": {"detail": {"type": "string"}}
+          }}}}
+        }
+      }
+    }
+  }
+}

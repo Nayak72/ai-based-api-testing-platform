@@ -36,9 +36,13 @@ async def lifespan(app: FastAPI):
     recovered = await recover_stale_sessions(candidates)
     logger.info("Scheduled stale session recovery", sessions=recovered)
     delayed_recovery = asyncio.create_task(recover_after_heartbeat_timeout(candidates)) if candidates else None
+    from app.job_recovery import sweep_stale_jobs
+    job_recovery = asyncio.create_task(sweep_stale_jobs())
     try:
         yield
     finally:
+        job_recovery.cancel()
+        await asyncio.gather(job_recovery, return_exceptions=True)
         if delayed_recovery:
             delayed_recovery.cancel()
             await asyncio.gather(delayed_recovery, return_exceptions=True)

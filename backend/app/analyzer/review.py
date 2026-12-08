@@ -94,7 +94,7 @@ async def semantic_guidance(finding: dict, service, cache: dict) -> dict | None:
     return {"activity": activity, "sources": sources}
 
 
-async def review_run(run_id, user_id):
+async def review_run(run_id, user_id, *, analysis_job_id=None):
     run = await run_repository.get_by_id(ObjectId(run_id), ObjectId(user_id))
     if not run:
         raise ValueError("No matching assessment for this owner")
@@ -151,15 +151,50 @@ async def review_run(run_id, user_id):
                            + observation["confidence_reason"],
         }
         await _persist(collection, run, user_id, observation)
+    stats = {"calls": 0, "explained": 0, "failed_calls": 0, "error": None}
     if settings.ai_enabled and settings.ai_triage_enabled and run.config.session_id:
         from app.analyzer.explanations import explain_findings
-        await explain_findings(run, user_id, collection, service)
-    return await collection.find({"run_id": str(run.id), "user_id": str(user_id)}, {"_id": 0}).to_list(length=10000)
+        try:
+            stats = await explain_findings(run, user_id, collection, service)
+        except Exception as exc:
+            stats.update(failed_calls=1, error=getattr(exc, "code", None) or type(exc).__name__)
+    findings = await collection.find({"run_id": {"$in": [str(run.id), run.id]},
+                                      "user_id": {"$in": [str(user_id), ObjectId(user_id)]}},
+                                     {"_id": 0}).to_list(length=10000)
+    eligible = [f for f in findings if f.get("interpretation") != "environment_error"]
+    explained = sum(bool(f.get("ai_explanation")) for f in eligible)
+    if not eligible:
+        analysis_status = "not_required"
+    elif not settings.ai_enabled or not settings.ai_triage_enabled:
+        analysis_status = "disabled"
+    elif not run.config.session_id:
+        analysis_status = "legacy_unavailable"
+    elif explained == len(eligible):
+        analysis_status = "completed"
+    elif stats["error"] == "budget_exhausted":
+        analysis_status = "budget_exhausted"
+    elif stats["error"] == "provider_unavailable":
+        analysis_status = "provider_unavailable"
+    elif stats["failed_calls"]:
+        analysis_status = "partially_completed" if explained else "failed"
+    else:
+        analysis_status = "partially_completed"
+    from datetime import UTC, datetime
+    run_filter = {"_id": run.id, "user_id": user_id}
+    if analysis_job_id is not None:
+        run_filter.update(analysis_job_id=analysis_job_id, analysis_status="running")
+    await get_collection("test_runs").update_one(run_filter, {"$set": {
+        "analysis_status": analysis_status, "analysis_total": len(eligible), "analysis_completed": explained,
+        "analysis_error_count": stats["failed_calls"], "analysis_error": stats["error"],
+        "analysis_completed_at": datetime.now(UTC),
+    }})
+    return findings
 
 
 async def _persist(collection, run, user_id, observation: dict) -> None:
     """Upsert by stable finding ID without overwriting reviewer decisions."""
-    key = {"run_id": str(run.id), "user_id": str(user_id), "finding_id": observation["finding_id"]}
+    key = {"run_id": {"$in": [str(run.id), run.id]},
+           "user_id": {"$in": [str(user_id), ObjectId(user_id)]}, "finding_id": observation["finding_id"]}
     editable = {**key, "$or": [{"review_state": "unreviewed"},
                                {"review_state": {"$exists": False}, "confirmation_status": {"$nin": ["confirmed", "dismissed"]}}]}
     fields = {k: v for k, v in observation.items() if k not in {"created_at", "evidence_result_ids", "supporting_case_ids"}}
@@ -175,20 +210,37 @@ async def _persist(collection, run, user_id, observation: dict) -> None:
         await collection.update_one(key, {"$setOnInsert": observation}, upsert=True)
 
 
-async def manual_review(run_id, user_id):
+async def manual_review(run_id, user_id, analysis_job_id=None):
+    import asyncio
+
     collection = get_collection("test_runs")
     key = {"_id": run_id, "user_id": user_id}
     from datetime import UTC, datetime
 
+    heartbeat_task = None
     try:
-        findings = await review_run(run_id, user_id)
-        fields = {
-            "analysis_status": "completed",
-            "analysis_total": len(findings),
-            "analysis_completed": len(findings),
-            "analysis_error_count": 0,
-        }
+        if analysis_job_id is not None:
+            from app.job_recovery import heartbeat, utcnow
+
+            key.update(analysis_job_id=analysis_job_id, analysis_status="running")
+            claimed = await collection.update_one(key, {"$set": {"analysis_heartbeat": utcnow()}})
+            if not claimed.matched_count:
+                return
+            heartbeat_task = asyncio.create_task(heartbeat(collection, key, "analysis_heartbeat", asyncio.current_task()))
+        if analysis_job_id is None:
+            await review_run(run_id, user_id)
+        else:
+            await review_run(run_id, user_id, analysis_job_id=analysis_job_id)
+        return
+    except asyncio.CancelledError:
+        await collection.update_one(key, {"$set": {"analysis_status": "failed", "analysis_error": "cancelled",
+                                                     "analysis_error_count": 1, "analysis_completed_at": datetime.now(UTC)}})
+        raise
     except Exception as exc:
         fields = {"analysis_status": "failed", "analysis_error": type(exc).__name__, "analysis_error_count": 1}
+    finally:
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
     fields["analysis_completed_at"] = datetime.now(UTC)
     await collection.update_one(key, {"$set": fields})

@@ -1,0 +1,100 @@
+{
+  "contractshop": {
+    "target": "ContractShop (in-process MockTransport)",
+    "execution": {
+      "approved_cases": 42,
+      "rejected_cases": 0,
+      "executed": 42,
+      "passed": 38,
+      "failed": 4,
+      "errors": 0
+    },
+    "findings": 5,
+    "by_interpretation": {
+      "suspected_defect": 2,
+      "confirmed_contract_violation": 3
+    },
+    "scores": [
+      {
+        "level": "confirmed",
+        "true_positives": 3,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "missed": [],
+        "unmatched_findings": []
+      },
+      {
+        "level": "flagged",
+        "true_positives": 5,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "missed": [],
+        "unmatched_findings": []
+      }
+    ],
+    "not_counted": {
+      "inconclusive_or_review": 0
+    },
+    "findings_detail": [
+      {
+        "endpoint_id": "get_products",
+        "interpretation": "suspected_defect",
+        "observed_mismatch": "accepted_invalid_input:200",
+        "occurrences": 1
+      },
+      {
+        "endpoint_id": "get_products_{productId}",
+        "interpretation": "confirmed_contract_violation",
+        "observed_mismatch": "type:price:number",
+        "occurrences": 1
+      },
+      {
+        "endpoint_id": "get_products_{productId}",
+        "interpretation": "confirmed_contract_violation",
+        "observed_mismatch": "missing_header:x-request-id",
+        "occurrences": 1
+      },
+      {
+        "endpoint_id": "post_orders",
+        "interpretation": "suspected_defect",
+        "observed_mismatch": "status:500",
+        "occurrences": 1
+      },
+      {
+        "endpoint_id": "get_orders_{orderId}",
+        "interpretation": "confirmed_contract_violation",
+        "observed_mismatch": "constraint:state:enum",
+        "occurrences": 1
+      }
+    ]
+  },
+  "vulnshop": {
+    "target": "VulnShop (in-process ASGITransport)",
+    "execution": {
+      "approved_cases": 11,
+      "rejected_cases": 0,
+      "executed": 11,
+      "passed": 9,
+      "failed": 2,
+      "errors": 0
+    },
+    "findings": 2,
+    "ground_truth_items": 7,
+    "flagged_for_review_recall": 0.0,
+    "matched_items": [],
+    "precision": null,
+    "other_observations": [
+      "post_login specification_drift status:401",
+      "post_fetch specification_drift status:400"
+    ],
+    "precision_note": "Not reported: security observations are never auto-confirmed and unmatched observations have no reviewed mapping.",
+    "explanation": "The bundled VulnShop specification documents only 200/422 responses and untyped request bodies, so the contract-driven catalogue has no documented denial (401/403/404) or property constraints to test the authorization and resource flaws against."
+  },
+  "strategy": "deterministic_only (AI-generated scenarios are not scored: no live model was used)"
+}

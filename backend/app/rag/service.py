@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.util
+from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
@@ -75,6 +77,8 @@ class RAGService:
         self._spec_lexical: dict[tuple[str, str, str], BM25Index] = {}
         self._spec_vector_indexed: set[tuple[str, str, str]] = set()
         self.operations = {"retrievals": 0, "vector": 0, "lexical": 0, "failed": 0, "cache_hits": 0}
+        # Process-local state: no work is reported as running after a restart.
+        self.indexing = {"status": "idle", "started_at": None, "completed_at": None, "report": None, "error": None}
 
     # ----------------------------------------------------------------- resources
     @property
@@ -173,7 +177,10 @@ class RAGService:
                                      private_scope=(user_id, spec_id, spec_hash) if private else None)
         outcome.duration_ms = (perf_counter() - started) * 1000
         outcome.cache_hit = False if cache_enabled else None
-        if key and outcome.status in {"retrieved", "no_relevant_context"}:
+        # A transient vector failure must not pin lexical fallback in the cache
+        # after vector service recovers.
+        transient_fallback = (outcome.method == "lexical" and self.embedding_model != "none")
+        if key and not transient_fallback and outcome.status in {"retrieved", "no_relevant_context"}:
             self.cache.put(key, outcome, version=version)
         return outcome
 
@@ -184,7 +191,8 @@ class RAGService:
         vector_ok = False
         embedder = self._get_embedder()
         if embedder is None:
-            warnings.append(f"vector_unavailable:{self._embedder_error or 'not_configured'}")
+            if self.embedding_model != "none":
+                warnings.append(f"vector_unavailable:{self._embedder_error or 'not_configured'}")
         else:
             try:
                 first = self.embedding_initialization_ms is None
@@ -324,14 +332,43 @@ class RAGService:
 
     async def reindex(self, *, rebuild: bool = False):
         from app.rag.ingest_kb import ingest_kb
+        if self._embedder is None and self._embedder_error:
+            self._embedder, self._embedder_error = _UNSET, None
         report = await ingest_kb(self.settings.vector_dir, store=self._get_store(),
-                                 embedder=self._get_embedder(), settings=self.settings, rebuild=rebuild)
-        if report.status in {"completed", "completed_with_errors", "unavailable"}:
+                                 embedder=self._get_embedder(), settings=self.settings, kb_dir=self.kb_dir, rebuild=rebuild,
+                                 progress=lambda **state: self.indexing.update(state))
+        if report.status in {"completed", "completed_with_errors", "unavailable", "disabled"}:
             self._version = None
             version = await self.knowledge_version()
-            self.cache.invalidate(keep_version=version)
+            # The corpus version can be unchanged while vector availability changes.
+            self.cache.invalidate()
             self._lexical = None
         return report
+
+    def reserve_indexing(self) -> bool:
+        """Reserve before scheduling the background task, closing the request race."""
+        if self.indexing["status"] in {"pending", "running"}:
+            return False
+        self.indexing = {"status": "pending", "started_at": None, "completed_at": None,
+                         "report": None, "error": None, "total_documents": None, "processed_documents": 0,
+                         "failed_documents": 0, "current_document": None}
+        return True
+
+    async def run_reserved_indexing(self, *, rebuild: bool = False) -> None:
+        self.indexing.update(status="running", started_at=datetime.now(UTC).isoformat())
+        try:
+            report = await self.reindex(rebuild=rebuild)
+            error = ("vector_indexing_failed" if report.status == "failed" else
+                     "some_documents_failed" if report.status == "completed_with_errors" else None)
+            self.indexing.update(status=report.status, report=report.as_dict(), error=error)
+        except asyncio.CancelledError:
+            self.indexing.update(status="interrupted", error="indexing_interrupted")
+            raise
+        except Exception as exc:
+            logger.error("Knowledge indexing failed", error_type=type(exc).__name__)
+            self.indexing.update(status="failed", error=f"indexing_failed:{type(exc).__name__}")
+        finally:
+            self.indexing["completed_at"] = datetime.now(UTC).isoformat()
 
     async def status(self) -> dict:
         manifest = KnowledgeManifest.load(self.settings.vector_dir)
@@ -342,7 +379,26 @@ class RAGService:
             logger.warning("Knowledge corpus unavailable", error_type=type(exc).__name__)
         counts: dict[str, int | None] = {}
         diagnostics: dict[str, str] = {}
-        if self._get_embedder() is not None:
+        corpus = {"documents": None, "chunks": None, "collections": {}}
+        try:
+            documents = await asyncio.to_thread(load_corpus, self.kb_dir)
+            index = await self._lexical_index(version) if version else None
+            corpus = {"documents": len(documents), "chunks": len(index.texts) if index else 0,
+                      "collections": {collection: sum(1 for doc in documents if doc.collection == collection)
+                                      for collection in PUBLIC_COLLECTIONS}}
+        except Exception as exc:
+            diagnostics["corpus"] = type(exc).__name__
+        dependencies = {}
+        embedder = self._get_embedder()
+        if embedder is not None:
+            from app.rag.embeddings import SentenceTransformerEmbedder
+            from app.rag.store import ChromaStore
+            if isinstance(embedder, SentenceTransformerEmbedder):
+                dependencies["sentence_transformers"] = _module_present("sentence_transformers")
+            if isinstance(self._get_store(), ChromaStore):
+                dependencies["chromadb"] = _module_present("chromadb")
+        missing = [name for name, available in dependencies.items() if not available]
+        if embedder is not None and "chromadb" not in missing:
             store = self._get_store()
             for collection in (*PUBLIC_COLLECTIONS, SPEC_COLLECTION):
                 try:
@@ -350,6 +406,8 @@ class RAGService:
                 except Exception as exc:
                     counts[collection] = None
                     diagnostics[collection] = type(exc).__name__
+        elif embedder is not None:
+            counts = {collection: None for collection in (*PUBLIC_COLLECTIONS, SPEC_COLLECTION)}
         indexed_version = manifest.knowledge_version
         return {
             "rag_enabled": self.enabled, "embedding_provider": getattr(self.settings, "embedding_provider", None),
@@ -361,7 +419,23 @@ class RAGService:
             "collections": counts, "collection_errors": diagnostics, "manifest": manifest.summary(),
             "cache": self.cache.stats(), "operations": dict(self.operations),
             "embedding_initialization_ms": self.embedding_initialization_ms,
+            "corpus": corpus, "indexing": dict(self.indexing),
+            "vector_state": ("disabled" if self.embedding_model == "none" else
+                             "unavailable" if self._embedder_error or missing else
+                             "failed" if diagnostics else "configured"),
+            "embedding_error": self._embedder_error,
+            "dependency_preflight": {"discoverable": dependencies, "missing": missing,
+                "message": ("Install optional vector dependencies from backend: python -m pip install -e '.[rag]'"
+                            if missing else None),
+                "scope": "Package discovery only; model loading and vector operations are not tested."},
         }
+
+
+def _module_present(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def _select(candidates: list[RetrievedChunk], k: int) -> list[RetrievedChunk]:

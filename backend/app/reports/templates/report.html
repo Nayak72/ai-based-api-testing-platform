@@ -73,6 +73,9 @@
 <p>Generation units covered by a validated baseline case {{ '%.1f%%'|format(generation_metrics.baseline_unit_coverage) if generation_metrics.baseline_unit_coverage is not none else 'N/A' }}.</p>
 <h3>Generation</h3>
 <p>Strategy {{ generation_metrics.strategy or assessment.generation_strategy or 'unknown (historical record)' }} · AI calls {{ generation_metrics.ai_calls if generation_metrics.ai_calls is not none else 'N/A' }} · Knowledge version <code>{{ assessment.knowledge_version or 'not recorded' }}</code></p>
+{% if generation_metrics.provider_metrics_source == 'session_ledger' %}
+<p>Provider attempts {{ generation_metrics.provider_attempts }} · completed {{ generation_metrics.completed_provider_calls }} · failed {{ generation_metrics.failed_provider_calls }} · unresolved {{ generation_metrics.unresolved_provider_calls }} · retries {{ generation_metrics.provider_retries }} · fallback attempts {{ generation_metrics.fallback_calls }} · reported tokens {{ generation_metrics.actual_reported_tokens }} · attempts with unresolved usage {{ generation_metrics.unresolved_usage_attempts }}</p>
+{% endif %}
 {% if check_coverage.complete %}
 <p>Applicable checks {{ check_coverage.summary.applicable_checks }} · executable {{ check_coverage.summary.executable_checks }} · blocked by prerequisites {{ check_coverage.summary.blocked_checks }}</p>
 <p>Baseline check coverage {{ '%.1f%%'|format(check_coverage.summary.baseline_check_coverage) if check_coverage.summary.baseline_check_coverage is not none else 'N/A' }} · Overall generation coverage {{ '%.1f%%'|format(check_coverage.summary.overall_generation_coverage) if check_coverage.summary.overall_generation_coverage is not none else 'N/A' }} · AI enhancement coverage {{ '%.1f%%'|format(check_coverage.summary.ai_enhancement_coverage) if check_coverage.summary.ai_enhancement_coverage is not none else 'N/A' }}</p>

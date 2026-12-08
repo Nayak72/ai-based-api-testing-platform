@@ -1,0 +1,14 @@
+{
+  "specification": "contractshop.json",
+  "provider_mode": "simulated",
+  "provider": "simulated (no live inference)",
+  "provenance": "simulation requested; execution blocked before benchmark by missing dependency",
+  "simulation_run": {
+    "command": "python -m eval.generation_benchmark --repeats 1 --latency-ms 0 --output eval/results/generation_benchmark_v23_simulated.json",
+    "status": "blocked",
+    "error": "ModuleNotFoundError: No module named 'mongomock_motor'",
+    "live_provider_contacted": false
+  },
+  "summary": {},
+  "runs": {}
+}

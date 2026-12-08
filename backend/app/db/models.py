@@ -249,10 +249,10 @@ class TestCaseMetadata(BaseModel):
     __test__ = False
     owasp_category: str | None = None
     severity: str = "medium"
-    generated_by: str
-    generation_prompt_hash: str
-    tokens_used: int | None
-    request_hash: str
+    generated_by: str = "unknown"
+    generation_prompt_hash: str = ""
+    tokens_used: int | None = None
+    request_hash: str = ""
     rag_sources: list[dict] = Field(default_factory=list)
     depends_on: list[str] = Field(default_factory=list)
     # Ordering-only predecessors: wait for them to finish, whatever their outcome (used by cleanup steps).
@@ -265,6 +265,9 @@ class TestCaseMetadata(BaseModel):
     # V2.2 structured intent and provenance. Historical cases keep the defaults.
     scenario_intent: str | None = None
     negative_target: str | None = None
+    target_location: str | None = None
+    target_field: str | None = None
+    intended_constraint_violation: str | None = None
     coverage_check_ids: list[str] = Field(default_factory=list)
     contract_reference: str | None = None
     required_fixtures: list[str] = Field(default_factory=list)
@@ -286,6 +289,9 @@ class TestCaseBase(BaseModel):
     request: RequestTemplate
     expected: ExpectedResponse
     metadata: TestCaseMetadata
+    # Snapshot at generation or edit time, not the authoritative suite approval.
+    validation_status: Literal["valid", "invalid"] | None = None
+    validation_errors: list[str] = Field(default_factory=list)
 
 
 class TestCaseCreate(TestCaseBase):

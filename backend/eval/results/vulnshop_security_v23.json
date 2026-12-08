@@ -1,0 +1,126 @@
+{
+  "target": "VulnShop in-process ASGI transport",
+  "scope": "deterministic security cases on GET only",
+  "ground_truth_used_in_generation_or_classification": false,
+  "results": {
+    "original": {
+      "applicable_security_checks": 0,
+      "executed_security_checks": 0,
+      "checks_blocked_missing_prerequisites": 0,
+      "checks_requiring_manual_assessment": 0,
+      "checks_excluded_read_only_scope": 0,
+      "approved_read_only_cases": 0,
+      "rejected_definitions": 0,
+      "dispatches": 0,
+      "responses": 0,
+      "inconclusive_observations": 0,
+      "review_candidates": 0,
+      "evidence_supported_reviewed_findings": 0,
+      "review_status": "No independent human review has been performed; candidates are not confirmed findings.",
+      "check_status": [],
+      "ground_truth_items": 7,
+      "matched_candidate_items": [],
+      "review_candidate_recall": 0.0,
+      "precision": null,
+      "candidate_details": []
+    },
+    "intended": {
+      "applicable_security_checks": 8,
+      "executed_security_checks": 2,
+      "checks_blocked_missing_prerequisites": 0,
+      "checks_requiring_manual_assessment": 2,
+      "checks_excluded_read_only_scope": 6,
+      "approved_read_only_cases": 2,
+      "rejected_definitions": 0,
+      "dispatches": 2,
+      "responses": 2,
+      "inconclusive_observations": 0,
+      "review_candidates": 1,
+      "evidence_supported_reviewed_findings": 0,
+      "review_status": "No independent human review has been performed; candidates are not confirmed findings.",
+      "check_status": [
+        {
+          "endpoint_id": "get_users_{user_id}",
+          "check_id": "security.authentication_required",
+          "status": "applicable",
+          "deterministic_capable": true
+        },
+        {
+          "endpoint_id": "get_users_{user_id}",
+          "check_id": "security.object_level_authorization",
+          "status": "applicable",
+          "deterministic_capable": true
+        },
+        {
+          "endpoint_id": "patch_users_{user_id}",
+          "check_id": "security.authentication_required",
+          "status": "applicable",
+          "deterministic_capable": true
+        },
+        {
+          "endpoint_id": "patch_users_{user_id}",
+          "check_id": "security.object_level_authorization",
+          "status": "applicable",
+          "deterministic_capable": true
+        },
+        {
+          "endpoint_id": "patch_users_{user_id}",
+          "check_id": "security.mass_assignment",
+          "status": "applicable",
+          "deterministic_capable": false
+        },
+        {
+          "endpoint_id": "post_admin_reset",
+          "check_id": "security.authentication_required",
+          "status": "applicable",
+          "deterministic_capable": true
+        },
+        {
+          "endpoint_id": "post_fetch",
+          "check_id": "security.authentication_required",
+          "status": "applicable",
+          "deterministic_capable": true
+        },
+        {
+          "endpoint_id": "post_fetch",
+          "check_id": "security.mass_assignment",
+          "status": "applicable",
+          "deterministic_capable": false
+        }
+      ],
+      "ground_truth_items": 7,
+      "matched_candidate_items": [
+        "bola_users"
+      ],
+      "review_candidate_recall": 0.1429,
+      "precision": null,
+      "candidate_details": [
+        {
+          "endpoint_id": "get_users_{user_id}",
+          "scenario_intents": [
+            "security.cross_identity_access"
+          ],
+          "identities": [
+            "secondary"
+          ],
+          "interpretation": "review_required",
+          "observed_mismatch": "status:200",
+          "preconditions": {
+            "definition_valid": true,
+            "prerequisites_satisfied": true,
+            "dispatched": true,
+            "documented_expectation": true,
+            "evidence_complete": true,
+            "evaluable": true
+          }
+        }
+      ]
+    }
+  },
+  "limitations": [
+    "The intended contract is a proposed policy, not independently signed off by an owner.",
+    "Review-candidate recall is not confirmed-finding recall; candidate matches require human review.",
+    "The ground truth includes seven distinct issues, most outside the read-only deterministic catalogue.",
+    "The fetch behavior is simulated; no external fetch occurs."
+  ]
+}

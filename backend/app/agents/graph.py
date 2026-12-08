@@ -52,18 +52,9 @@ async def _attach_created_run(session_id: str, run_id: ObjectId) -> bool:
 
 
 async def provider_call_metrics(session_id: str, stage: str) -> dict:
-    """Aggregate the provider-call ledger for one stage (attempts, retries, fallbacks, models)."""
-    from app.db.mongo import get_collection
-
-    calls = await get_collection("ai_calls").find({"session_id": session_id, "stage": stage},
-                                                  {"retry_count": 1, "fallback": 1, "status": 1, "actual_model": 1,
-                                                   "actual_provider": 1, "error_category": 1}).to_list(length=10000)
-    return {"provider_attempts": len(calls),
-            "provider_retries": sum(1 for call in calls if (call.get("retry_count") or 0) > 0),
-            "provider_fallbacks": sum(1 for call in calls if call.get("fallback")),
-            "provider_failed_attempts": sum(1 for call in calls if call.get("error_category")),
-            "actual_models": sorted({f"{call.get('actual_provider')}/{call.get('actual_model')}" for call in calls
-                                     if call.get("actual_model")})}
+    """Lifetime session-and-stage telemetry, including retries and regeneration."""
+    from app.ai.metrics import provider_call_metrics_for_scope
+    return await provider_call_metrics_for_scope({"session_id": session_id}, stage, "session_ledger")
 
 
 async def _assessment_context(session_id: str, spec_id: str, user_id: str, state: SessionState, settings):
@@ -307,9 +298,15 @@ async def resume_after_plan_approval(state: SessionState) -> SessionState:
                     cancel_token=CancelToken(session_id),
                     context=context,
                     force_regenerate=bool(state.get("force_regenerate")),
+                    selected_endpoint_id=state.get("selected_endpoint_id"),
+                    regeneration_category=state.get("regeneration_category"),
                 )
                 if generation_result.get("metrics") is not None:
                     generation_result["metrics"].update(await provider_call_metrics(session_id, "generation"))
+                if state.get("selected_endpoint_id"):
+                    await get_collection("sessions").update_one(
+                        {"_id": ObjectId(session_id), "suite_regeneration.status": "pending"},
+                        {"$set": {"suite_regeneration.status": "completed"}})
                 await get_collection("sessions").update_one(
                     {"_id": ObjectId(session_id)},
                     {"$set": {"generation_metrics": generation_result.get("metrics"),

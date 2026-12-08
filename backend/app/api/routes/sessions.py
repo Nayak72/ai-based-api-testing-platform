@@ -107,6 +107,15 @@ class AuthProvision(BaseModel):
     token: str
 
 
+class SuiteRegeneration(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    suite_version: int
+    endpoint_id: str = Field(min_length=1, max_length=256)
+    category: Literal["functional", "edge", "malformed"]
+    authorize: Literal[True]
+    bypass_cache: bool = True
+
+
 @router.post("", status_code=201)
 async def create_session(
     body: SessionCreate,
@@ -462,9 +471,78 @@ async def _review_suite_locked(session_id: str, user_id):
     if not unchanged:
         raise HTTPException(status_code=409, detail="Suite changed during review; reload before continuing")
     from app.agents.suite_review import suite_coverage
+    from app.generators.constraint_coverage import input_constraint_coverage
+    constraint_coverage = input_constraint_coverage(validation.endpoints, doc.get("plan") or {},
+                                                    [tc for tc in cases if not workflow_errors.get(str(tc.id))], validation)
     return {"suite_version": doc.get("suite_version", 0), "cases": suite,
             "coverage": await suite_coverage(session_id), "generation_metrics": doc.get("generation_metrics"),
+            "constraint_coverage": constraint_coverage,
             "validation_context": validation.fingerprint()}
+
+
+@router.post("/{session_id}/regenerate-suite")
+async def regenerate_suite(
+    session_id: str,
+    body: SuiteRegeneration,
+    background_tasks: BackgroundTasks,
+    user_id: CurrentUserId,
+):
+    """Explicitly regenerate one non-security functional contract category for review."""
+    from app.agents.suite_review import suite_lock
+
+    async with suite_lock(session_id):
+        obj_id = parse_object_id(session_id, "session")
+        sessions = get_collection("sessions")
+        doc = await sessions.find_one({"_id": obj_id, "user_id": user_id})
+        if not doc:
+            raise HTTPException(status_code=404, detail="Session not found")
+        if (doc.get("status") != "waiting_approval" or doc.get("waiting_reason") != "suite_approval"
+                or doc.get("suite_version") != body.suite_version or doc.get("suite_approved") is True
+                or "suite_write_pending" in doc or doc.get("run_id")):
+            raise HTTPException(status_code=409, detail="Suite is stale, approved, executing, or unavailable")
+        if body.category not in {"functional", "edge", "malformed"}:
+            raise HTTPException(status_code=422, detail="Only functional, edge, and malformed regeneration is allowed")
+        from app.config import get_settings
+        if get_settings().ai_generation_strategy == "legacy_category":
+            raise HTTPException(status_code=409, detail="Targeted regeneration is unavailable with the legacy generation strategy")
+        spec = await spec_repository.get_by_id(doc["spec_id"], user_id)
+        if not spec or not spec.parsed_spec:
+            raise HTTPException(status_code=409, detail="Session specification is unavailable")
+        from app.parsers import extract_endpoints
+        endpoint_ids = {endpoint["endpoint_id"] for endpoint in extract_endpoints(spec.parsed_spec)}
+        if body.endpoint_id not in endpoint_ids:
+            raise HTTPException(status_code=422, detail="Unknown endpoint")
+        plan_units = (doc.get("plan") or {}).get("endpoints", [])
+        if not any(unit.get("endpoint_id") == body.endpoint_id and body.category in (unit.get("categories") or [])
+                   for unit in plan_units):
+            raise HTTPException(status_code=422, detail="Endpoint/category is outside the approved plan")
+        # Legacy sessions may have lost their run_id while the run itself still
+        # retains the session reference. Never rewrite their historical suite.
+        prior_run = await get_collection("test_runs").find_one({"$or": [
+            {"config.session_id": {"$in": [session_id, obj_id]}},
+            {"session_id": {"$in": [session_id, obj_id]}},
+        ]}, {"_id": 1})
+        if prior_run:
+            raise HTTPException(status_code=409, detail="A run already exists for this session; its suite cannot be regenerated")
+        claimed = await sessions.update_one(
+            {"_id": obj_id, "user_id": user_id, "status": "waiting_approval", "waiting_reason": "suite_approval",
+             "suite_version": body.suite_version, "suite_approved": {"$ne": True},
+             "suite_write_pending": {"$exists": False}, "run_id": None},
+            {"$set": {"status": "running", "waiting_human": False, "waiting_reason": None,
+                      "suite_approved": False, "suite_regeneration": {"endpoint_id": body.endpoint_id,
+                      "category": body.category, "bypass_cache": body.bypass_cache, "status": "pending",
+                      "authorized_at": datetime.datetime.now(datetime.UTC)}},
+             "$unset": {"approved_test_case_ids": "", "approved_suite_hash": "", "approved_suite_snapshot": "",
+                        "approved_execution_requirements": "", "approved_validation_context": ""},
+             "$inc": {"suite_version": 1}},
+        )
+        if claimed.modified_count != 1:
+            raise HTTPException(status_code=409, detail="Suite changed; reload before regenerating")
+        background_tasks.add_task(
+            PipelineRunner.run, session_id, "generate", force_regenerate=body.bypass_cache,
+            selected_endpoint_id=body.endpoint_id, regeneration_category=body.category,
+        )
+        return {"status": "regenerating", "suite_version": body.suite_version + 1}
 
 
 @router.post("/{session_id}/approve-suite")

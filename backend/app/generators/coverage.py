@@ -13,6 +13,77 @@ EXECUTABLE_STATUSES = {"applicable"}
 BLOCKED_STATUSES = {"requires_fixture", "requires_identity", "blocked_by_policy", "unsupported"}
 
 
+def attribute_ai_case(case, checks: list[CheckApplicability], endpoint: dict) -> tuple[list[str], list[str]]:
+    """Conservatively credit a single AI claim only when its request supports it.
+
+    The caller must first validate the case against the same assessment context.
+    Unverified labels remain in metadata for review and never increase coverage.
+    """
+    from app.generators.catalogue import CHECKS, input_targets
+    from app.generators.values import boundary_variants, synthesize
+    from app.agents.suite_review import _parameter_value
+
+    claims = list(dict.fromkeys(case.metadata.coverage_check_ids or []))
+    verified = []
+    for check_id in claims[:1]:
+        check = next((item for item in checks if item.check_id == check_id), None)
+        definition = CHECKS.get(check_id)
+        intent = case.metadata.scenario_intent
+        if not check or not definition or check.status != "applicable" or check.endpoint_id != case.endpoint_id \
+                or check.category != case.category or intent not in definition.scenario_intents \
+                or case.metadata.identity != definition.required_identity:
+            continue
+        if not set(definition.evidence_requirements).issubset(set(case.metadata.evidence_requirements or [])):
+            continue
+        allowed = case.expected.accepted_statuses()
+        documented = {str(code).upper() for code in (endpoint.get("responses") or {})}
+        if not allowed or any(str(code) not in documented and f"{str(code)[0]}XX" not in documented for code in allowed):
+            continue
+        if intent.startswith("negative.") and any(code not in {400, 422} for code in allowed):
+            continue
+        if intent.startswith("positive.") or intent == "edge.boundary_valid":
+            if any(not 200 <= code < 300 for code in allowed):
+                continue
+        if check_id == "security.authentication_required" and any(code not in {401, 403} for code in allowed):
+            continue
+        if check_id == "security.object_level_authorization" and any(code not in {403, 404} for code in allowed):
+            continue
+        target = case.metadata.negative_target or case.metadata.target_field
+        if check.targets and target not in check.targets:
+            continue
+        if intent in {"edge.boundary_valid", "positive.allowed_value"}:
+            targets = [(place, schema) for place, name, schema, _required in input_targets(endpoint)
+                       if name == target and (not case.metadata.target_location or place == case.metadata.target_location)]
+            if len(targets) != 1:
+                continue
+            place, schema = targets[0]
+            if place == "query":
+                value = case.request.query_params.get(target)
+            elif place == "header":
+                value = next((v for k, v in case.request.headers.items() if k.casefold() == target.casefold()), None)
+            else:
+                value = case.request.body
+                for segment in target.split("."):
+                    value = value.get(segment) if isinstance(value, dict) else None
+            if place in {"query", "header"}:
+                value = _parameter_value(value, schema)
+            if intent == "edge.boundary_valid":
+                if not any(v.valid and value == v.value for v in boundary_variants(schema, target)):
+                    continue
+            else:
+                baseline = synthesize(schema, target)
+                if value not in (schema.get("enum") or []) or not baseline.ok or value == baseline.value:
+                    continue
+        if check_id == "security.mass_assignment":
+            properties = (endpoint.get("request_schema") or {}).get("properties") or {}
+            body = case.request.body if isinstance(case.request.body, dict) else {}
+            extras = {str(key).casefold().replace("_", "") for key in body if key not in properties}
+            if not extras.intersection({"role", "isadmin", "admin", "permissions", "privilege", "privileges"}):
+                continue
+        verified.append(check_id)
+    return verified, [claim for claim in claims if claim not in verified]
+
+
 @dataclass
 class CoverageEntry:
     check_id: str
