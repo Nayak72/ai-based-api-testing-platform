@@ -16,9 +16,17 @@ def normalize_query(query: str) -> str:
 
 def retrieval_cache_key(*, query: str, purpose: str, filters: dict | None, knowledge_version: str | None,
                         embedding_model: str | None, top_k: int, user_scope: str | None,
-                        specification_scope: str | None) -> str:
+                        specification_scope: str | None,
+                        chunking_configuration_version: str | None = None,
+                        embedding_configuration_version: str | None = None,
+                        vector_index_version: str | None = None,
+                        active_revision: int | str | None = None) -> str:
     payload = {"query": normalize_query(query), "purpose": purpose, "filters": filters or {},
                "knowledge_version": knowledge_version, "embedding_model": embedding_model, "top_k": top_k,
+               "chunking_configuration_version": chunking_configuration_version,
+               "embedding_configuration_version": embedding_configuration_version,
+               "vector_index_version": vector_index_version,
+               "active_revision": active_revision,
                # Private scopes are part of the key so one user's context is never served to another.
                "user_scope": user_scope, "specification_scope": specification_scope}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()

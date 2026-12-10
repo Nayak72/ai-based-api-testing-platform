@@ -199,22 +199,46 @@ export function ReportView() {
                 </div>
               )}
               {summaryQuery.isError && <p className="text-sm text-red-600">{(summaryQuery.error as any)?.response?.status === 409 ? 'This report predates fixture privacy checks. Regenerate it to view a protected copy.' : 'Report data could not be loaded.'}</p>}
+              {report.privacy_compatible === false && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200" role="alert">
+                  <p className="font-semibold">Historical report requires regeneration</p>
+                  <p className="mt-1">
+                    {report.regeneration_eligible
+                      ? 'This report predates current fixture privacy checks. Use Regenerate above to create a protected copy; the original artifact remains preserved.'
+                      : (report.regeneration_reason || 'Safe regeneration is unavailable because required session context is missing.')}
+                  </p>
+                </div>
+              )}
+              {report.format_availability && (
+                <div className="grid gap-2 sm:grid-cols-3 text-xs">
+                  {(['html', 'pdf', 'json'] as const).map((fmt) => {
+                    const info = report.format_availability?.[fmt]
+                    if (!info) return null
+                    return (
+                      <div key={fmt} className="rounded border border-zinc-200 p-2 dark:border-zinc-800">
+                        <p className="font-semibold uppercase">{fmt}: {info.status.replace(/_/g, ' ')}</p>
+                        {info.reason && <p className="mt-0.5 text-zinc-500">{info.reason}</p>}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
               <div className="flex flex-wrap gap-3">
-                <Button variant="secondary" onClick={handleDownloadJson}><Download className="h-4 w-4" />Download JSON</Button>
-                {report.html_path && (
-                  <Button variant="secondary" onClick={() => handleDownload('html')}>
+                <Button variant="secondary" disabled={report.format_availability?.json?.available === false && report.privacy_compatible === false} onClick={handleDownloadJson}><Download className="h-4 w-4" />Download JSON</Button>
+                {(report.html_path || report.format_availability?.html?.available) && (
+                  <Button variant="secondary" disabled={report.format_availability?.html?.available === false} onClick={() => handleDownload('html')}>
                     <Download className="h-4 w-4" />
                     Download HTML
                   </Button>
                 )}
-                {report.pdf_path && (
-                  <Button variant="secondary" onClick={() => handleDownload('pdf')}>
+                {(report.pdf_path || report.format_availability?.pdf?.available) && (
+                  <Button variant="secondary" disabled={report.format_availability?.pdf?.available === false} onClick={() => handleDownload('pdf')}>
                     <Download className="h-4 w-4" />
                     Download PDF
                   </Button>
                 )}
-                {report.html_path && (
-                  <Button variant="ghost" onClick={handleViewHtml}>
+                {(report.html_path || report.format_availability?.html?.available) && (
+                  <Button variant="ghost" disabled={report.format_availability?.html?.available === false} onClick={handleViewHtml}>
                     <Eye className="h-4 w-4" />
                     View HTML
                   </Button>

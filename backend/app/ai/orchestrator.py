@@ -217,7 +217,14 @@ def create_orchestrator(
     budget = None
     if session_id:
         from app.ai.budget import SessionAIBudget
-        budget = SessionAIBudget(session_id, settings.ai_max_calls_per_session, settings.ai_max_tokens_per_session, snapshot=settings.ai_snapshot())
+        budget = SessionAIBudget(
+            session_id,
+            settings.ai_max_calls_per_session,
+            settings.ai_max_tokens_per_session,
+            snapshot=settings.ai_snapshot(),
+            triage_max_calls=settings.ai_max_triage_calls_per_session,
+            triage_max_tokens=settings.triage_max_tokens_per_session,
+        )
     return AIOrchestrator(
         primary=primary,
         fallback=fallback,

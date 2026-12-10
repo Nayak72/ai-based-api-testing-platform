@@ -34,6 +34,7 @@ export function RunResultDetail() {
   const [requestTab, setRequestTab] = useState('Overview')
   const [responseTab, setResponseTab] = useState('Overview')
   const [showPlan, setShowPlan] = useState(false)
+  const [showTechnicalJson, setShowTechnicalJson] = useState(false)
 
   if (isLoading) return <div className="flex justify-center py-12"><div className="h-8 w-8 animate-spin rounded-full border-3 border-brand-500 border-t-transparent" /></div>
   if (error || !result) return <div className="space-y-4"><Link to={`/runs/${runId}`} className="text-sm text-brand-600 hover:underline">← Back to run</Link><p className="text-zinc-600 dark:text-zinc-300">Result not found or could not be loaded.</p></div>
@@ -96,16 +97,149 @@ export function RunResultDetail() {
       </Card>
 
       {result.analysis && <Card>
-        <CardHeader><CardTitle>Evidence assessment</CardTitle><CardDescription>Recorded interpretation and related findings</CardDescription></CardHeader>
-        <CardContent className="space-y-4 text-sm">
-          <p>{result.analysis.deterministic_summary || result.analysis.interpretation || 'No deterministic interpretation recorded.'}</p>
-          {result.analysis.interpretation && result.analysis.deterministic_summary && <p>{result.analysis.interpretation}</p>}
-          <p>Analysis status: {result.analysis.status || 'not recorded'}{result.analysis.analysis_error ? ` · ${result.analysis.analysis_error}` : ''}</p>
-          {['failed', 'partially_completed', 'provider_unavailable', 'budget_exhausted', 'pending'].includes(result.analysis.status || '') && <Button variant="secondary" size="sm" loading={analyze.isPending} onClick={async () => { try { await analyze.mutateAsync(runId); await refetch(); toast.success('Analysis started') } catch { toast.error('Could not start analysis; check the run status and try again.') } }}>Retry analysis</Button>}
-          {(result.analysis.related_findings || []).map((finding, i) => <div key={finding.finding_id || i} className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800"><h3 className="font-semibold">{finding.title || finding.finding_type || 'Finding'}</h3><p>{finding.description}</p><p className="text-xs text-zinc-500">{finding.severity || 'Severity unknown'} · {finding.confirmation_status || 'Review status unknown'}</p>{finding.ai_explanation && <div><h4 className="mt-2 font-semibold">AI explanation</h4><Json value={finding.ai_explanation} /></div>}</div>)}
-          {!!result.analysis.ai_explanations?.length && <div><h3 className="font-semibold">AI explanations</h3><Json value={result.analysis.ai_explanations} /></div>}
-          {!!result.analysis.knowledge_references?.length && <div><h3 className="font-semibold">Knowledge references</h3><Json value={result.analysis.knowledge_references} /></div>}
-          {!!result.analysis.limitations?.length && <p>{result.analysis.limitations.join(' ')}</p>}
+        <CardHeader>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <CardTitle>Analysis</CardTitle>
+              <CardDescription>Structured deterministic assessment, findings, and AI explanations</CardDescription>
+            </div>
+            <div className="flex items-center gap-2">
+              {['failed', 'partially_completed', 'mixed_failures', 'provider_unavailable', 'budget_exhausted', 'pending'].includes(result.analysis.result_ai_analysis_status || result.analysis.status || '') && (
+                <Button variant="secondary" size="sm" loading={analyze.isPending} onClick={async () => {
+                  try {
+                    await analyze.mutateAsync(runId)
+                    await refetch()
+                    toast.success('Analysis queued')
+                  } catch {
+                    toast.error('Could not start analysis; check the run status and try again.')
+                  }
+                }}>Retry analysis</Button>
+              )}
+              <Button variant="ghost" size="sm" onClick={() => setShowTechnicalJson(prev => !prev)}>
+                {showTechnicalJson ? 'Hide technical JSON' : 'Show technical JSON'}
+              </Button>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-5 text-sm">
+          {/* Individual vs Run-wide Statuses */}
+          <div className="grid gap-3 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800 sm:grid-cols-2 lg:grid-cols-4">
+            <div><p className="text-xs text-zinc-500">Deterministic assessment</p><p className="font-medium capitalize">{(result.analysis.deterministic_assessment_status || 'completed').replace(/_/g, ' ')}</p></div>
+            <div><p className="text-xs text-zinc-500">Result AI analysis</p><p className="font-medium capitalize">{(result.analysis.result_ai_analysis_status || result.analysis.status || 'not_required').replace(/_/g, ' ')}</p></div>
+            <div><p className="text-xs text-zinc-500">Related findings</p><p className="font-medium capitalize">{(result.analysis.related_finding_analysis_status || 'none').replace(/_/g, ' ')}</p></div>
+            <div><p className="text-xs text-zinc-500">Run-wide analysis</p><p className="font-medium capitalize">{(result.analysis.run_analysis_status || 'not_started').replace(/_/g, ' ')}</p></div>
+          </div>
+          {result.analysis.analysis_error && <p className="text-xs text-amber-700 dark:text-amber-300">Run analysis note: {result.analysis.analysis_error}</p>}
+
+          {/* 1. Deterministic assessment */}
+          <section className="space-y-1">
+            <h3 className="font-semibold text-zinc-900 dark:text-zinc-100">1. Deterministic assessment</h3>
+            <p>{result.analysis.deterministic_summary || 'No deterministic interpretation recorded.'}</p>
+            {result.analysis.interpretation && <p className="text-xs text-zinc-500">Interpretation: {result.analysis.interpretation.replace(/_/g, ' ')}</p>}
+          </section>
+
+          {/* 2. Expected versus observed behaviour */}
+          <section className="space-y-1">
+            <h3 className="font-semibold text-zinc-900 dark:text-zinc-100">2. Expected versus observed behaviour</h3>
+            <p className="text-zinc-700 dark:text-zinc-300">
+              {request ? `${request.method} ${request.url ?? request.endpoint_template}` : 'Request unavailable'} → {response ? `Observed HTTP ${response.status_code}` : `No response (${result.error || result.dispatch_state || 'unrecorded'})`}
+            </p>
+            {result.assertions.length > 0 && (
+              <ul className="list-disc space-y-1 pl-5 text-xs text-zinc-600 dark:text-zinc-400">
+                {result.assertions.slice(0, 6).map((item, idx) => (
+                  <li key={idx}>
+                    {item.name || item.assertion?.type || 'Check'}: expected <code>{JSON.stringify(item.expected ?? item.assertion?.value)}</code>, observed <code>{JSON.stringify(item.actual)}</code>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          {/* 3. Assertion outcomes */}
+          {result.analysis.assertion_summary && (
+            <section className="space-y-1">
+              <h3 className="font-semibold text-zinc-900 dark:text-zinc-100">3. Assertion outcomes</h3>
+              <p className="text-xs text-zinc-600 dark:text-zinc-300">
+                Total: {result.analysis.assertion_summary.total} · Passed: {result.analysis.assertion_summary.passed} · Failed: {result.analysis.assertion_summary.failed} · Not evaluable: {result.analysis.assertion_summary.not_evaluable} · Invalid definition: {result.analysis.assertion_summary.invalid_definition}
+              </p>
+            </section>
+          )}
+
+          {/* 4-9 & 12. Related findings + structured AI explanation rendered once */}
+          <section className="space-y-3">
+            <h3 className="font-semibold text-zinc-900 dark:text-zinc-100">4. Related findings &amp; structured explanations</h3>
+            {!(result.analysis.related_findings || []).length ? (
+              <p className="text-xs text-zinc-500">No findings are associated with this test result.</p>
+            ) : (result.analysis.related_findings || []).map((finding, i) => {
+              const exp = finding.ai_explanation
+              return (
+                <div key={finding.finding_id || i} className="space-y-3 rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="font-semibold">{finding.title || finding.finding_type || 'Finding'}</h4>
+                      <p className="text-xs text-zinc-500">{finding.severity || 'Severity unknown'} · {finding.confirmation_status || 'Review status unknown'}</p>
+                    </div>
+                    <Badge variant="default" className="capitalize">{(finding.ai_explanation_status || (exp ? 'completed' : 'pending')).replace(/_/g, ' ')}</Badge>
+                  </div>
+                  <p>{finding.description}</p>
+                  {finding.confidence_reason && <p className="text-xs text-zinc-500">{finding.confidence_reason}</p>}
+                  {finding.ai_explanation_error && <p className="text-xs text-amber-700 dark:text-amber-300">Explanation status note: {finding.ai_explanation_error}</p>}
+
+                  {exp ? (
+                    <div className="space-y-2 border-t border-zinc-200 pt-3 dark:border-zinc-800">
+                      {exp.plain_language && <div><p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">5. Plain-language AI explanation</p><p>{exp.plain_language}</p></div>}
+                      {exp.technical_interpretation && <div><p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">6. Technical interpretation</p><p>{exp.technical_interpretation}</p></div>}
+                      {!!exp.root_cause_hypotheses?.length && <div><p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">7. Potential root-cause hypotheses</p><ul className="list-disc pl-5">{exp.root_cause_hypotheses.map((h: string, idx: number) => <li key={idx}>{h}</li>)}</ul></div>}
+                      {!!(exp.remediation?.length || finding.remediation) && <div><p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">8. Recommended remediation</p>{exp.remediation?.length ? <ul className="list-disc pl-5">{exp.remediation.map((r: string, idx: number) => <li key={idx}>{r}</li>)}</ul> : <p>{finding.remediation}</p>}</div>}
+                      {exp.manual_review && <div><p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">9. Manual review guidance</p><p>{exp.manual_review}</p></div>}
+                      {!!exp.limitations?.length && <div><p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">10. Explanation limitations</p><ul className="list-disc pl-5 text-xs text-zinc-600 dark:text-zinc-400">{exp.limitations.map((l: string, idx: number) => <li key={idx}>{l}</li>)}</ul></div>}
+                      <p className="text-xs text-zinc-500">12. Provider: {exp.provider || 'unknown'} · Model: {exp.model || 'unknown'} · Generated: {exp.generated_at || result.analysis?.generated_at || 'unknown'}</p>
+                    </div>
+                  ) : finding.remediation ? (
+                    <div><p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">8. Recommended remediation</p><p>{finding.remediation}</p></div>
+                  ) : null}
+                </div>
+              )
+            })}
+          </section>
+
+          {/* 10. Limitations */}
+          {!!result.analysis.limitations?.length && (
+            <section className="space-y-1">
+              <h3 className="font-semibold text-zinc-900 dark:text-zinc-100">10. Limitations</h3>
+              <ul className="list-disc pl-5 text-xs text-zinc-600 dark:text-zinc-400">
+                {result.analysis.limitations.map((lim, idx) => <li key={idx}>{lim}</li>)}
+              </ul>
+            </section>
+          )}
+
+          {/* 11. Knowledge references */}
+          {!!result.analysis.knowledge_references?.length && (
+            <section className="space-y-2">
+              <h3 className="font-semibold text-zinc-900 dark:text-zinc-100">11. Knowledge references</h3>
+              <div className="space-y-2">
+                {result.analysis.knowledge_references.map((ref: any, idx: number) => (
+                  <div key={ref.id || idx} className="rounded border border-zinc-200 p-2 text-xs dark:border-zinc-800">
+                    <p className="font-medium">{ref.id || ref.title || `Reference ${idx + 1}`}{ref.collection ? ` · ${ref.collection}` : ''}</p>
+                    {(ref.text || ref.excerpt) && <p className="mt-1 text-zinc-600 dark:text-zinc-400">{String(ref.text || ref.excerpt).slice(0, 280)}</p>}
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* 12. Analysis timestamp */}
+          <p className="text-xs text-zinc-500">
+            12. Analysis timestamp: {result.analysis.generated_at || 'Not completed'}{result.analysis.analysis_revision ? ` · Revision ${result.analysis.analysis_revision}` : ''}
+          </p>
+
+          {/* Optional technical JSON view */}
+          {showTechnicalJson && (
+            <div className="space-y-1 border-t border-zinc-200 pt-3 dark:border-zinc-800">
+              <p className="text-xs font-semibold text-zinc-500">Technical JSON</p>
+              <Json value={result.analysis} />
+            </div>
+          )}
         </CardContent>
       </Card>}
 

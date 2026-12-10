@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.util
+import sys
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -79,6 +80,10 @@ class RAGService:
         self.operations = {"retrievals": 0, "vector": 0, "lexical": 0, "failed": 0, "cache_hits": 0}
         # Process-local state: no work is reported as running after a restart.
         self.indexing = {"status": "idle", "started_at": None, "completed_at": None, "report": None, "error": None}
+        self._active_readers: dict[str, int] = {}
+        self._retired_collections: set[str] = set()
+        # Active private spec revisions keyed by (user_id, spec_id).
+        self._spec_active_revisions: dict[tuple[str, str], dict] = {}
 
     # ----------------------------------------------------------------- resources
     @property
@@ -117,9 +122,49 @@ class RAGService:
             self._version, self._corpus_signature = corpus_version(documents), signature
         return self._version
 
+    def _acquire_reader(self, collections: list[str]) -> None:
+        for col in collections:
+            self._active_readers[col] = self._active_readers.get(col, 0) + 1
+
+    def _release_reader(self, collections: list[str]) -> None:
+        to_delete: list[str] = []
+        for col in collections:
+            remaining = max(0, self._active_readers.get(col, 0) - 1)
+            if remaining == 0:
+                self._active_readers.pop(col, None)
+                if col in self._retired_collections:
+                    to_delete.append(col)
+            else:
+                self._active_readers[col] = remaining
+        for col in to_delete:
+            self._retired_collections.discard(col)
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._delete_retired_collection(col))
+            except RuntimeError:
+                pass
+
+    async def _delete_retired_collection(self, collection: str) -> None:
+        try:
+            await self._get_store().delete_collection(collection)
+        except Exception as exc:
+            logger.warning("Deferred collection cleanup failed", collection=collection, error_type=type(exc).__name__)
+
+    def _retire_collection(self, collection: str) -> None:
+        self._retired_collections.add(collection)
+
+    def _chunking_config_version(self) -> str:
+        from app.rag.chunker import chunking_configuration_version
+        return chunking_configuration_version(
+            getattr(self.settings, "rag_chunk_size", 450),
+            getattr(self.settings, "rag_chunk_overlap", 60),
+        )
+
     async def _lexical_index(self, version: str) -> BM25Index:
+        chunk_cfg_ver = self._chunking_config_version()
+        lexical_key = f"{version}:{chunk_cfg_ver}"
         async with self._lexical_lock:
-            if self._lexical is None or self._lexical_version != version:
+            if self._lexical is None or self._lexical_version != lexical_key:
                 def build():
                     rows = []
                     for doc in load_corpus(self.kb_dir):
@@ -130,7 +175,7 @@ class RAGService:
                             rows.append((chunk["id"], chunk["text"], {**chunk["metadata"], "collection": doc.collection}))
                     return BM25Index(rows)
                 self._lexical = await asyncio.to_thread(build)
-                self._lexical_version = version
+                self._lexical_version = lexical_key
             return self._lexical
 
     # ----------------------------------------------------------------- retrieval
@@ -159,13 +204,25 @@ class RAGService:
                                     duration_ms=(perf_counter() - started) * 1000)
         collections = [CATEGORY_COLLECTIONS[c] for c in (categories or []) if c in CATEGORY_COLLECTIONS] \
             or list(PUBLIC_COLLECTIONS)
+        manifest = KnowledgeManifest.load(self.settings.vector_dir)
+        active_col_map = dict(manifest.active_collections or {c: c for c in PUBLIC_COLLECTIONS})
+        physical_collections = [active_col_map.get(c, c) for c in collections]
+        chunk_cfg_ver = self._chunking_config_version()
+        embedder = self._get_embedder()
+        emb_cfg_ver = embedder.configuration_version if embedder is not None else "none"
         key = None
         cache_enabled = use_cache and getattr(self.settings, "rag_cache_enabled", True)
         if cache_enabled:
-            key = retrieval_cache_key(query=query, purpose=purpose, filters={"collections": collections},
-                                      knowledge_version=version, embedding_model=self.embedding_model, top_k=k,
-                                      user_scope=user_id if private else None,
-                                      specification_scope=f"{spec_id}:{spec_hash}" if private else None)
+            key = retrieval_cache_key(
+                query=query, purpose=purpose, filters={"collections": collections},
+                knowledge_version=version, embedding_model=self.embedding_model, top_k=k,
+                chunking_configuration_version=chunk_cfg_ver,
+                embedding_configuration_version=emb_cfg_ver,
+                vector_index_version=manifest.vector_index_version,
+                active_revision=manifest.active_revision,
+                user_scope=user_id if private else None,
+                specification_scope=f"{spec_id}:{spec_hash}" if private else None,
+            )
             cached = self.cache.get(key)
             if cached is not None:
                 self.operations["cache_hits"] += 1
@@ -173,26 +230,49 @@ class RAGService:
                 cached.duration_ms = (perf_counter() - started) * 1000
                 return cached
 
-        outcome = await self._search(query, purpose=purpose, k=k, collections=collections, version=version,
-                                     private_scope=(user_id, spec_id, spec_hash) if private else None)
+        self._acquire_reader(physical_collections)
+        try:
+            outcome = await self._search(
+                query, purpose=purpose, k=k, collections=collections, version=version,
+                private_scope=(user_id, spec_id, spec_hash) if private else None,
+                manifest=manifest, physical_map=active_col_map,
+            )
+        finally:
+            self._release_reader(physical_collections)
         outcome.duration_ms = (perf_counter() - started) * 1000
         outcome.cache_hit = False if cache_enabled else None
         # A transient vector failure must not pin lexical fallback in the cache
         # after vector service recovers.
         transient_fallback = (outcome.method == "lexical" and self.embedding_model != "none")
         if key and not transient_fallback and outcome.status in {"retrieved", "no_relevant_context"}:
-            self.cache.put(key, outcome, version=version)
+            self.cache.put(key, outcome, version=f"{version}:{manifest.active_revision}")
         return outcome
 
-    async def _search(self, query, *, purpose, k, collections, version, private_scope) -> RetrievalOutcome:
+    async def _search(self, query, *, purpose, k, collections, version, private_scope,
+                      manifest=None, physical_map=None) -> RetrievalOutcome:
         warnings: list[str] = []
         queried = list(collections)
         vector_hits: dict[str, RetrievedChunk] = {}
         vector_ok = False
         embedder = self._get_embedder()
+        chunk_cfg_ver = self._chunking_config_version()
+        if manifest is None:
+            manifest = KnowledgeManifest.load(self.settings.vector_dir)
+        if physical_map is None:
+            physical_map = dict(manifest.active_collections or {c: c for c in PUBLIC_COLLECTIONS})
+
+        # Do not query incompatible old vectors using a newly configured embedding/chunking config.
+        manifest_incompatible = bool(
+            embedder is not None and manifest.documents and (
+                (manifest.embedding_model and manifest.embedding_model != embedder.model_name)
+                or (manifest.chunking_configuration_version and manifest.chunking_configuration_version != chunk_cfg_ver)
+            )
+        )
         if embedder is None:
             if self.embedding_model != "none":
                 warnings.append(f"vector_unavailable:{self._embedder_error or 'not_configured'}")
+        elif manifest_incompatible:
+            warnings.append("vector_index_incompatible_with_config")
         else:
             try:
                 first = self.embedding_initialization_ms is None
@@ -201,19 +281,34 @@ class RAGService:
                 if first:
                     self.embedding_initialization_ms = (perf_counter() - embed_started) * 1000
                 store = self._get_store()
-                targets = [(collection, None) for collection in collections]
+                targets = [(collection, physical_map.get(collection, collection), None) for collection in collections]
                 if private_scope:
                     user_id, spec_id, spec_hash = private_scope
-                    targets.append((SPEC_COLLECTION, {"user_id": user_id, "spec_id": spec_id, "spec_hash": spec_hash}))
-                    queried.append(SPEC_COLLECTION)
+                    active_rev = self._spec_active_revisions.get((user_id, spec_id))
+                    if (
+                        active_rev
+                        and active_rev.get("spec_hash") == spec_hash
+                        and active_rev.get("chunking_configuration_version") == chunk_cfg_ver
+                        and active_rev.get("embedding_configuration_version") == embedder.configuration_version
+                    ):
+                        targets.append((SPEC_COLLECTION, SPEC_COLLECTION, {
+                            "user_id": user_id,
+                            "spec_id": spec_id,
+                            "spec_hash": spec_hash,
+                            "revision_id": active_rev["revision_id"],
+                        }))
+                        queried.append(SPEC_COLLECTION)
+                    else:
+                        warnings.append("private_spec_index_unavailable_fallback_to_contract")
                 failures = 0
-                for collection, filters in targets:
+                for logical_col, physical_col, filters in targets:
                     try:
-                        for chunk in await store.query(collection, query_embedding, k=k * 3, filters=filters):
+                        for chunk in await store.query(physical_col, query_embedding, k=k * 3, filters=filters):
+                            chunk.collection = logical_col
                             vector_hits[chunk.id] = chunk
                     except Exception as exc:
                         failures += 1
-                        warnings.append(f"collection_failed:{collection}:{type(exc).__name__}")
+                        warnings.append(f"collection_failed:{logical_col}:{type(exc).__name__}")
                 vector_ok = failures < len(targets)
                 if vector_ok:
                     self.operations["vector"] += 1
@@ -299,9 +394,10 @@ class RAGService:
 
     # ----------------------------------------------------------------- operations
     async def index_specification(self, *, user_id: str, spec_id: str, spec_hash: str, parsed_spec: dict) -> dict:
-        """Index one owner's specification into the private collection (opt-in)."""
+        """Index one owner's specification using revision isolation (embed before cleanup)."""
         if not (self.enabled and getattr(self.settings, "rag_spec_context_enabled", False)):
             return {"status": "disabled"}
+        from uuid import uuid4
         from app.rag.chunker import chunk_spec
         scope = (user_id, spec_id, spec_hash)
         chunks = await asyncio.to_thread(chunk_spec, parsed_spec, spec_id, user_id=user_id, spec_hash=spec_hash)
@@ -310,17 +406,45 @@ class RAGService:
         embedder = self._get_embedder()
         if embedder is None:
             return {"status": "indexed", "method": "lexical", "chunks": len(chunks)}
+        revision_id = uuid4().hex[:12]
+        chunk_cfg_ver = self._chunking_config_version()
+        prior_rev = self._spec_active_revisions.get((user_id, spec_id))
         try:
             store = self._get_store()
-            await store.delete_by_filter(SPEC_COLLECTION, {"user_id": user_id, "spec_id": spec_id})
             embeddings = await embedder.embed([chunk["text"] for chunk in chunks]) if chunks else []
-            await store.upsert(SPEC_COLLECTION, ids=[c["id"] for c in chunks], texts=[c["text"] for c in chunks],
-                               embeddings=embeddings, metadatas=[c["metadata"] for c in chunks])
+            emb_cfg_ver = embedder.configuration_version
+            rev_ids = [f"{c['id']}:{revision_id}" for c in chunks]
+            rev_metas = [{**c["metadata"], "revision_id": revision_id,
+                          "chunking_configuration_version": chunk_cfg_ver,
+                          "embedding_configuration_version": emb_cfg_ver} for c in chunks]
+            if chunks:
+                await store.upsert(SPEC_COLLECTION, ids=rev_ids, texts=[c["text"] for c in chunks],
+                                   embeddings=embeddings, metadatas=rev_metas)
+                actual = await store.count(SPEC_COLLECTION, filters={"user_id": user_id, "spec_id": spec_id, "revision_id": revision_id})
+                if actual != len(chunks):
+                    raise RuntimeError("Private spec revision chunk count mismatch")
+            self._spec_active_revisions[(user_id, spec_id)] = {
+                "user_id": user_id,
+                "spec_id": spec_id,
+                "spec_hash": spec_hash,
+                "revision_id": revision_id,
+                "chunking_configuration_version": chunk_cfg_ver,
+                "embedding_configuration_version": emb_cfg_ver,
+                "chunks": len(chunks),
+            }
             self._spec_vector_indexed.add(scope)
+            # Clean up prior revision only after activating the new revision.
+            if prior_rev and prior_rev.get("revision_id") != revision_id:
+                try:
+                    await store.delete_by_filter(SPEC_COLLECTION, {
+                        "user_id": user_id, "spec_id": spec_id, "revision_id": prior_rev["revision_id"],
+                    })
+                except Exception as exc:
+                    logger.warning("Prior private spec revision cleanup deferred", error_type=type(exc).__name__)
         except Exception as exc:
             logger.warning("Private specification vectors unavailable; lexical index only", error_type=type(exc).__name__)
             return {"status": "indexed", "method": "lexical", "chunks": len(chunks), "warning": type(exc).__name__}
-        return {"status": "indexed", "method": "hybrid", "chunks": len(chunks)}
+        return {"status": "indexed", "method": "hybrid", "chunks": len(chunks), "revision_id": revision_id}
 
     async def ensure_specification_indexed(self, *, user_id: str, spec_id: str, spec_hash: str, parsed_spec: dict) -> dict:
         """Idempotent per process: index a specification version once when spec context is enabled."""
@@ -334,12 +458,16 @@ class RAGService:
         from app.rag.ingest_kb import ingest_kb
         if self._embedder is None and self._embedder_error:
             self._embedder, self._embedder_error = _UNSET, None
-        report = await ingest_kb(self.settings.vector_dir, store=self._get_store(),
-                                 embedder=self._get_embedder(), settings=self.settings, kb_dir=self.kb_dir, rebuild=rebuild,
-                                 progress=lambda **state: self.indexing.update(state))
+        report = await ingest_kb(
+            self.settings.vector_dir, store=self._get_store(),
+            embedder=self._get_embedder(), settings=self.settings, kb_dir=self.kb_dir, rebuild=rebuild,
+            progress=lambda **state: self.indexing.update(state),
+            active_readers=self._active_readers,
+            retire_callback=self._retire_collection,
+        )
         if report.status in {"completed", "completed_with_errors", "unavailable", "disabled"}:
             self._version = None
-            version = await self.knowledge_version()
+            await self.knowledge_version()
             # The corpus version can be unchanged while vector availability changes.
             self.cache.invalidate()
             self._lexical = None
@@ -370,50 +498,190 @@ class RAGService:
         finally:
             self.indexing["completed_at"] = datetime.now(UTC).isoformat()
 
-    async def status(self) -> dict:
+    async def status(self, *, user_id: str | None = None) -> dict:
         manifest = KnowledgeManifest.load(self.settings.vector_dir)
         version = None
+        content_ver = None
+        chunk_cfg_ver = self._chunking_config_version()
         try:
+            documents = await asyncio.to_thread(load_corpus, self.kb_dir)
             version = await self.knowledge_version()
+            from app.rag.manifest import corpus_content_version, compute_vector_index_version
+            content_ver = corpus_content_version(documents)
         except Exception as exc:
+            documents = []
             logger.warning("Knowledge corpus unavailable", error_type=type(exc).__name__)
         counts: dict[str, int | None] = {}
         diagnostics: dict[str, str] = {}
         corpus = {"documents": None, "chunks": None, "collections": {}}
+        lexical_available = False
         try:
-            documents = await asyncio.to_thread(load_corpus, self.kb_dir)
             index = await self._lexical_index(version) if version else None
+            lexical_available = index is not None
             corpus = {"documents": len(documents), "chunks": len(index.texts) if index else 0,
                       "collections": {collection: sum(1 for doc in documents if doc.collection == collection)
                                       for collection in PUBLIC_COLLECTIONS}}
         except Exception as exc:
             diagnostics["corpus"] = type(exc).__name__
-        dependencies = {}
+
+        dependencies: dict[str, bool] = {}
+        dep_import_status: dict[str, str] = {}
         embedder = self._get_embedder()
-        if embedder is not None:
+        provider = getattr(self.settings, "embedding_provider", "none")
+        configured_mode = "disabled" if not self.enabled else ("lexical_only" if provider == "none" else "hybrid")
+
+        if provider != "none":
             from app.rag.embeddings import SentenceTransformerEmbedder
             from app.rag.store import ChromaStore
-            if isinstance(embedder, SentenceTransformerEmbedder):
-                dependencies["sentence_transformers"] = _module_present("sentence_transformers")
+            if embedder is None or isinstance(embedder, SentenceTransformerEmbedder):
+                present = _module_present("sentence_transformers")
+                dependencies["sentence_transformers"] = present
+                dep_import_status["sentence_transformers"] = _module_import_status("sentence_transformers") if present else "not_installed"
             if isinstance(self._get_store(), ChromaStore):
-                dependencies["chromadb"] = _module_present("chromadb")
+                present = _module_present("chromadb")
+                dependencies["chromadb"] = present
+                dep_import_status["chromadb"] = _module_import_status("chromadb") if present else "not_installed"
         missing = [name for name, available in dependencies.items() if not available]
-        if embedder is not None and "chromadb" not in missing:
+        import_failed = [name for name, st in dep_import_status.items() if st == "import_failed"]
+
+        # Model lifecycle (never triggers model download/initialization on status check).
+        if not self.enabled or provider == "none":
+            model_lifecycle = "disabled_by_configuration"
+        elif self._embedder_error:
+            model_lifecycle = "initialization_failed"
+        elif embedder is not None:
+            lc = getattr(embedder, "lifecycle", "initialized")
+            model_lifecycle = "not_initialized" if lc == "not_initialized" else (
+                "initializing" if lc == "initializing" else
+                "initialization_failed" if lc == "initialization_failed" else "initialized"
+            )
+        else:
+            model_lifecycle = "initialization_failed"
+
+        active_col_map = dict(manifest.active_collections or {c: c for c in PUBLIC_COLLECTIONS})
+        vector_store_avail = "disabled"
+        existing_cols: set[str] = set()
+        if self.enabled and provider != "none" and not missing and not import_failed:
             store = self._get_store()
-            for collection in (*PUBLIC_COLLECTIONS, SPEC_COLLECTION):
-                try:
-                    counts[collection] = await store.count(collection)
-                except Exception as exc:
-                    counts[collection] = None
-                    diagnostics[collection] = type(exc).__name__
+            try:
+                existing_cols = set(await store.list_collections())
+                vector_store_avail = "available"
+            except Exception as exc:
+                vector_store_avail = "unavailable"
+                diagnostics["vector_store"] = type(exc).__name__
+
+            if vector_store_avail == "available":
+                for collection in PUBLIC_COLLECTIONS:
+                    physical = active_col_map.get(collection, collection)
+                    if physical not in existing_cols:
+                        counts[collection] = 0
+                        continue
+                    try:
+                        counts[collection] = await store.count(physical)
+                    except Exception as exc:
+                        counts[collection] = None
+                        diagnostics[collection] = type(exc).__name__
+                # Owner-scoped private specification count only (never global).
+                if user_id:
+                    user_revs = [rev for (uid, _sid), rev in self._spec_active_revisions.items() if uid == str(user_id)]
+                    if user_revs and SPEC_COLLECTION in existing_cols:
+                        try:
+                            total_user_chunks = 0
+                            for rev in user_revs:
+                                total_user_chunks += await store.count(SPEC_COLLECTION, filters={
+                                    "user_id": str(user_id), "spec_id": rev["spec_id"], "revision_id": rev["revision_id"],
+                                })
+                            counts[SPEC_COLLECTION] = total_user_chunks
+                        except Exception as exc:
+                            counts[SPEC_COLLECTION] = None
+                            diagnostics[SPEC_COLLECTION] = type(exc).__name__
+                    else:
+                        counts[SPEC_COLLECTION] = 0 if SPEC_COLLECTION in existing_cols else None
+                else:
+                    counts[SPEC_COLLECTION] = None
+            else:
+                counts = {collection: None for collection in (*PUBLIC_COLLECTIONS, SPEC_COLLECTION)}
         elif embedder is not None:
             counts = {collection: None for collection in (*PUBLIC_COLLECTIONS, SPEC_COLLECTION)}
+
+        emb_cfg_ver = embedder.configuration_version if embedder is not None else "none"
+        expected_vidx_ver = (
+            compute_vector_index_version(content_ver, chunk_cfg_ver, emb_cfg_ver)
+            if content_ver and embedder is not None else None
+        )
+        all_active_exist = all(active_col_map.get(c, c) in existing_cols for c in PUBLIC_COLLECTIONS)
         indexed_version = manifest.knowledge_version
+        index_current = bool(
+            version
+            and manifest.documents
+            and all_active_exist
+            and manifest.corpus_content_version == content_ver
+            and manifest.chunking_configuration_version == chunk_cfg_ver
+            and manifest.embedding_configuration_version == emb_cfg_ver
+            and manifest.vector_index_version == expected_vidx_ver
+        )
+        vector_freshness = "not_built" if not manifest.documents else ("current" if index_current else "stale")
+
+        if not self.enabled or provider == "none":
+            readiness = "disabled_by_configuration"
+        elif missing:
+            readiness = "dependency_not_installed"
+        elif import_failed:
+            readiness = "dependency_import_failed"
+        elif model_lifecycle == "initializing":
+            readiness = "model_initializing"
+        elif model_lifecycle == "initialization_failed":
+            readiness = "model_initialization_failed"
+        elif vector_store_avail == "unavailable":
+            readiness = "vector_store_unavailable"
+        elif model_lifecycle == "not_initialized":
+            readiness = "model_not_initialized"
+        elif vector_freshness == "not_built":
+            readiness = "index_not_built"
+        elif vector_freshness == "stale":
+            readiness = "index_stale"
+        else:
+            readiness = "retrieval_operational"
+
+        warnings: list[str] = []
+        if missing:
+            warnings.append(f"Missing optional dependencies: {', '.join(missing)}. Run: python -m pip install -e '.[rag]'")
+        if import_failed:
+            warnings.append(f"Dependency import failed: {', '.join(import_failed)}.")
+        if model_lifecycle == "not_initialized":
+            warnings.append("Embedding model is not initialized yet; run Reindex KB to initialize.")
+        if vector_freshness == "not_built":
+            warnings.append("Vector index has not been built yet.")
+        elif vector_freshness == "stale":
+            warnings.append("Vector index is stale relative to current corpus or configuration; reindex recommended.")
+
+        effective_mode = (
+            "disabled" if not self.enabled else
+            "hybrid" if (readiness == "retrieval_operational" and lexical_available) else
+            "vector_only" if (readiness == "retrieval_operational" and not lexical_available) else
+            "lexical_only" if (lexical_available and getattr(self.settings, "rag_lexical_fallback_enabled", True)) else
+            "unavailable"
+        )
+
         return {
-            "rag_enabled": self.enabled, "embedding_provider": getattr(self.settings, "embedding_provider", None),
+            "rag_enabled": self.enabled, "embedding_provider": provider,
             "embedding_model": self.embedding_model, "knowledge_version": version,
+            "corpus_content_version": content_ver,
+            "chunking_configuration_version": chunk_cfg_ver,
+            "embedding_configuration_version": emb_cfg_ver,
+            "vector_index_version": expected_vidx_ver,
             "indexed_knowledge_version": indexed_version,
-            "index_current": bool(version and indexed_version == version),
+            "index_current": index_current,
+            "configured_retrieval_mode": configured_mode,
+            "effective_retrieval_mode": effective_mode,
+            "dependency_availability": dependencies,
+            "dependency_import_status": dep_import_status,
+            "embedding_model_lifecycle": model_lifecycle,
+            "vector_store_availability": vector_store_avail,
+            "vector_index_freshness": vector_freshness,
+            "lexical_index_availability": "available" if lexical_available else "unavailable",
+            "overall_retrieval_readiness": readiness,
+            "actionable_warnings": warnings,
             "lexical_fallback_enabled": getattr(self.settings, "rag_lexical_fallback_enabled", True),
             "spec_context_enabled": getattr(self.settings, "rag_spec_context_enabled", False),
             "collections": counts, "collection_errors": diagnostics, "manifest": manifest.summary(),
@@ -421,13 +689,14 @@ class RAGService:
             "embedding_initialization_ms": self.embedding_initialization_ms,
             "corpus": corpus, "indexing": dict(self.indexing),
             "vector_state": ("disabled" if self.embedding_model == "none" else
-                             "unavailable" if self._embedder_error or missing else
+                             "unavailable" if self._embedder_error or missing or import_failed or vector_store_avail == "unavailable" else
                              "failed" if diagnostics else "configured"),
-            "embedding_error": self._embedder_error,
+            "embedding_error": self._embedder_error or getattr(embedder, "last_error", None),
             "dependency_preflight": {"discoverable": dependencies, "missing": missing,
+                "import_status": dep_import_status,
                 "message": ("Install optional vector dependencies from backend: python -m pip install -e '.[rag]'"
                             if missing else None),
-                "scope": "Package discovery only; model loading and vector operations are not tested."},
+                "scope": "Package discovery and importability only; model loading is not triggered automatically."},
         }
 
 
@@ -436,6 +705,16 @@ def _module_present(name: str) -> bool:
         return importlib.util.find_spec(name) is not None
     except (ImportError, ValueError):
         return False
+
+
+def _module_import_status(name: str) -> str:
+    if name in sys.modules:
+        return "installed"
+    try:
+        importlib.import_module(name)
+        return "installed"
+    except Exception:
+        return "import_failed"
 
 
 def _select(candidates: list[RetrievedChunk], k: int) -> list[RetrievedChunk]:

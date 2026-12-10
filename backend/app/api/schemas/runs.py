@@ -105,6 +105,7 @@ class RunResponse(BaseModel):
     analysis_completed: int = 0
     analysis_error_count: int = 0
     analysis_error: str | None = None
+    analysis_revision: str | None = None
     analysis_started_at: datetime | None = None
     analysis_completed_at: datetime | None = None
 
@@ -127,6 +128,8 @@ class FindingAnalysis(BaseModel):
     supporting_evidence_ids: list[str] = Field(default_factory=list)
     remediation: str | None = None
     ai_explanation: dict | None = None
+    ai_explanation_status: str | None = None
+    ai_explanation_error: str | None = None
     knowledge_references: list[dict] = Field(default_factory=list)
 
 
@@ -140,6 +143,11 @@ class AssertionSummary(BaseModel):
 
 class ResultAnalysis(BaseModel):
     status: str
+    deterministic_assessment_status: str = "completed"
+    result_ai_analysis_status: str = "not_required"
+    related_finding_analysis_status: str = "none"
+    run_analysis_status: str | None = None
+    analysis_revision: str | None = None
     deterministic_summary: str
     interpretation: str | None = None
     assertion_summary: AssertionSummary

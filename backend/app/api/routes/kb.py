@@ -18,15 +18,16 @@ def _service():
 
 
 @router.get("/status")
-async def kb_status(_user_id: CurrentUserId):
+async def kb_status(user_id: CurrentUserId):
     """Index, manifest, cache and collection diagnostics (failures are reported, not zeroed)."""
-    status = await _service().status()
+    status = await _service().status(user_id=str(user_id))
     counts = status["collections"]
     # Compatibility fields for older clients; ``None`` means the count is unknown.
+    public_counts = [counts.get("owasp_kb"), counts.get("http_kb")]
     status.update(owasp_count=counts.get("owasp_kb"), http_kb_count=counts.get("http_kb"),
                   spec_chunks_count=counts.get("spec_chunks"),
-                  total=(sum(v for v in counts.values() if isinstance(v, int)) if counts and
-                         all(isinstance(v, int) for v in counts.values()) else None))
+                  total=(sum(v for v in [*public_counts, counts.get("spec_chunks")] if isinstance(v, int))
+                         if counts and all(isinstance(v, int) for v in public_counts) else None))
     return status
 
 

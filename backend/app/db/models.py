@@ -407,6 +407,8 @@ class TestRunInDB(TestRunBase):
     started_at: datetime | None = None
     completed_at: datetime | None = None
     analysis_status: str | None = None
+    analysis_revision: str | None = None
+    analysis_job_id: str | None = None
     analysis_total: int = 0
     analysis_completed: int = 0
     analysis_error_count: int = 0

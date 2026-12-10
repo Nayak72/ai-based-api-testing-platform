@@ -27,6 +27,9 @@ SUPPORTED_EMBEDDING_PROVIDERS = ("sentence_transformers", "none")
 
 class Embedder(ABC):
     model_name: str = ""
+    dimensions: int | None = None
+    lifecycle: str = "initialized"
+    last_error: str | None = None
 
     @abstractmethod
     async def embed(self, texts: list[str]) -> list[list[float]]: ...
@@ -37,7 +40,8 @@ class Embedder(ABC):
 
     @property
     def configuration_version(self) -> str:
-        return f"{type(self).__name__}:{self.model_name}:l2norm:cosine:v1"
+        dim_part = f":dim={self.dimensions}" if getattr(self, "dimensions", None) else ""
+        return f"{type(self).__name__}:{self.model_name}{dim_part}:l2norm:cosine:v1"
 
 
 def normalize(vector: list[float]) -> list[float]:
@@ -73,16 +77,33 @@ class SentenceTransformerEmbedder(Embedder):
         self.model_name = model
         self._model = None
         self._encode_lock = Lock()
+        self.lifecycle = "not_initialized"
+        self.dimensions: int | None = None
+        self.last_error: str | None = None
 
     def _load(self) -> None:
         if self._model is None:
+            self.lifecycle = "initializing"
+            self.last_error = None
             try:
                 from sentence_transformers import SentenceTransformer
 
                 self._model = SentenceTransformer(self.model_name)
+                dim_fn = getattr(self._model, "get_sentence_embedding_dimension", None)
+                if callable(dim_fn):
+                    dim_val = dim_fn()
+                    if isinstance(dim_val, int) and dim_val > 0:
+                        self.dimensions = dim_val
+                self.lifecycle = "initialized"
                 logger.info("SentenceTransformer loaded", model=self.model_name)
             except ImportError as exc:
+                self.lifecycle = "initialization_failed"
+                self.last_error = "ImportError"
                 raise ImportError("Local RAG dependencies are unavailable. From backend, run: python -m pip install -e '.[rag]'") from exc
+            except Exception as exc:
+                self.lifecycle = "initialization_failed"
+                self.last_error = type(exc).__name__
+                raise
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         def encode():

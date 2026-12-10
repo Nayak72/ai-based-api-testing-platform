@@ -25,8 +25,10 @@ async def test_persistent_chroma_index_and_retrieval(tmp_path):
     assert result.status == "completed" and result.indexed > 0 and result.chunks_written > 0
     # Reopen the same on-disk store to verify persistence independently of the
     # client that performed indexing.
+    from app.rag.manifest import KnowledgeManifest
     store = ChromaStore(settings.vector_dir)
-    assert await store.count("owasp_kb") > 0
+    owasp_col = KnowledgeManifest.load(settings.vector_dir).active_collections["owasp_kb"]
+    assert await store.count(owasp_col) > 0
     service = RAGService(settings, store=store, embedder=embedder)
     outcome = await service.retrieve("broken object level authorization user object", purpose="search")
     assert outcome.status == "retrieved" and outcome.method == "hybrid"

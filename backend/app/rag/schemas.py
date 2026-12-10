@@ -88,6 +88,13 @@ class IngestReport:
     chunks_deleted: int = 0
     rebuilt_collections: list[str] = field(default_factory=list)
     knowledge_version: str | None = None
+    corpus_content_version: str | None = None
+    chunking_configuration_version: str | None = None
+    embedding_configuration_version: str | None = None
+    vector_index_version: str | None = None
+    active_revision: int | None = None
+    chunks_reused: int = 0
+    no_op: bool = False
     embedding_model: str | None = None
     duration_ms: float = 0.0
     errors: list[str] = field(default_factory=list)

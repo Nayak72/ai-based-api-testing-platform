@@ -13,6 +13,10 @@ export function useRun(runId: string) {
     queryKey: ['run', runId],
     queryFn: () => runsApi.get(runId),
     enabled: !!runId,
+    refetchInterval: (query) => {
+      const st = query.state.data?.data.analysis_status
+      return st === 'pending' || st === 'running' ? 1800 : false
+    },
   })
 }
 
@@ -29,7 +33,11 @@ export function useRunResult(runId: string, resultId: string) {
     queryKey: ['run-result', runId, resultId],
     queryFn: () => runsApi.result(runId, resultId),
     enabled: !!runId && !!resultId,
-    refetchInterval: (query) => query.state.data?.data.analysis?.status === 'running' ? 1800 : false,
+    refetchInterval: (query) => {
+      const analysis = query.state.data?.data.analysis
+      const runSt = analysis?.run_analysis_status ?? analysis?.status
+      return runSt === 'pending' || runSt === 'running' ? 1800 : false
+    },
   })
 }
 
@@ -71,7 +79,11 @@ export function useAnalyzeRun() {
   return useMutation({
     mutationFn: (runId: string) => runsApi.analyze(runId),
     onSuccess: (_, runId) => {
+      queryClient.invalidateQueries({ queryKey: ['run', runId] })
       queryClient.invalidateQueries({ queryKey: ['run-results', runId] })
+      queryClient.invalidateQueries({ queryKey: ['run-result', runId] })
+      queryClient.invalidateQueries({ queryKey: ['report-by-run', runId] })
+      queryClient.invalidateQueries({ queryKey: ['reports'] })
     },
   })
 }

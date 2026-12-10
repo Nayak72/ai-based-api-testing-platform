@@ -152,14 +152,17 @@ export function KnowledgeBase() {
       </div>
 
       {status && (
-        <Card className="p-4 text-sm space-y-1">
-          <p>Retrieval {status.rag_enabled ? 'enabled' : 'disabled'} · embeddings {status.embedding_provider === 'none' ? 'off (lexical only)' : status.embedding_model || 'unknown'} · lexical fallback {status.lexical_fallback_enabled ? 'on' : 'off'}</p>
-          <p>Corpus: {status.corpus?.documents ?? 'unknown'} documents · {status.corpus?.chunks ?? 'unknown'} chunks · vector retrieval: {status.vector_state || 'unknown'}</p>
+        <Card className="p-4 text-sm space-y-1.5">
+          <p>Retrieval {status.rag_enabled ? 'enabled' : 'disabled'} · configured mode: {status.configured_retrieval_mode || 'unknown'} · effective mode: {status.effective_retrieval_mode || 'unknown'} · embeddings {status.embedding_provider === 'none' ? 'off (lexical only)' : status.embedding_model || 'unknown'} · lexical fallback {status.lexical_fallback_enabled ? 'on' : 'off'}</p>
+          <p>Readiness: <span className="font-medium">{(status.overall_retrieval_readiness || status.vector_state || 'unknown').replace(/_/g, ' ')}</span> · model lifecycle: {(status.embedding_model_lifecycle || 'unknown').replace(/_/g, ' ')} · vector store: {status.vector_store_availability || 'unknown'} · index freshness: {status.vector_index_freshness || 'unknown'} · lexical index: {status.lexical_index_availability || 'unknown'}</p>
+          <p>Corpus: {status.corpus?.documents ?? 'unknown'} documents · {status.corpus?.chunks ?? 'unknown'} chunks</p>
+          <p className="break-all text-xs text-zinc-500">Corpus version: {status.corpus_content_version || 'unknown'} · Chunking: {status.chunking_configuration_version || 'unknown'} · Embedding config: {status.embedding_configuration_version || 'unknown'} · Vector index: {status.vector_index_version || 'unknown'}</p>
           <p className="break-all">Knowledge version {status.knowledge_version || 'unknown'} · {status.vector_state === 'disabled' ? 'vector indexing disabled' : status.index_current ? 'vector index current' : `vector index not current (indexed ${status.indexed_knowledge_version || 'never'})`}</p>
           {status.indexing && <p role="status">Indexing: {status.indexing.status.replace(/_/g, ' ')}{status.indexing.total_documents != null ? ` · ${status.indexing.processed_documents || 0}/${status.indexing.total_documents} documents processed · ${status.indexing.failed_documents || 0} failed` : ''}{status.indexing.current_document ? ` · processing ${status.indexing.current_document}` : ''}{status.indexing.error ? ` · ${status.indexing.error}` : ''}</p>}
           {status.embedding_error && <p role="alert" className="text-red-700">Embedding: {status.embedding_error}</p>}
           {status.manifest && <p>Manifest: {status.manifest.documents} documents · {status.manifest.chunks} chunks{status.manifest.updated_at ? ` · updated ${status.manifest.updated_at}` : ''}</p>}
           {status.cache && <p>Retrieval cache: {status.cache.entries} entries · {status.cache.hits} hits / {status.cache.misses} misses</p>}
+          {!!status.actionable_warnings?.length && <ul className="list-disc pl-5 text-xs text-amber-700" role="alert">{status.actionable_warnings.map((w, idx) => <li key={idx}>{w}</li>)}</ul>}
           {!!status.dependency_preflight?.missing.length && <p className="text-amber-700" role="alert">Vector dependencies unavailable: {status.dependency_preflight.missing.join(', ')}. {status.dependency_preflight.message} Lexical retrieval {status.lexical_fallback_enabled ? 'remains available when enabled' : 'is disabled'}.</p>}
           {status.collection_errors && Object.keys(status.collection_errors).length > 0 && <p className="text-red-700">Collection errors: {Object.entries(status.collection_errors).map(([name, error]) => `${name}: ${error}`).join(', ')}</p>}
         </Card>

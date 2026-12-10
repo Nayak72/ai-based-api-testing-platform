@@ -14,9 +14,20 @@ class ReportGenerateResponse(BaseModel):
     format: str
 
 
+class FormatAvailability(BaseModel):
+    available: bool
+    status: str
+    reason: str | None = None
+
+
 class ReportResponse(BaseModel):
     version: str | None = None
     report_data_hash: str | None = None
+    fixture_privacy_version: int | None = None
+    privacy_compatible: bool = False
+    regeneration_eligible: bool = False
+    regeneration_reason: str | None = None
+    format_availability: dict[str, FormatAvailability] = Field(default_factory=dict)
     formats_available: list[str] = Field(default_factory=list)
     generation_errors: dict[str, str] = Field(default_factory=dict)
     generation_status: str | None = None

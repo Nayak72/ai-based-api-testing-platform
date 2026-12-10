@@ -70,7 +70,19 @@ class VectorStore(ABC):
     async def delete_by_filter(self, collection: str, filters: dict) -> None: ...
 
     @abstractmethod
-    async def count(self, collection: str) -> int: ...
+    async def count(self, collection: str, filters: dict | None = None) -> int: ...
+
+    async def list_collections(self) -> list[str]:
+        return []
+
+    async def collection_exists(self, collection: str) -> bool:
+        return collection in await self.list_collections()
+
+    async def delete_collection(self, collection: str) -> None:
+        raise NotImplementedError
+
+    async def get_records(self, collection: str, ids: list[str]) -> list[tuple[str, str, list[float], dict]]:
+        raise NotImplementedError
 
     async def delete_ids(self, collection: str, ids: list[str]) -> None:
         raise NotImplementedError
@@ -149,9 +161,41 @@ class ChromaStore(VectorStore):
         result = await self._run(lambda: self._col(collection).get(ids=list(ids), include=[]))
         return set(result.get("ids") or [])
 
-    async def count(self, collection) -> int:
+    async def count(self, collection, filters=None) -> int:
         """Raise on failure: a broken collection is not an empty collection."""
-        return await self._run(lambda: self._col(collection).count())
+        if not filters:
+            return await self._run(lambda: self._col(collection).count())
+        where = where_clause(filters)
+        result = await self._run(lambda: self._col(collection).get(where=where, include=[]))
+        return len(result.get("ids") or [])
+
+    async def list_collections(self) -> list[str]:
+        return await self._run(lambda: [getattr(item, "name", item) for item in self._client_instance().list_collections()])
+
+    async def delete_collection(self, collection: str) -> None:
+        def run():
+            try:
+                self._client_instance().delete_collection(collection)
+            except Exception:
+                pass
+        await self._run(run)
+
+    async def get_records(self, collection: str, ids: list[str]) -> list[tuple[str, str, list[float], dict]]:
+        if not ids:
+            return []
+        result = await self._run(
+            lambda: self._col(collection).get(ids=list(ids), include=["documents", "embeddings", "metadatas"])
+        )
+        out: list[tuple[str, str, list[float], dict]] = []
+        r_ids = result.get("ids") or []
+        r_docs = result.get("documents") or []
+        r_embs = result.get("embeddings") or []
+        r_metas = result.get("metadatas") or []
+        for idx, item_id in enumerate(r_ids):
+            emb = r_embs[idx]
+            emb_list = emb.tolist() if hasattr(emb, "tolist") else list(emb)
+            out.append((item_id, r_docs[idx], [float(x) for x in emb_list], dict(r_metas[idx] or {})))
+        return out
 
     async def reset_collection(self, collection) -> None:
         def run():
@@ -185,7 +229,7 @@ class InMemoryVectorStore(VectorStore):
         self.upserted_ids: list[str] = []
 
     def _check(self, collection: str) -> dict:
-        if collection in self.fail:
+        if collection in self.fail or any(collection.startswith(f"{failed}_r") for failed in self.fail):
             raise RuntimeError(f"collection {collection} is unavailable")
         self.spaces.setdefault(collection, DISTANCE_SPACE)
         return self.collections.setdefault(collection, {})
@@ -217,8 +261,28 @@ class InMemoryVectorStore(VectorStore):
     async def existing_ids(self, collection, ids) -> set[str]:
         return set(ids) & set(self._check(collection))
 
-    async def count(self, collection) -> int:
-        return len(self._check(collection))
+    async def count(self, collection, filters=None) -> int:
+        col = self._check(collection)
+        if not filters:
+            return len(col)
+        where = where_clause(filters)
+        return sum(1 for _, _, meta in col.values() if _matches(meta, where))
+
+    async def list_collections(self) -> list[str]:
+        return list(self.collections.keys())
+
+    async def delete_collection(self, collection: str) -> None:
+        self.collections.pop(collection, None)
+        self.spaces.pop(collection, None)
+
+    async def get_records(self, collection: str, ids: list[str]) -> list[tuple[str, str, list[float], dict]]:
+        col = self._check(collection)
+        out = []
+        for item_id in ids:
+            if item_id in col:
+                text, emb, meta = col[item_id]
+                out.append((item_id, text, list(emb), dict(meta)))
+        return out
 
     async def reset_collection(self, collection) -> None:
         self.collections[collection] = {}

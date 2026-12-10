@@ -8,6 +8,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from app.api.deps import CurrentUserId
 from app.api.schemas.reports import (
+    FormatAvailability,
     ReportGenerateRequest,
     ReportGenerateResponse,
     ReportListResponse,
@@ -21,7 +22,69 @@ logger = structlog.get_logger()
 router = APIRouter()
 
 
-def _report_response(report):
+async def _report_availability(report) -> tuple[bool, str | None, dict[str, FormatAvailability]]:
+    """Compute regeneration eligibility and format-specific availability without leaking unsafe files."""
+    privacy_ok = getattr(report, "fixture_privacy_version", None) == 2
+    regen_eligible = False
+    regen_reason: str | None = None
+
+    run = await run_repository.get_by_id(report.run_id, report.user_id)
+    if not run:
+        regen_reason = "Associated test run is missing."
+    elif run.status not in ("completed", "completed_with_errors"):
+        regen_reason = f"Run status '{run.status}' is not reportable."
+    elif run.config.session_id:
+        if not ObjectId.is_valid(str(run.config.session_id)):
+            regen_reason = "The associated session reference is invalid; restore session context before regenerating."
+        else:
+            from app.db.mongo import get_collection
+            session = await get_collection("sessions").find_one(
+                {"_id": ObjectId(str(run.config.session_id)), "user_id": report.user_id},
+                {"path_fixtures": 1},
+            )
+            if session is None:
+                regen_reason = "The associated session is unavailable; restore it before regenerating this report."
+            else:
+                raw_fixtures = session.get("path_fixtures") or {}
+                if not isinstance(raw_fixtures, dict) or any(
+                    not isinstance(v, (str, int, float)) or isinstance(v, bool)
+                    for v in raw_fixtures.values()
+                ):
+                    regen_reason = "The session fixture context cannot be verified."
+                else:
+                    regen_eligible = True
+    else:
+        regen_eligible = True
+
+    root = Path(get_settings().reports_dir).resolve()
+    gen_errors = getattr(report, "generation_errors", None) or {}
+    formats: dict[str, FormatAvailability] = {}
+    for fmt in ("html", "pdf", "json"):
+        if not privacy_ok:
+            formats[fmt] = FormatAvailability(
+                available=False,
+                status="regeneration_required" if regen_eligible else "missing_session_context",
+                reason="This report predates fixture privacy checks. "
+                       + ("Regenerate to obtain a protected copy." if regen_eligible else (regen_reason or "Session context unavailable.")),
+            )
+            continue
+        recorded = getattr(report, f"{fmt}_path", None)
+        filename = (f"assessment_{report.run_id}_{report.id}.{fmt}" if report.version
+                    else f"run_{report.run_id}.{fmt}")
+        file_path = root / filename
+        exists = bool(recorded) and Path(recorded).resolve() == file_path and not file_path.is_symlink() and file_path.is_file()
+        if exists:
+            formats[fmt] = FormatAvailability(available=True, status="protected_available", reason=None)
+        elif fmt in gen_errors:
+            formats[fmt] = FormatAvailability(available=False, status="generation_failed", reason=str(gen_errors[fmt]))
+        else:
+            formats[fmt] = FormatAvailability(available=False, status="missing_artifact", reason=f"{fmt.upper()} artifact is not present")
+    return regen_eligible, regen_reason, formats
+
+
+async def _report_response(report):
+    regen_eligible, regen_reason, format_availability = await _report_availability(report)
+    privacy_ver = getattr(report, "fixture_privacy_version", None)
     return ReportResponse(
         id=str(report.id),
         run_id=str(report.run_id),
@@ -31,6 +94,11 @@ def _report_response(report):
         pdf_path=report.pdf_path,
         generated_at=report.generated_at,
         version=report.version, report_data_hash=report.report_data_hash,
+        fixture_privacy_version=privacy_ver,
+        privacy_compatible=(privacy_ver == 2),
+        regeneration_eligible=regen_eligible,
+        regeneration_reason=regen_reason,
+        format_availability=format_availability,
         formats_available=report.formats_available, generation_status=report.generation_status,
         generation_errors=report.generation_errors, file_size_bytes=report.file_size_bytes,
     )
@@ -96,7 +164,7 @@ async def list_reports(
 
     return ReportListResponse(
         reports=[
-            _report_response(r)
+            await _report_response(r)
             for r in reports
         ],
         total=total,
@@ -116,7 +184,7 @@ async def get_report(report_id: str, user_id: CurrentUserId):
     if not report or report.user_id != user_id:
         raise HTTPException(status_code=404, detail="Report not found")
 
-    return _report_response(report)
+    return await _report_response(report)
 
 
 @router.get("/{report_id}/download")
@@ -159,4 +227,4 @@ async def get_latest_report_for_run(run_id: str, user_id: CurrentUserId):
     if not report:
         raise HTTPException(status_code=404, detail="No report found for this run")
 
-    return _report_response(report)
+    return await _report_response(report)

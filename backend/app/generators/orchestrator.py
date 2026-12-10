@@ -686,6 +686,7 @@ class GenerationOrchestrator:
                               if result.provider and snapshot.get("provider") else None))
             before = len(stored)
             remaining, semantic_rejections, semantic_codes = await commit(result.cases, diagnose_ai=True)
+            from app.generators.diagnostics import merge_diagnostics
             early = Counter(item.get("code", "invalid_structure") for item in getattr(result, "rejected", []))
             allowed_codes = {"invalid_structure", "invalid_coverage_target", "invalid_scenario_intent", "identity_mismatch",
                              "identity_unavailable", "invalid_request_method", "invalid_expected_status", "invalid_request_body"}
@@ -694,11 +695,37 @@ class GenerationOrchestrator:
             raw = raw if isinstance(raw, int) and raw >= 0 else 0
             structural_count = sum(early[key] for key in ("invalid_structure", "invalid_request_body"))
             early_semantic_count = sum(early.values()) - structural_count
+            history_entries = []
+            for item in getattr(result, "rejected", [])[:20]:
+                code = item.get("code", "invalid_structure")
+                if code not in allowed_codes:
+                    code = "contract_or_safety"
+                history_entries.append({
+                    "generation_job_id": str(record.get("job_id") or session_id or ""),
+                    "generation_unit_id": str(unit_id or ""),
+                    "candidate_reference": f"cand-{endpoint_id}-{item.get('index', 0)}",
+                    "safe_scenario_summary": f"Rejected candidate for {endpoint_id}",
+                    "rejection_reason_code": code,
+                    "validation_summary": f"Rejected during structural/contract validation ({code})",
+                    "provider": str(result.provider or ""),
+                    "model": str(result.model or ""),
+                })
+            for code, count in semantic_codes.items():
+                history_entries.append({
+                    "generation_job_id": str(record.get("job_id") or session_id or ""),
+                    "generation_unit_id": str(unit_id or ""),
+                    "candidate_reference": f"sem-{endpoint_id}-{code}",
+                    "safe_scenario_summary": f"{count} candidate(s) for {endpoint_id}",
+                    "rejection_reason_code": code,
+                    "validation_summary": f"Rejected during semantic/safety validation ({code})",
+                    "provider": str(result.provider or ""),
+                    "model": str(result.model or ""),
+                })
             delta = {"raw_model_scenarios": raw, "structurally_rejected": structural_count,
                      "semantically_rejected": semantic_rejections + early_semantic_count,
                      "uninspected_scenarios": max(0, raw - len(result.cases) - sum(early.values())),
-                     "reason_counts": dict(early + semantic_codes)}
-            from app.generators.diagnostics import merge_diagnostics
+                     "reason_counts": dict(early + semantic_codes),
+                     "history": history_entries}
             diagnostics = merge_diagnostics(record.get("ai_rejection_diagnostics"), delta)
             record["ai_rejection_diagnostics"] = diagnostics
             if unit and not dry_run:

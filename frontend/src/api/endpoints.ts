@@ -8,7 +8,20 @@ export interface AIRejectionDiagnostics {
   unknown_responses: number
   preflight_failures?: number
   admission_failures?: number
+  total_rejection_count?: number
+  retained_history_count?: number
   reason_counts: Record<string, number>
+  history?: Array<{
+    generation_job_id: string
+    generation_unit_id: string
+    candidate_reference: string
+    safe_scenario_summary: string
+    rejection_reason_code: string
+    validation_summary: string
+    provider: string
+    model: string
+    timestamp: string
+  }>
 }
 
 export interface User {
@@ -153,11 +166,12 @@ export interface Run {
   started_at: string | null
   completed_at: string | null
   created_at: string
-  analysis_status?: 'running' | 'completed' | 'completed_with_errors' | 'failed' | null
+  analysis_status?: 'pending' | 'running' | 'completed' | 'completed_with_errors' | 'partially_completed' | 'budget_exhausted' | 'provider_unavailable' | 'disabled' | 'not_required' | 'legacy_unavailable' | 'failed' | null
   analysis_total?: number
   analysis_completed?: number
   analysis_error_count?: number
   analysis_error?: string | null
+  analysis_revision?: string | null
   analysis_started_at?: string | null
   analysis_completed_at?: string | null
 }
@@ -227,16 +241,45 @@ export interface Result {
     evidence?: any
   }>
   error: string | null
-  analysis?: { status?: string; deterministic_summary?: string; interpretation?: string; assertion_summary?: unknown; related_findings?: Array<any>; ai_explanations?: Array<any>; knowledge_references?: Array<any>; limitations?: string[]; analysis_error?: string | null; generated_at?: string | null } | null
+  analysis?: {
+    status?: string
+    deterministic_assessment_status?: string
+    result_ai_analysis_status?: string
+    related_finding_analysis_status?: string
+    run_analysis_status?: string | null
+    analysis_revision?: string | null
+    deterministic_summary?: string
+    interpretation?: string
+    assertion_summary?: { total: number; passed: number; failed: number; not_evaluable: number; invalid_definition: number }
+    related_findings?: Array<any>
+    ai_explanations?: Array<any>
+    knowledge_references?: Array<any>
+    limitations?: string[]
+    analysis_error?: string | null
+    generated_at?: string | null
+  } | null
   llm_analysis: any | null
   retried: boolean
   attempt: number
   created_at: string
 }
 
+export interface FormatAvailability {
+  available: boolean
+  status: string
+  reason?: string | null
+}
+
 export interface Report {
   version?: string
+  fixture_privacy_version?: number | null
+  privacy_compatible?: boolean
+  regeneration_eligible?: boolean
+  regeneration_reason?: string | null
+  format_availability?: Record<string, FormatAvailability>
   formats_available?: string[]
+  generation_status?: string | null
+  generation_errors?: Record<string, string>
   id: string
   run_id: string
   user_id: string
@@ -590,8 +633,22 @@ export interface KBStatus {
   embedding_provider?: string
   embedding_model?: string | null
   knowledge_version?: string | null
+  corpus_content_version?: string | null
+  chunking_configuration_version?: string | null
+  embedding_configuration_version?: string | null
+  vector_index_version?: string | null
   indexed_knowledge_version?: string | null
   index_current?: boolean
+  configured_retrieval_mode?: string
+  effective_retrieval_mode?: string
+  dependency_availability?: Record<string, boolean>
+  dependency_import_status?: Record<string, string>
+  embedding_model_lifecycle?: string
+  vector_store_availability?: string
+  vector_index_freshness?: string
+  lexical_index_availability?: string
+  overall_retrieval_readiness?: string
+  actionable_warnings?: string[]
   lexical_fallback_enabled?: boolean
   collection_errors?: Record<string, string>
   manifest?: { documents: number; chunks: number; statuses: Record<string, number>; updated_at?: string | null }

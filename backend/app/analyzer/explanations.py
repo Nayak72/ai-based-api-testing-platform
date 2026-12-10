@@ -82,13 +82,37 @@ def _validate(payload, batch_ids: set[str], supplied: set[str]) -> dict[str, dic
     return accepted
 
 
+async def _mark_findings_status(collection, run_ids: list, owner_ids: list, finding_ids: list[str],
+                                status: str, error: str | None = None) -> None:
+    """Persist per-finding AI explanation status without overwriting completed explanations."""
+    if not finding_ids:
+        return
+    await collection.update_many(
+        {"run_id": {"$in": run_ids}, "user_id": {"$in": owner_ids},
+         "finding_id": {"$in": finding_ids}, "ai_explanation": None},
+        {"$set": {"ai_explanation_status": status, "ai_explanation_error": error}},
+    )
+
+
 async def explain_findings(run, user_id, collection, service=None) -> dict:
     settings = get_settings()
     stats = {"calls": 0, "explained": 0, "failed_calls": 0, "error": None}
-    if not (settings.ai_enabled and settings.ai_triage_enabled and settings.ai_max_triage_calls_per_session > 0):
-        return stats
     run_ids = [str(run.id)] + ([ObjectId(str(run.id))] if ObjectId.is_valid(str(run.id)) else [])
     owner_ids = [str(user_id)] + ([ObjectId(str(user_id))] if ObjectId.is_valid(str(user_id)) else [])
+    # Mark environment_error findings explicitly as not requiring AI.
+    await collection.update_many(
+        {"run_id": {"$in": run_ids}, "user_id": {"$in": owner_ids},
+         "interpretation": "environment_error", "ai_explanation": None},
+        {"$set": {"ai_explanation_status": "not_required", "ai_explanation_error": None}},
+    )
+    if not (settings.ai_enabled and settings.ai_triage_enabled and settings.ai_max_triage_calls_per_session > 0):
+        status_value = "budget_exhausted" if (settings.ai_enabled and settings.ai_triage_enabled) else "disabled"
+        await collection.update_many(
+            {"run_id": {"$in": run_ids}, "user_id": {"$in": owner_ids},
+             "ai_explanation": None, "interpretation": {"$nin": ["environment_error"]}},
+            {"$set": {"ai_explanation_status": status_value, "ai_explanation_error": None}},
+        )
+        return stats
     # Equality to null matches both missing and explicit null legacy fields.
     query = {"run_id": {"$in": run_ids}, "user_id": {"$in": owner_ids}, "ai_explanation": None,
              "interpretation": {"$nin": ["environment_error"]}}
@@ -101,23 +125,31 @@ async def explain_findings(run, user_id, collection, service=None) -> dict:
         fixtures = None
     if fixtures is None:
         stats["error"] = "fixture_context_unavailable"
+        await _mark_findings_status(collection, run_ids, owner_ids, [f["finding_id"] for f in findings],
+                                    "failed", "fixture_context_unavailable")
         return stats
     # Group related observations so one call explains a coherent set.
     findings.sort(key=lambda f: (f.get("interpretation") or "", f.get("finding_type") or "", f.get("endpoint_id") or ""))
     size = settings.ai_triage_batch_size
-    batches = [findings[i:i + size] for i in range(0, len(findings), size)][: settings.ai_max_triage_calls_per_session]
+    batches = [findings[i:i + size] for i in range(0, len(findings), size)]
     ai = create_orchestrator(session_id=run.config.session_id)
-    token_budget = settings.triage_max_tokens_per_session
-    used_tokens = 0
     try:
-        for batch in batches:
+        for batch_index, batch in enumerate(batches):
+            if getattr(ai, "budget", None) is None and (stats["calls"] + stats["failed_calls"]) >= settings.ai_max_triage_calls_per_session:
+                remaining_ids = [f["finding_id"] for rem in batches[batch_index:] for f in rem]
+                await _mark_findings_status(collection, run_ids, owner_ids, remaining_ids, "budget_exhausted", "budget_exhausted")
+                stats["error"] = "budget_exhausted"
+                break
+            batch_ids = [f["finding_id"] for f in batch]
             supplied = {source.get("id"): source for finding in batch for source in finding.get("rag_sources") or []
                         if isinstance(source, dict) and source.get("id")}
             supplied = dict(list(supplied.items())[:6])
             if any(redact_fixtures(str(item), fixtures) != str(item)
-                   for item in [*(f["finding_id"] for f in batch), *supplied]):
+                   for item in [*batch_ids, *supplied]):
                 stats["error"] = "fixture_context_conflict"
-                break
+                await _mark_findings_status(collection, run_ids, owner_ids, batch_ids,
+                                            "failed", "fixture_context_conflict")
+                continue
             prompt = json.dumps({"observations": [_summary(f, fixtures) for f in batch],
                                  "reference_passages": [{"id": ref, "text": redact_fixtures(redact(str(src.get("text") or src.get("excerpt") or "")[:500]), fixtures)}
                                                         for ref, src in list(supplied.items())[:6]],
@@ -129,21 +161,29 @@ async def explain_findings(run, user_id, collection, service=None) -> dict:
                                 default=str)
             request = GenerationRequest(prompt=prompt, system_prompt=SYSTEM_PROMPT, max_tokens=min(1500, 350 * len(batch)),
                                         response_format="json_object", stage="analysis", temperature=0.1)
-            batch_ids = {f["finding_id"] for f in batch}
             try:
                 from app.generators.base import BaseGenerator
                 response, explanations = await ai.generate(
                     request, validator=lambda r, ids=frozenset(batch_ids), refs=frozenset(supplied):
                     _validate(BaseGenerator._parse_json_response(r.content), set(ids), set(refs)))
             except Exception as exc:
+                err_code = getattr(exc, "code", None) or type(exc).__name__
+                stats["error"] = err_code
+                if err_code in {"budget_exhausted", "budget_unavailable"}:
+                    finding_status = "budget_exhausted" if err_code == "budget_exhausted" else "failed"
+                    remaining_ids = [f["finding_id"] for rem in batches[batch_index:] for f in rem]
+                    await _mark_findings_status(collection, run_ids, owner_ids, remaining_ids, finding_status, err_code)
+                    break
                 stats["failed_calls"] += 1
-                stats["error"] = getattr(exc, "code", None) or type(exc).__name__
+                finding_status = "provider_unavailable" if err_code in {"provider_unavailable", "all_providers_failed"} else "failed"
+                await _mark_findings_status(collection, run_ids, owner_ids, batch_ids, finding_status, err_code)
                 logger.warning("Grouped AI explanation failed; findings retained", error_type=type(exc).__name__)
                 break
             stats["calls"] += 1
-            used_tokens += response.tokens_used or 0
             provider = getattr(response.provider, "value", str(response.provider))
+            returned_ids = set()
             for finding_id, explanation in explanations.items():
+                returned_ids.add(finding_id)
                 for field in (*_FIELDS, *_LISTS):
                     explanation[field] = redact_fixtures(explanation.get(field), fixtures)
                 # A model can return arbitrary rejected reference IDs. Do not
@@ -156,15 +196,18 @@ async def explain_findings(run, user_id, collection, service=None) -> dict:
                 }
                 explanation.update(provider=provider, model=response.model, prompt_version=PROMPT_VERSION,
                                    generated_at=datetime.now(UTC).isoformat(), batch_size=len(batch),
-                                   tokens_used=response.tokens_used, grouped_with=sorted(batch_ids - {finding_id}),
+                                   tokens_used=response.tokens_used, grouped_with=sorted(set(batch_ids) - {finding_id}),
                                    note="AI explanation; it does not change the deterministic classification or evidence.")
                 # Only the explanation field is written; confirmation state is untouched by design.
                 result = await collection.update_one({"run_id": {"$in": run_ids}, "user_id": {"$in": owner_ids},
                                                       "finding_id": finding_id, "ai_explanation": None},
-                                                     {"$set": {"ai_explanation": explanation}})
+                                                     {"$set": {"ai_explanation": explanation,
+                                                               "ai_explanation_status": "completed",
+                                                               "ai_explanation_error": None}})
                 stats["explained"] += result.modified_count
-            if used_tokens >= token_budget:
-                break
+            missing_ids = [fid for fid in batch_ids if fid not in returned_ids]
+            if missing_ids:
+                await _mark_findings_status(collection, run_ids, owner_ids, missing_ids, "failed", "missing_from_response")
     finally:
         await ai.close()
     return stats

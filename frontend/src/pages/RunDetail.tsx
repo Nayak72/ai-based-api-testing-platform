@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
-import { useRun, useRunResults, useCancelRun, useAnalyzeRun, useGenerateReport } from '../hooks/useRuns'
+import { useRun, useRunResults, useCancelRun, useAnalyzeRun, useGenerateReport, useReportByRun } from '../hooks/useRuns'
 import { Card, CardHeader, CardTitle, CardContent, CardDescription } from '../components/ui/Card'
 import { Button } from '../components/ui/Button'
 import { Badge, StatusBadge, SeverityBadge } from '../components/ui/Badge'
@@ -28,6 +28,8 @@ export function RunDetail() {
   const cancelMutation = useCancelRun()
   const analyzeMutation = useAnalyzeRun()
   const generateReportMutation = useGenerateReport()
+  const { data: existingReportData } = useReportByRun(runId!)
+  const existingReport = existingReportData?.data
 
   const { isPolling } = usePolling(runData?.data.status === 'running' || runData?.data.status === 'pending' ? runId! : null, {
     enabled: runData?.data.status === 'running' || runData?.data.status === 'pending',
@@ -41,7 +43,7 @@ export function RunDetail() {
 
   const run = runData?.data
   const results = resultsData?.data.results || []
-  const analysisRunning = analysisRequested || run?.analysis_status === 'running'
+  const analysisRunning = analysisRequested || run?.analysis_status === 'pending' || run?.analysis_status === 'running'
 
   useEffect(() => {
     if (!analysisRunning) return
@@ -53,11 +55,12 @@ export function RunDetail() {
   }, [analysisRunning, refetchRun, refetchResults])
 
   useEffect(() => {
-    if (run?.analysis_status === 'completed' || run?.analysis_status === 'completed_with_errors' || run?.analysis_status === 'failed') {
+    const st = run?.analysis_status
+    if (st && st !== 'pending' && st !== 'running') {
       setAnalysisRequested(false)
       void refetchResults()
     }
-  }, [run?.analysis_status, refetchResults])
+  }, [run?.analysis_status, run?.analysis_revision, refetchResults])
 
   const handleCancel = async () => {
     try {
@@ -224,14 +227,34 @@ export function RunDetail() {
                   Evidence review complete · {run.analysis_completed ?? 0} findings recorded.
                 </div>
               )}
-              {run.analysis_status === 'completed_with_errors' && (
+              {(run.analysis_status === 'completed_with_errors' || run.analysis_status === 'partially_completed') && (
                 <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
-                  Analysis finished with {run.analysis_error_count ?? 0} item(s) needing manual review. Available findings are shown in each result.
+                  Analysis partially completed ({run.analysis_completed ?? 0}/{run.analysis_total ?? 0} explained · {run.analysis_error_count ?? 0} item(s) needing review). Available findings are shown in each result.
+                </div>
+              )}
+              {run.analysis_status === 'budget_exhausted' && (
+                <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+                  Session AI triage budget reached ({run.analysis_completed ?? 0}/{run.analysis_total ?? 0} explained). Completed explanations and deterministic findings are preserved.
+                </div>
+              )}
+              {run.analysis_status === 'provider_unavailable' && (
+                <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+                  AI provider was unavailable during analysis. Deterministic findings remain available.
+                </div>
+              )}
+              {(run.analysis_status === 'disabled' || run.analysis_status === 'not_required' || run.analysis_status === 'legacy_unavailable') && (
+                <div className="mb-4 rounded-xl border border-zinc-200 bg-zinc-50 p-4 text-sm text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900/40 dark:text-zinc-300">
+                  Analysis state: {run.analysis_status.replace(/_/g, ' ')}. Deterministic assessment is available for each result.
                 </div>
               )}
               {run.analysis_status === 'failed' && (
                 <div className="mb-4 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-200" role="alert">
                   Analysis failed: {run.analysis_error || 'Check backend logs, then try Analyze again.'}
+                </div>
+              )}
+              {existingReport && run.analysis_completed_at && new Date(run.analysis_completed_at) > new Date(existingReport.generated_at) && (
+                <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+                  Newer analysis completed after the saved report snapshot. Regenerate the report to include the latest explanations.
                 </div>
               )}
               {(run.result_integrity?.status !== 'valid' || ((resultsData?.data.total ?? 0) === 0 && run.summary.total > 0)) && (

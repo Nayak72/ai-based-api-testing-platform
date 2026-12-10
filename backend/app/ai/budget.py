@@ -10,10 +10,22 @@ the actual total is still recorded and further calls are stopped.
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 
 from bson import ObjectId
 from pymongo import ReturnDocument
+
+# Single-process per-session admission/reconciliation locks.
+_SESSION_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _session_lock(session_id: str) -> asyncio.Lock:
+    lock = _SESSION_LOCKS.get(session_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SESSION_LOCKS[session_id] = lock
+    return lock
 
 
 class BudgetError(Exception):
@@ -31,7 +43,16 @@ def token_reservation(request) -> int:
 
 
 class SessionAIBudget:
-    def __init__(self, session_id: str, max_calls: int, max_tokens: int, snapshot: dict | None = None):
+    def __init__(
+        self,
+        session_id: str,
+        max_calls: int,
+        max_tokens: int,
+        snapshot: dict | None = None,
+        *,
+        triage_max_calls: int | None = None,
+        triage_max_tokens: int | None = None,
+    ):
         try:
             self.session_id = ObjectId(session_id)
         except Exception as exc:
@@ -39,6 +60,8 @@ class SessionAIBudget:
         self.max_calls = max_calls
         self.max_tokens = max_tokens
         self.snapshot = snapshot
+        self.triage_max_calls = triage_max_calls
+        self.triage_max_tokens = triage_max_tokens
 
     @property
     def sessions(self):
@@ -49,6 +72,26 @@ class SessionAIBudget:
     def calls(self):
         from app.db.mongo import get_collection
         return get_collection("ai_calls")
+
+    async def triage_usage(self) -> tuple[int, int]:
+        """Return cumulative (calls, conservative_tokens) for analysis triage from ai_calls."""
+        cursor = self.calls.find(
+            {"session_id": str(self.session_id), "stage": "analysis"},
+            {"status": 1, "tokens_used": 1, "token_reservation": 1},
+        )
+        docs = await cursor.to_list(length=10000)
+        calls = len(docs)
+        tokens = 0
+        for doc in docs:
+            used = doc.get("tokens_used")
+            if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
+                tokens += used
+            else:
+                # Unresolved 'started' reservations or missing-usage calls stay conservatively reserved.
+                reserve_val = doc.get("token_reservation")
+                if isinstance(reserve_val, int) and not isinstance(reserve_val, bool) and reserve_val > 0:
+                    tokens += reserve_val
+        return calls, tokens
 
     async def start_attempt(self, request, *, requested_provider: str, requested_model: str,
                             provider: str, model: str, retry_count: int, fallback: bool) -> tuple[ObjectId, int]:
@@ -61,43 +104,56 @@ class SessionAIBudget:
             ]
         }
         allowed_statuses = ["running", "completed", "completed_with_errors"] if request.stage == "analysis" else ["running"]
-        try:
-            snapshot_filter = {f"ai_config_snapshot.{key}": value for key, value in (self.snapshot or {}).items()}
-            updated = await self.sessions.find_one_and_update(
-                {"_id": self.session_id, "status": {"$in": allowed_statuses}, "ai_config_snapshot.max_calls": self.max_calls,
-                 "ai_config_snapshot.max_tokens": self.max_tokens,
-                 **snapshot_filter,
-                 "$expr": {"$and": [
-                     {"$lt": [{"$ifNull": ["$ai_usage.attempts", 0]}, self.max_calls]},
-                     {"$lte": [counters, self.max_tokens]},
-                 ]}},
-                {"$inc": {"ai_usage.attempts": 1, "ai_usage.reserved_tokens": reserve}},
-                return_document=ReturnDocument.AFTER,
-            )
-            if not updated:
-                session = await self.sessions.find_one({"_id": self.session_id}, {"status": 1, "ai_config_snapshot": 1})
-                if not session or session.get("status") not in allowed_statuses:
-                    raise BudgetError("budget_unavailable", "AI budget requires an eligible persisted session")
-                snapshot = session.get("ai_config_snapshot") or {}
-                if snapshot.get("max_calls") != self.max_calls or snapshot.get("max_tokens") != self.max_tokens or (self.snapshot is not None and snapshot != self.snapshot):
-                    raise BudgetError("budget_unavailable", "Session AI budget snapshot is missing or changed")
-                raise BudgetError("budget_exhausted", "Session AI request or token budget is exhausted")
-            record = {
-                "session_id": str(self.session_id), "stage": request.stage,
-                "requested_provider": requested_provider, "actual_provider": provider,
-                "requested_model": requested_model, "actual_model": None,
-                "attempted_model": model, "retry_count": retry_count, "fallback": fallback,
-                "started_at": datetime.now(UTC), "duration_ms": None, "tokens_used": None,
-                "token_reservation": reserve, "status": "started", "error_category": None,
-            }
-            inserted = await self.calls.insert_one(record)
-            return inserted.inserted_id, reserve
-        except BudgetError:
-            raise
-        except Exception as exc:
-            # An uncertain write is never refunded automatically; this fails
-            # closed rather than risking a second unaccounted provider request.
-            raise BudgetError("budget_unavailable", "AI accounting could not be persisted") from exc
+        lock = _session_lock(str(self.session_id))
+        async with lock:
+            try:
+                if request.stage == "analysis" and (self.triage_max_calls is not None or self.triage_max_tokens is not None):
+                    prior_calls, prior_tokens = await self.triage_usage()
+                    if self.triage_max_calls is not None and prior_calls + 1 > self.triage_max_calls:
+                        raise BudgetError("budget_exhausted", "Session AI triage call budget is exhausted")
+                    if self.triage_max_tokens is not None and prior_tokens + reserve > self.triage_max_tokens:
+                        raise BudgetError("budget_exhausted", "Session AI triage token budget is exhausted")
+
+                call_id = ObjectId()
+                snapshot_filter = {f"ai_config_snapshot.{key}": value for key, value in (self.snapshot or {}).items()}
+                updated = await self.sessions.find_one_and_update(
+                    {"_id": self.session_id, "status": {"$in": allowed_statuses}, "ai_config_snapshot.max_calls": self.max_calls,
+                     "ai_config_snapshot.max_tokens": self.max_tokens,
+                     **snapshot_filter,
+                     "$expr": {"$and": [
+                         {"$lt": [{"$ifNull": ["$ai_usage.attempts", 0]}, self.max_calls]},
+                         {"$lte": [counters, self.max_tokens]},
+                     ]}},
+                    {"$inc": {"ai_usage.attempts": 1, "ai_usage.reserved_tokens": reserve}},
+                    return_document=ReturnDocument.AFTER,
+                )
+                if not updated:
+                    session = await self.sessions.find_one({"_id": self.session_id}, {"status": 1, "ai_config_snapshot": 1})
+                    if not session or session.get("status") not in allowed_statuses:
+                        raise BudgetError("budget_unavailable", "AI budget requires an eligible persisted session")
+                    snapshot = session.get("ai_config_snapshot") or {}
+                    if snapshot.get("max_calls") != self.max_calls or snapshot.get("max_tokens") != self.max_tokens or (self.snapshot is not None and snapshot != self.snapshot):
+                        raise BudgetError("budget_unavailable", "Session AI budget snapshot is missing or changed")
+                    raise BudgetError("budget_exhausted", "Session AI request or token budget is exhausted")
+                record = {
+                    "_id": call_id,
+                    "attempt_id": str(call_id),
+                    "session_id": str(self.session_id), "stage": request.stage,
+                    "requested_provider": requested_provider, "actual_provider": provider,
+                    "requested_model": requested_model, "actual_model": None,
+                    "attempted_model": model, "retry_count": retry_count, "fallback": fallback,
+                    "started_at": datetime.now(UTC), "duration_ms": None, "tokens_used": None,
+                    "token_reservation": reserve, "status": "started", "error_category": None,
+                    "reconciled": False,
+                }
+                await self.calls.insert_one(record)
+                return call_id, reserve
+            except BudgetError:
+                raise
+            except Exception as exc:
+                # An uncertain write is never refunded automatically; this fails
+                # closed rather than risking a second unaccounted provider request.
+                raise BudgetError("budget_unavailable", "AI accounting could not be persisted") from exc
 
     async def finish_attempt(self, call_id: ObjectId, reserve: int, *, duration_ms: int,
                              tokens_used: int | None, actual_model: str | None,
@@ -112,23 +168,29 @@ class SessionAIBudget:
             updates["ai_usage.actual_tokens"] = tokens_used
             if tokens_used > reserve:
                 updates["ai_usage.reservation_overruns"] = 1
-        try:
-            result = await self.calls.update_one(
-                {"_id": call_id, "session_id": str(self.session_id), "status": "started"},
-                {"$set": {"status": "failed" if error_category else "completed", "finished_at": datetime.now(UTC),
-                          "duration_ms": duration_ms, "tokens_used": tokens_used, "actual_model": actual_model,
-                          "error_category": error_category,
-                          "reservation_exceeded": tokens_used is not None and tokens_used > reserve}},
-            )
-            if result.modified_count != 1:
-                raise BudgetError("budget_unavailable", "AI telemetry record is unavailable")
-            result = await self.sessions.update_one({"_id": self.session_id}, {"$inc": updates})
-            if result.matched_count != 1:
-                raise BudgetError("budget_unavailable", "AI session accounting is unavailable")
-        except BudgetError:
-            raise
-        except Exception as exc:
-            raise BudgetError("budget_unavailable", "AI accounting could not be finalized") from exc
+        lock = _session_lock(str(self.session_id))
+        async with lock:
+            try:
+                result = await self.calls.update_one(
+                    {"_id": call_id, "session_id": str(self.session_id), "status": "started", "reconciled": {"$ne": True}},
+                    {"$set": {"status": "failed" if error_category else "completed", "finished_at": datetime.now(UTC),
+                              "duration_ms": duration_ms, "tokens_used": tokens_used, "actual_model": actual_model,
+                              "error_category": error_category,
+                              "reservation_exceeded": tokens_used is not None and tokens_used > reserve,
+                              "reconciled": True}},
+                )
+                if result.modified_count != 1:
+                    existing = await self.calls.find_one({"_id": call_id, "session_id": str(self.session_id)}, {"reconciled": 1, "status": 1})
+                    if existing and existing.get("reconciled") is True:
+                        return
+                    raise BudgetError("budget_unavailable", "AI telemetry record is unavailable")
+                result = await self.sessions.update_one({"_id": self.session_id}, {"$inc": updates})
+                if result.matched_count != 1:
+                    raise BudgetError("budget_unavailable", "AI session accounting is unavailable")
+            except BudgetError:
+                raise
+            except Exception as exc:
+                raise BudgetError("budget_unavailable", "AI accounting could not be finalized") from exc
 
 
 class StandaloneGenerationBudget:

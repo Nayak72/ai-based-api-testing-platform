@@ -149,5 +149,6 @@ async def create_indexes() -> None:
 
     # Standalone generation call telemetry remains attributable after a job ends.
     await db.ai_calls.create_index([("generation_job_id", 1), ("spec_id", 1), ("user_id", 1), ("stage", 1)])
+    await db.ai_calls.create_index([("session_id", 1), ("stage", 1), ("status", 1)])
 
     logger.info("All indexes created")

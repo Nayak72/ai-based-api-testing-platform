@@ -47,11 +47,29 @@ def load_corpus(kb_dir: Path = KB_DIR) -> list[KnowledgeDocument]:
     return documents
 
 
+def corpus_content_version(documents: list[KnowledgeDocument]) -> str:
+    """Version of the knowledge *content* only, independent of chunking or embedder."""
+    material = "\n".join(
+        f"{doc.document_id}:{doc.content_hash}" for doc in sorted(documents, key=lambda d: d.document_id))
+    return "corpus-" + hashlib.sha256(material.encode()).hexdigest()[:16]
+
+
 def corpus_version(documents: list[KnowledgeDocument]) -> str:
     """Version of the knowledge *content* and chunking, independent of the embedder."""
     material = CHUNKING_VERSION + "\n" + "\n".join(
         f"{doc.document_id}:{doc.content_hash}" for doc in sorted(documents, key=lambda d: d.document_id))
     return "kb-" + hashlib.sha256(material.encode()).hexdigest()[:16]
+
+
+def compute_vector_index_version(
+    corpus_content_ver: str,
+    chunking_cfg_ver: str,
+    embedding_cfg_ver: str,
+    distance_space: str = "cosine",
+) -> str:
+    """Composite version identity for the derived vector index."""
+    material = "|".join([corpus_content_ver, chunking_cfg_ver, embedding_cfg_ver, distance_space])
+    return "vidx-" + hashlib.sha256(material.encode()).hexdigest()[:16]
 
 
 @dataclass
@@ -66,6 +84,7 @@ class DocumentRecord:
     chunking_version: str
     indexing_status: str
     indexed_at: str
+    chunking_configuration_version: str | None = None
 
 
 @dataclass
@@ -73,7 +92,12 @@ class KnowledgeManifest:
     embedding_model: str | None = None
     embedding_configuration_version: str | None = None
     chunking_version: str = CHUNKING_VERSION
+    chunking_configuration_version: str | None = None
+    corpus_content_version: str | None = None
+    vector_index_version: str | None = None
     knowledge_version: str | None = None
+    active_revision: int = 0
+    active_collections: dict[str, str] = field(default_factory=lambda: {c: c for c in PUBLIC_COLLECTIONS})
     documents: dict[str, DocumentRecord] = field(default_factory=dict)
     updated_at: str | None = None
 
@@ -85,10 +109,17 @@ class KnowledgeManifest:
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             documents = {key: DocumentRecord(**value) for key, value in (raw.get("documents") or {}).items()}
+            active_cols = raw.get("active_collections") or {c: c for c in PUBLIC_COLLECTIONS}
             return cls(embedding_model=raw.get("embedding_model"),
                        embedding_configuration_version=raw.get("embedding_configuration_version"),
                        chunking_version=raw.get("chunking_version", CHUNKING_VERSION),
-                       knowledge_version=raw.get("knowledge_version"), documents=documents,
+                       chunking_configuration_version=raw.get("chunking_configuration_version"),
+                       corpus_content_version=raw.get("corpus_content_version"),
+                       vector_index_version=raw.get("vector_index_version"),
+                       knowledge_version=raw.get("knowledge_version"),
+                       active_revision=int(raw.get("active_revision", 0) or 0),
+                       active_collections=dict(active_cols),
+                       documents=documents,
                        updated_at=raw.get("updated_at"))
         except (ValueError, TypeError, OSError):
             # A damaged manifest only costs a rebuild of derived vectors.
@@ -107,8 +138,14 @@ class KnowledgeManifest:
         statuses: dict[str, int] = {}
         for record in self.documents.values():
             statuses[record.indexing_status] = statuses.get(record.indexing_status, 0) + 1
-        return {"knowledge_version": self.knowledge_version, "embedding_model": self.embedding_model,
+        return {"knowledge_version": self.knowledge_version,
+                "corpus_content_version": self.corpus_content_version,
+                "chunking_configuration_version": self.chunking_configuration_version,
+                "embedding_model": self.embedding_model,
                 "embedding_configuration_version": self.embedding_configuration_version,
+                "vector_index_version": self.vector_index_version,
+                "active_revision": self.active_revision,
+                "active_collections": dict(self.active_collections),
                 "chunking_version": self.chunking_version, "documents": len(self.documents),
                 "chunks": sum(len(r.chunk_ids) for r in self.documents.values()), "statuses": statuses,
                 "updated_at": self.updated_at}

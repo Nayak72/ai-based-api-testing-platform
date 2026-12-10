@@ -79,9 +79,19 @@ export function ReportsList() {
                       </Link>
                     </td>
                     <td>
-                      <Badge variant="info" size="sm" className="uppercase">
-                        {row.format}
-                      </Badge>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant="info" size="sm" className="uppercase">
+                          {row.format}
+                        </Badge>
+                        {row.privacy_compatible === false && (
+                          <Badge variant="warning" size="sm">
+                            {row.regeneration_eligible ? 'Regeneration required' : 'Missing session context'}
+                          </Badge>
+                        )}
+                        {row.generation_status === 'partial' && (
+                          <Badge variant="warning" size="sm">Partial</Badge>
+                        )}
+                      </div>
                     </td>
                     <td className="text-zinc-500 dark:text-zinc-400 text-sm">
                       {(row.file_size_bytes / 1024).toFixed(1)} KB

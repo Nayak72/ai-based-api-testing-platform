@@ -14,6 +14,11 @@ import re
 from dataclasses import dataclass, field
 
 CHUNKING_VERSION = "section-v1"
+
+
+def chunking_configuration_version(max_tokens: int = 450, overlap_tokens: int = 60, min_tokens: int = 40) -> str:
+    """Explicit identity for chunking algorithm and parameters."""
+    return f"{CHUNKING_VERSION}:size={int(max_tokens)}:overlap={int(overlap_tokens)}:min={int(min_tokens)}"
 _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _URL = re.compile(r"https?://[^\s)>\]]+")
 _SENTENCE = re.compile(r"(?<=[.!?])\s+")

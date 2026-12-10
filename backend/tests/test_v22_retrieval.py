@@ -64,16 +64,20 @@ async def test_incremental_indexing_skips_updates_and_deletes(tmp_path, kb_copy)
     doc.write_text(doc.read_text(encoding="utf-8") + "\n\n## Added section\nA new paragraph about 418 responses.\n",
                    encoding="utf-8")
     third = await ingest_kb(config.vector_dir, store=store, embedder=embedder, settings=config, kb_dir=kb_copy)
-    new_ids = set(KnowledgeManifest.load(config.vector_dir).documents["http_kb/status_codes"].chunk_ids)
+    manifest3 = KnowledgeManifest.load(config.vector_dir)
+    new_ids = set(manifest3.documents["http_kb/status_codes"].chunk_ids)
+    http_col = manifest3.active_collections.get("http_kb", "http_kb")
     assert third.updated == 1 and third.unchanged == 12
-    assert not (old_ids - new_ids) & set(store.collections["http_kb"]), "obsolete chunks are removed"
-    assert new_ids <= set(store.collections["http_kb"])
+    assert not (old_ids - new_ids) & set(store.collections[http_col]), "obsolete chunks are removed"
+    assert new_ids <= set(store.collections[http_col])
 
     (kb_copy / "owasp_api_top10_2023" / "api9_inventory.md").unlink()
     fourth = await ingest_kb(config.vector_dir, store=store, embedder=embedder, settings=config, kb_dir=kb_copy)
+    manifest4 = KnowledgeManifest.load(config.vector_dir)
+    owasp_col = manifest4.active_collections.get("owasp_kb", "owasp_kb")
     assert fourth.deleted == 1
-    assert not any(chunk_id.startswith("kb:owasp_api_top10_2023/api9_inventory") for chunk_id in store.collections["owasp_kb"])
-    assert "owasp_api_top10_2023/api9_inventory" not in KnowledgeManifest.load(config.vector_dir).documents
+    assert not any(chunk_id.startswith("kb:owasp_api_top10_2023/api9_inventory") for chunk_id in store.collections[owasp_col])
+    assert "owasp_api_top10_2023/api9_inventory" not in manifest4.documents
 
 
 @pytest.mark.asyncio
@@ -83,9 +87,11 @@ async def test_embedding_change_and_legacy_l2_collections_trigger_rebuild(tmp_pa
     await ingest_kb(config.vector_dir, store=store, embedder=HashingEmbedder(64), settings=config, kb_dir=kb_copy)
     changed = await ingest_kb(config.vector_dir, store=store, embedder=HashingEmbedder(128), settings=config, kb_dir=kb_copy)
     assert set(changed.rebuilt_collections) == {"owasp_kb", "http_kb"} and changed.indexed == 13
-    store.spaces["http_kb"] = "l2"  # a collection created by an older release
+    http_col = KnowledgeManifest.load(config.vector_dir).active_collections.get("http_kb", "http_kb")
+    store.spaces[http_col] = "l2"  # a collection created by an older release
     legacy = await ingest_kb(config.vector_dir, store=store, embedder=HashingEmbedder(128), settings=config, kb_dir=kb_copy)
-    assert legacy.rebuilt_collections == ["http_kb"] and store.spaces["http_kb"] == "cosine"
+    new_http_col = KnowledgeManifest.load(config.vector_dir).active_collections.get("http_kb", "http_kb")
+    assert legacy.rebuilt_collections == ["http_kb"] and store.spaces[new_http_col] == "cosine"
 
 
 @pytest.mark.asyncio

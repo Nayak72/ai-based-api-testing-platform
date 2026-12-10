@@ -152,12 +152,31 @@ async def review_run(run_id, user_id, *, analysis_job_id=None):
         }
         await _persist(collection, run, user_id, observation)
     stats = {"calls": 0, "explained": 0, "failed_calls": 0, "error": None}
+    run_ids = [str(run.id), run.id]
+    owner_ids = [str(user_id), ObjectId(user_id)]
+    await collection.update_many(
+        {"run_id": {"$in": run_ids}, "user_id": {"$in": owner_ids},
+         "interpretation": "environment_error", "ai_explanation": None},
+        {"$set": {"ai_explanation_status": "not_required", "ai_explanation_error": None}},
+    )
     if settings.ai_enabled and settings.ai_triage_enabled and run.config.session_id:
         from app.analyzer.explanations import explain_findings
         try:
             stats = await explain_findings(run, user_id, collection, service)
         except Exception as exc:
             stats.update(failed_calls=1, error=getattr(exc, "code", None) or type(exc).__name__)
+    elif not settings.ai_enabled or not settings.ai_triage_enabled:
+        await collection.update_many(
+            {"run_id": {"$in": run_ids}, "user_id": {"$in": owner_ids},
+             "ai_explanation": None, "interpretation": {"$nin": ["environment_error"]}},
+            {"$set": {"ai_explanation_status": "disabled", "ai_explanation_error": None}},
+        )
+    elif not run.config.session_id:
+        await collection.update_many(
+            {"run_id": {"$in": run_ids}, "user_id": {"$in": owner_ids},
+             "ai_explanation": None, "interpretation": {"$nin": ["environment_error"]}},
+            {"$set": {"ai_explanation_status": "legacy_unavailable", "ai_explanation_error": None}},
+        )
     findings = await collection.find({"run_id": {"$in": [str(run.id), run.id]},
                                       "user_id": {"$in": [str(user_id), ObjectId(user_id)]}},
                                      {"_id": 0}).to_list(length=10000)
@@ -222,10 +241,14 @@ async def manual_review(run_id, user_id, analysis_job_id=None):
         if analysis_job_id is not None:
             from app.job_recovery import heartbeat, utcnow
 
-            key.update(analysis_job_id=analysis_job_id, analysis_status="running")
-            claimed = await collection.update_one(key, {"$set": {"analysis_heartbeat": utcnow()}})
+            claimed = await collection.update_one(
+                {"_id": run_id, "user_id": user_id, "analysis_job_id": analysis_job_id,
+                 "analysis_status": {"$in": ["pending", "running"]}},
+                {"$set": {"analysis_status": "running", "analysis_heartbeat": utcnow()}},
+            )
             if not claimed.matched_count:
                 return
+            key.update(analysis_job_id=analysis_job_id, analysis_status="running")
             heartbeat_task = asyncio.create_task(heartbeat(collection, key, "analysis_heartbeat", asyncio.current_task()))
         if analysis_job_id is None:
             await review_run(run_id, user_id)

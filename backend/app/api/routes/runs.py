@@ -45,7 +45,8 @@ def _run_response(run) -> RunResponse:
         started_at=run.started_at, completed_at=run.completed_at, created_at=run.created_at,
         analysis_status=run.analysis_status, analysis_total=run.analysis_total,
         analysis_completed=run.analysis_completed, analysis_error_count=run.analysis_error_count,
-        analysis_error=run.analysis_error, analysis_started_at=run.analysis_started_at,
+        analysis_error=run.analysis_error, analysis_revision=getattr(run, "analysis_revision", None),
+        analysis_started_at=run.analysis_started_at,
         analysis_completed_at=run.analysis_completed_at,
     )
 
@@ -264,25 +265,39 @@ async def analyze_run(run_id: str, user_id: CurrentUserId, background_tasks: Bac
 
     if run.status not in {"completed", "completed_with_errors"}:
         raise HTTPException(status_code=400, detail="Run must be completed to analyze")
-    if run.analysis_status == "running":
-        return {"message": "Analysis is already running", "run_id": run_id}
+    if run.analysis_status in {"pending", "running"}:
+        return {
+            "message": f"Analysis is already {run.analysis_status}",
+            "run_id": run_id,
+            "status": run.analysis_status,
+            "analysis_revision": getattr(run, "analysis_revision", None) or getattr(run, "analysis_job_id", None),
+        }
 
     from datetime import UTC, datetime
     from uuid import uuid4
     from app.analyzer.review import manual_review
     from app.db.mongo import get_collection
 
-    analysis_job_id = str(uuid4())
+    analysis_revision = str(uuid4())
     now = datetime.now(UTC)
     claimed = await get_collection("test_runs").update_one(
-        {"_id": obj_id, "user_id": user_id, "analysis_status": {"$ne": "running"}},
-        {"$set": {"analysis_status": "running", "analysis_completed": 0, "analysis_error_count": 0,
+        {"_id": obj_id, "user_id": user_id, "analysis_status": {"$nin": ["pending", "running"]}},
+        {"$set": {"analysis_status": "pending", "analysis_revision": analysis_revision,
+                  "analysis_completed": 0, "analysis_error_count": 0,
                   "analysis_error": None, "analysis_started_at": now, "analysis_completed_at": None,
-                  "analysis_job_id": analysis_job_id, "analysis_heartbeat": now}},
+                  "analysis_job_id": analysis_revision, "analysis_heartbeat": now}},
     )
     if claimed.modified_count:
-        background_tasks.add_task(manual_review, obj_id, user_id, analysis_job_id)
-    return {"message": "Analysis started", "run_id": run_id}
+        background_tasks.add_task(manual_review, obj_id, user_id, analysis_revision)
+        return {"message": "Analysis queued", "run_id": run_id, "status": "pending",
+                "analysis_revision": analysis_revision}
+    latest = await run_repository.get_by_id(obj_id, user_id)
+    return {
+        "message": f"Analysis is already {(latest.analysis_status if latest else 'running')}",
+        "run_id": run_id,
+        "status": latest.analysis_status if latest else "running",
+        "analysis_revision": getattr(latest, "analysis_revision", None) if latest else None,
+    }
 
 
 class FindingReview(BaseModel):
