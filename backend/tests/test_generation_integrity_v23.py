@@ -75,6 +75,75 @@ async def test_first_enhancement_batch_survives_second_provider_failure(monkeypa
     await orchestrator.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_failure", [False, True])
+async def test_retry_rehydrates_persisted_ai_batch_and_does_not_regenerate_covered_gap(monkeypatch, read_failure):
+    """An accepted batch survives a later failure and remains credited on retry."""
+    import asyncio
+    import mongomock_motor
+    from app.db import mongo
+    from app.db.models import TestCaseInDB
+    from app.db.repositories import test_case_repository
+    from app.generators import orchestrator as module
+    from app.generators.catalogue import CHECKS, CheckApplicability
+
+    database = mongomock_motor.AsyncMongoMockClient()["retry_batch"]
+    monkeypatch.setattr(mongo, "_db", database)
+    monkeypatch.setattr(test_case_repository, "_collection", database.test_cases)
+    settings = Settings(_env_file=None, ai_enabled=False, rag_enabled=False)
+    monkeypatch.setattr(module, "get_settings", lambda: settings)
+    worker = module.GenerationOrchestrator()
+    session_id, unit_id, spec_id, case_id = str(ObjectId()), ObjectId(), ObjectId(), ObjectId()
+    endpoint = {"endpoint_id": "get_items", "method": "GET", "path": "/items", "responses": {"200": {}},
+                "parameters": [{"name": "state", "in": "query", "required": True,
+                                "schema": {"type": "string", "enum": ["open", "closed"]}}]}
+    check_id = "functional.enum_values"
+    check = CheckApplicability(check_id=check_id, endpoint_id="get_items", category="functional",
+        status="applicable", reason="", targets=["state"],
+        evidence_requirements=list(CHECKS[check_id].evidence_requirements))
+    old = TestCaseInDB(_id=case_id, spec_id=spec_id, session_id=session_id, unit_id=str(unit_id),
+        endpoint_id="get_items", category="functional", subcategory="enum_values", title="Previously accepted",
+        description="An alternative documented state", request={"method": "GET", "path": "/items",
+        "query_params": {"state": "closed"}}, expected={"status_code": 200}, metadata={"generated_by": "ai",
+        "generation_prompt_hash": "x", "tokens_used": None, "request_hash": "previous-ai", "identity": "primary",
+        "scenario_intent": "positive.allowed_value", "negative_target": "state", "coverage_check_ids": [check_id],
+        "evidence_requirements": list(CHECKS[check_id].evidence_requirements)})
+    await database.test_cases.insert_one({**old.model_dump(by_alias=True), "_id": case_id, "spec_id": spec_id})
+    await database.generation_units.insert_one({"_id": unit_id, "session_id": session_id, "spec_id": spec_id,
+        "endpoint_id": "get_items", "category": module.ENDPOINT_UNIT, "subcategory": "all", "status": "degraded",
+        "attempts": 1})
+    monkeypatch.setattr(worker.deterministic, "generate_for_checks", lambda **kwargs: SimpleNamespace(cases=[], notes=[]))
+    context = SimpleNamespace(checks_for=lambda _: [check], declared_fixtures={})
+    original = await database.test_cases.find_one({"_id": case_id})
+    report = AsyncMock()
+    if read_failure:
+        monkeypatch.setattr(test_case_repository, "list_by_session", AsyncMock(side_effect=RuntimeError("read failed")))
+
+    async def run_unit():
+        return await worker._endpoint_unit(endpoint=endpoint, context=context,
+            validation=SimpleNamespace(validate=lambda _: []), spec_obj_id=spec_id, session_id=session_id,
+            user_id="owner", dry_run=False, only_failed=True, cancel_token=None, semaphore=asyncio.Semaphore(1),
+            report=report, force_regenerate=False, knowledge_version=None)
+
+    try:
+        if read_failure:
+            with pytest.raises(RuntimeError, match="read failed"):
+                await run_unit()
+        else:
+            result = await run_unit()
+    finally:
+        await worker.close()
+    assert await database.test_cases.find_one({"_id": case_id}) == original
+    if read_failure:
+        persisted_unit = await database.generation_units.find_one({"_id": unit_id})
+        assert "coverage" not in persisted_unit
+        assert not report.await_count
+        return
+    assert result["status"] == "done" and result["gaps"] == []
+    assert result["coverage"][0]["validated_case_ids"] == [str(case_id)]
+    assert await database.test_cases.count_documents({"session_id": session_id}) == 1
+
+
 def test_prompt_omits_unseen_sources_and_never_serializes_fixture_values():
     from app.generators.enhancer import EndpointEnhancer
     chunks = [SimpleNamespace(id=f"chunk-{i}", text=f"passage {i} " + "x" * 590) for i in range(40)]

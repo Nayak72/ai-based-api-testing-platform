@@ -8,14 +8,117 @@ from datetime import UTC, datetime
 import json
 
 from app.executor.metrics import execution_metrics
-from app.safety.redaction import redact, redact_assertion, redact_result, redact_url
+from app.safety.redaction import redact, redact_assertion, redact_result, redact_url, redact_fixtures, redact_fixture_url
 
 
-def _sanitize_result(result) -> dict:
-    return redact_result(result.model_dump(mode="json"))
+def matching_constraint_snapshot(snapshot: dict | None, case_ids: list[str] | None) -> dict | None:
+    """Read only a frozen coverage snapshot bound to the run's approved cases."""
+    if not isinstance(snapshot, dict) or not case_ids or not snapshot.get("suite_hash"):
+        return None
+    saved_ids = snapshot.get("approved_case_ids")
+    if not isinstance(saved_ids, list) or not all(isinstance(value, str) for value in saved_ids):
+        return None
+    return snapshot if set(saved_ids) == set(case_ids) else None
 
 
-def deduplicate_findings(records: list[dict]) -> list[dict]:
+def _fixture_content(value, fixtures):
+    """Mask fixture values in content, including short IDs embedded in prose."""
+    import re
+
+    if isinstance(value, dict):
+        # Replacing two sensitive keys with the same marker can silently discard
+        # evidence. Replace the whole object with an explicit notice instead.
+        if any(isinstance(key, str) and _fixture_content(key, fixtures) != key for key in value):
+            return {"[REDACTED]": "Object withheld because a key contains a fixture value"}
+        return {key: _fixture_content(item, fixtures) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_fixture_content(item, fixtures) for item in value]
+    if isinstance(value, str):
+        from html import unescape
+        from urllib.parse import unquote
+        try:
+            parsed = json.loads(value)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            return json.dumps(_fixture_content(parsed, fixtures), ensure_ascii=False)
+        decoded = value
+        for _ in range(8):
+            newer = unescape(unquote(decoded))
+            if newer == decoded:
+                break
+            decoded = newer
+        else:
+            # Deliberately layered encodings can evade bounded decoding; don't
+            # publish content that cannot be inspected within this limit.
+            if unescape(unquote(decoded)) != decoded:
+                return "[REDACTED: deeply encoded content]"
+        masked = redact_fixtures(decoded, fixtures)
+        for fixture in fixtures:
+            if fixture and len(fixture) < 4:
+                masked = re.sub(r"(?<!\w)" + re.escape(fixture) + r"(?!\w)", "[REDACTED]", masked)
+        # Preserve original formatting unless decoding exposed a fixture.
+        return masked if masked != decoded else value
+    return redact_fixtures(value, fixtures)
+
+
+def _sanitize_result(result, fixtures=()) -> dict:
+    data = redact_result(result.model_dump(mode="json"))
+    if not fixtures:
+        return data
+    data["endpoint_id"] = _fixture_content(data.get("endpoint_id"), fixtures)
+    for key in ("request_sent", "prepared_request", "planned_request"):
+        request = data.get(key)
+        if not isinstance(request, dict):
+            continue
+        for field in ("url", "path"):
+            if isinstance(request.get(field), str):
+                request[field] = redact_fixture_url(request[field], fixtures)
+        for field in ("headers", "query_params", "body", "serialized_body"):
+            if field in request:
+                request[field] = _fixture_content(request[field], fixtures)
+        # Planned legacy evidence contains narrative and knowledge fields that
+        # predate fixture-aware capture. They must be sanitized on every read.
+        if key == "planned_request":
+            for field in ("title", "intent", "endpoint_template", "rag_sources", "required_variables"):
+                if field in request:
+                    if field == "endpoint_template" and isinstance(request[field], str):
+                        request[field] = redact_fixture_url(request[field], fixtures)
+                    else:
+                        request[field] = _fixture_content(request[field], fixtures)
+        evidence = request.get("body_evidence")
+        if isinstance(evidence, dict) and "body_content" in evidence:
+            evidence["body_content"] = _fixture_content(evidence["body_content"], fixtures)
+    response = data.get("response")
+    if isinstance(response, dict):
+        for field in ("headers", "body"):
+            if field in response:
+                response[field] = _fixture_content(response[field], fixtures)
+        evidence = response.get("body_evidence")
+        if isinstance(evidence, dict) and "body_content" in evidence:
+            evidence["body_content"] = _fixture_content(evidence["body_content"], fixtures)
+    for assertion in data.get("assertions") or []:
+        if (assertion.get("assertion") or {}).get("type") == "status_code":
+            continue
+        for field in ("actual", "expected", "message", "evidence", "name", "path"):
+            if field in assertion:
+                assertion[field] = _fixture_content(assertion[field], fixtures)
+        if isinstance(assertion.get("assertion"), dict) and "value" in assertion["assertion"]:
+            assertion["assertion"]["value"] = _fixture_content(assertion["assertion"]["value"], fixtures)
+        if isinstance(assertion.get("assertion"), dict) and "path" in assertion["assertion"]:
+            assertion["assertion"]["path"] = _fixture_content(assertion["assertion"]["path"], fixtures)
+    for field in ("error", "llm_analysis"):
+        if data.get(field) is not None:
+            data[field] = _fixture_content(data[field], fixtures)
+    contract = data.get("validated_contract")
+    if isinstance(contract, dict):
+        for field in list(contract):
+            if field not in {"status", "expected_status", "allowed_statuses", "documented"}:
+                contract[field] = _fixture_content(contract[field], fixtures)
+    return data
+
+
+def deduplicate_findings(records: list[dict], fixtures=()) -> list[dict]:
     """Deduplicate unreviewed rows without discarding explicit review decisions."""
     reviewed = {"confirmed", "dismissed"}
     upgraded = [row for row in records if (row.get("triage_version") or 0) >= 2]
@@ -45,6 +148,29 @@ def deduplicate_findings(records: list[dict]) -> list[dict]:
                                               if isinstance(item, dict)]
         if "finding_id" not in safe:
             safe["finding_id"] = str(row.get("result_id") or row.get("_id"))
+        if fixtures:
+            structural = {"finding_id", "result_id", "user_id", "session_id", "run_id", "evidence_result_ids",
+                          "supporting_case_ids", "confirmation_status", "status", "review_state", "occurrences",
+                          "triage_version", "created_at", "updated_at", "requires_review", "automatic_confirmation",
+                          "interpretation", "finding_type", "classification", "category", "severity", "risk_level", "verdict"}
+            withheld = False
+            for field in list(safe):
+                if field in structural:
+                    continue
+                if _fixture_content(str(field), fixtures) != str(field):
+                    safe.pop(field)
+                    withheld = True
+                    continue
+                if field == "request" and isinstance(safe[field], dict):
+                    request = dict(safe[field])
+                    url = request.pop("url", None)
+                    safe[field] = _fixture_content(request, fixtures)
+                    if isinstance(url, str):
+                        safe[field]["url"] = redact_fixture_url(url, fixtures)
+                else:
+                    safe[field] = _fixture_content(safe[field], fixtures)
+            if withheld:
+                safe["privacy_notice"] = "One or more fields were withheld because their names contain fixture values."
         output.append(safe)
     return output
 
@@ -106,6 +232,11 @@ class AssessmentReportData:
                 "entries": entries if complete else []}
 
     @property
+    def constraint_coverage(self) -> dict | None:
+        """Approval-time snapshot only; historical runs are explicitly unavailable."""
+        return matching_constraint_snapshot(self.run.approved_constraint_coverage, self.run.config.test_case_ids)
+
+    @property
     def correlation(self) -> dict:
         multi = [row for row in self.findings if len(row.get("supporting_case_ids") or []) > 1]
         return {"findings": len(self.findings), "correlated_findings": len(multi),
@@ -163,7 +294,8 @@ class AssessmentReportData:
                                "categories": list(config.categories), "timeout_seconds": config.timeout_seconds,
                                "concurrency": config.concurrency, "max_total_requests": config.max_total_requests}},
             "generation_metrics": self.generation_metrics, "summary": self.summary, "finding_summary": self.finding_summary, "findings": self.findings,
-            "check_coverage": self.check_coverage, "knowledge_usage": self.knowledge_usage, "correlation": self.correlation,
+            "check_coverage": self.check_coverage, "constraint_coverage": self.constraint_coverage,
+            "knowledge_usage": self.knowledge_usage, "correlation": self.correlation,
             "interpretation_summary": self.interpretation_summary,
             "results": [_sanitize_result(result) for result in self.results],
             "owasp_coverage": [item.model_dump(mode="json") for item in self.run.owasp_coverage],
@@ -183,17 +315,25 @@ class AssessmentReportData:
         return {key: counts[key] for key in ("confirmed", "suspected", "inconclusive", "dismissed")}
 
 
-def make_report_data(run, results, findings, disclaimer: str) -> AssessmentReportData:
+def make_report_data(run, results, findings, disclaimer: str, fixtures=()) -> AssessmentReportData:
     from app.db.models import TestResultInDB
     safe_run = run.model_copy(deep=True)
-    safe_run.name = redact(safe_run.name)
+    safe_run.name = _fixture_content(redact(safe_run.name), fixtures)
+    safe_run.approved_constraint_coverage = redact(safe_run.approved_constraint_coverage)
+    coverage = safe_run.approved_constraint_coverage
+    if isinstance(coverage, dict):
+        for entry in coverage.get("entries") or []:
+            if isinstance(entry, dict):
+                for field in ("endpoint_id", "target", "check_id", "constraint", "intent"):
+                    if field in entry:
+                        entry[field] = _fixture_content(entry[field], fixtures)
     for name in ("base_url_override", "spec_base_url"):
         value = getattr(safe_run.config, name, None)
         if value:
-            setattr(safe_run.config, name, redact_url(value))
+            setattr(safe_run.config, name, redact_fixture_url(redact_url(value), fixtures))
     safe_run.config.auth_override = None
     safe_run.config.auth_secondary = None
     safe_run.config.spec_auth_config = None
-    safe_results = [TestResultInDB.model_validate(_sanitize_result(item)) for item in results]
-    return AssessmentReportData(run=safe_run, results=safe_results, findings=deduplicate_findings(findings),
-                      disclaimer=disclaimer, generated_at=datetime.now(UTC))
+    safe_results = [TestResultInDB.model_validate(_sanitize_result(item, fixtures)) for item in results]
+    return AssessmentReportData(run=safe_run, results=safe_results, findings=deduplicate_findings(findings, fixtures),
+                      disclaimer=_fixture_content(disclaimer, fixtures), generated_at=datetime.now(UTC))

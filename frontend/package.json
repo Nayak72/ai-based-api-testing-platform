@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "test:evidence": "node --test tests/evidence-viewer.mjs",
+    "test:spec-upload-auth": "node --test tests/spec-upload-auth.mjs",
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",

@@ -21,19 +21,21 @@ from app.config import get_settings
 from app.db.repositories import spec_repository, test_case_repository
 from app.db.mongo import get_collection
 from app.generators.orchestrator import GenerationOrchestrator
-from app.safety.redaction import redact, redact_assertion, redact_text, redact_url
+from app.safety.redaction import redact, redact_assertion, redact_fixture_url, redact_fixtures, redact_text, redact_url
 
 logger = structlog.get_logger()
 
 router = APIRouter()
 
 
-def _display_parts(tc):
+def _display_parts(tc, fixtures=()):
     """Redact legacy secrets on read without changing stored case content."""
     request = redact(tc.request.model_dump())
-    request["path"] = redact_url(request.get("path") or "")
+    request["path"] = redact_fixture_url(redact_url(request.get("path") or ""), fixtures)
+    for key in ("headers", "query_params", "body"):
+        request[key] = redact_fixtures(request.get(key), fixtures)
     if isinstance(request.get("raw_body"), str):
-        request["raw_body"] = redact_text(request["raw_body"])
+        request["raw_body"] = redact_fixtures(redact_text(request["raw_body"]), fixtures)
     expected = redact(tc.expected.model_dump())
     for key in ("assertions", "assertion_suggestions"):
         cleaned = []
@@ -42,9 +44,34 @@ def _display_parts(tc):
             if any(part in str(item.get("path") or "").casefold() for part in
                    ("password", "secret", "token", "api_key", "api-key", "apikey", "authorization", "cookie")):
                 safe["value"] = "[REDACTED]"
+            safe["value"] = redact_fixtures(safe.get("value"), fixtures)
             cleaned.append(safe)
         expected[key] = cleaned
-    return request, expected, redact(tc.metadata.model_dump())
+    if expected.get("response_schema") is not None:
+        expected["response_schema"] = redact_fixtures(expected["response_schema"], fixtures)
+    metadata = redact(tc.metadata.model_dump())
+    for key in ("rag_sources", "generation", "negative_target", "contract_reference"):
+        metadata[key] = redact_fixtures(metadata.get(key), fixtures)
+    return request, expected, metadata
+
+
+async def _display_fixture_context(cases, user_id, spec_id):
+    """Batch owner/spec scoped session fixtures; missing scopes must fail closed."""
+    ids = {str(case.session_id) for case in cases if case.session_id}
+    if not ids:
+        return {}
+    identifiers = list(ids) + [ObjectId(value) for value in ids if ObjectId.is_valid(value)]
+    owners = [str(user_id)] + ([ObjectId(str(user_id))] if ObjectId.is_valid(str(user_id)) else [])
+    specs = [spec_id, str(spec_id)]
+    cursor = get_collection("sessions").find({"_id": {"$in": identifiers}, "user_id": {"$in": owners},
+                                               "spec_id": {"$in": specs}}, {"path_fixtures": 1})
+    scoped = {}
+    async for session in cursor:
+        values = session.get("path_fixtures", {})
+        if isinstance(values, dict):
+            scoped[str(session["_id"])] = tuple(str(value) for value in values.values()
+                                                if value is not None and str(value))
+    return scoped
 
 
 @router.post("/{spec_id}/test-cases/generate", status_code=status.HTTP_202_ACCEPTED)
@@ -155,6 +182,11 @@ async def generate_test_cases(
                     if code in {"requires_prerequisites", "no_valid_cases", "timeout", "ai_error",
                                 "budget_exhausted", "provider_unavailable"} and code not in progress["error_codes"]:
                         progress["error_codes"] = [*progress["error_codes"], code]
+                    delta = metrics.get("ai_rejection_delta")
+                    if isinstance(delta, dict):
+                        from app.generators.diagnostics import merge_diagnostics
+                        progress["ai_rejection_diagnostics"] = merge_diagnostics(
+                            progress.get("ai_rejection_diagnostics"), delta)
                     if not request.dry_run:
                         # This is a snapshot of all standalone templates, including
                         # cases that existed before this job, not a per-job insert count.
@@ -275,11 +307,16 @@ async def list_test_cases(
         {"_id": obj_id, "user_id": user_id}, {"test_generation_status": 1, "test_generation_error": 1,
             "test_generation_job_id": 1, "test_generation_summary": 1}
     ) or {}
+    fixture_context = await _display_fixture_context(test_cases, user_id, obj_id)
 
     results = []
     for tc in test_cases:
         try:
-            safe_request, safe_expected, safe_metadata = _display_parts(tc)
+            if tc.session_id and str(tc.session_id) not in fixture_context:
+                unreadable += 1
+                continue
+            fixtures = fixture_context.get(str(tc.session_id), ()) if tc.session_id else ()
+            safe_request, safe_expected, safe_metadata = _display_parts(tc, fixtures)
             results.append(TestCaseResponse(
                 id=str(tc.id),
                 spec_id=str(tc.spec_id),
@@ -289,14 +326,14 @@ async def list_test_cases(
                 endpoint_id=tc.endpoint_id,
                 category=tc.category,
                 subcategory=tc.subcategory,
-                title=redact(tc.title),
-                description=redact(tc.description),
+                title=redact_fixtures(redact(tc.title), fixtures),
+                description=redact_fixtures(redact(tc.description), fixtures),
                 request=RequestTemplateSchema(**safe_request),
                 expected=ExpectedResponseSchema(**safe_expected),
                 metadata=TestCaseMetadataSchema(**safe_metadata),
                 created_at=tc.created_at,
                 validation_status=tc.validation_status,
-                validation_errors=redact(tc.validation_errors),
+                validation_errors=redact_fixtures(redact(tc.validation_errors), fixtures),
                 required_fixtures=tc.metadata.required_fixtures,
             ))
         except ValidationError:
@@ -336,7 +373,11 @@ async def get_test_case(spec_id: str, test_case_id: str, user_id: CurrentUserId)
     if not tc or tc.spec_id != spec_obj_id:
         raise HTTPException(status_code=404, detail="Test case not found")
 
-    safe_request, safe_expected, safe_metadata = _display_parts(tc)
+    fixture_context = await _display_fixture_context([tc], user_id, spec_obj_id)
+    if tc.session_id and str(tc.session_id) not in fixture_context:
+        raise HTTPException(status_code=404, detail="Test case not found")
+    fixtures = fixture_context.get(str(tc.session_id), ()) if tc.session_id else ()
+    safe_request, safe_expected, safe_metadata = _display_parts(tc, fixtures)
     return TestCaseResponse(
         id=str(tc.id),
         spec_id=str(tc.spec_id),
@@ -346,14 +387,14 @@ async def get_test_case(spec_id: str, test_case_id: str, user_id: CurrentUserId)
         endpoint_id=tc.endpoint_id,
         category=tc.category,
         subcategory=tc.subcategory,
-        title=redact(tc.title),
-        description=redact(tc.description),
+        title=redact_fixtures(redact(tc.title), fixtures),
+        description=redact_fixtures(redact(tc.description), fixtures),
         request=RequestTemplateSchema(**safe_request),
         expected=ExpectedResponseSchema(**safe_expected),
         metadata=TestCaseMetadataSchema(**safe_metadata),
         created_at=tc.created_at,
         validation_status=tc.validation_status,
-        validation_errors=redact(tc.validation_errors),
+        validation_errors=redact_fixtures(redact(tc.validation_errors), fixtures),
         required_fixtures=tc.metadata.required_fixtures,
     )
 

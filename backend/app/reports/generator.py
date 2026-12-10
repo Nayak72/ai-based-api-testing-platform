@@ -12,9 +12,17 @@ from app.db.models import ReportBase, TestRunInDB
 from app.db.repositories import report_repository, result_repository, run_repository
 from app.executor.metrics import latest_attempts
 from app.safety.redaction import redact
-from app.reports.data import AssessmentReportData, make_report_data
+from app.reports.data import AssessmentReportData, make_report_data, _fixture_content
 
 logger = structlog.get_logger()
+
+
+class ReportPrivacyError(Exception):
+    """Privacy context could not be verified; never include fixture values."""
+
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class ReportGenerator:
@@ -62,6 +70,7 @@ class ReportGenerator:
 
         report_base = ReportBase(run_id=run_id, user_id=user_id, format=format, version=report.report_id,
             session_id=run.config.session_id, json_path=str(json_path), report_data_hash=hashlib.sha256(encoded).hexdigest(),
+            fixture_privacy_version=2,
             formats_available=["html", "json"] + (["pdf"] if pdf_path else []),
             generation_status="partial" if errors else "completed", generation_errors=errors)
         await report_repository.create(
@@ -81,20 +90,35 @@ class ReportGenerator:
             logger.error("Run not found for report", run_id=str(run_id))
             raise ValueError("Run not found")
 
-        results = await result_repository.all_by_run(run_id)
         from app.db.mongo import get_collection
+        session_id = run.config.session_id
+        session = None
+        fixtures = ()
+        if session_id:
+            if not ObjectId.is_valid(session_id):
+                raise ReportPrivacyError(409, "The associated session is unavailable; restore it before regenerating this report")
+            try:
+                session = await get_collection("sessions").find_one(
+                    {"_id": ObjectId(session_id), "user_id": user_id},
+                    {"specification_hash": 1, "suite_version": 1, "approved_suite_hash": 1,
+                     "ai_config_snapshot": 1, "stages": 1, "generation_metrics": 1, "generation_strategy": 1,
+                     "plan.knowledge_version": 1, "plan.retrieval_activity": 1, "plan.planning_metrics": 1,
+                     "approved_execution_requirements": 1, "assessment_context.knowledge_version": 1, "path_fixtures": 1})
+            except Exception:
+                raise ReportPrivacyError(503, "Report privacy context is temporarily unavailable; try again") from None
+            if session is None:
+                raise ReportPrivacyError(409, "The associated session is unavailable; restore it before regenerating this report")
+            raw_fixtures = session.get("path_fixtures") or {}
+            if not isinstance(raw_fixtures, dict) or any(not isinstance(value, (str, int, float)) or isinstance(value, bool)
+                                                         for value in raw_fixtures.values()):
+                raise ReportPrivacyError(409, "The session fixture context cannot be verified; review it before regenerating")
+            fixtures = tuple(str(value) for value in raw_fixtures.values() if str(value))
+        results = await result_repository.all_by_run(run_id)
         findings = await get_collection("assessment_findings").find({
             "run_id": {"$in": [str(run.id), run.id]}, "user_id": {"$in": [str(user_id), user_id]},
         }).to_list(length=10000)
-        data = make_report_data(run, results, findings, self.settings.report_disclaimer)
-        session_id = run.config.session_id
-        if session_id and ObjectId.is_valid(session_id):
-            session = await get_collection("sessions").find_one(
-                {"_id": ObjectId(session_id), "user_id": user_id},
-                {"specification_hash": 1, "suite_version": 1, "approved_suite_hash": 1,
-                 "ai_config_snapshot": 1, "stages": 1, "generation_metrics": 1, "generation_strategy": 1,
-                 "plan.knowledge_version": 1, "plan.retrieval_activity": 1, "plan.planning_metrics": 1,
-                 "approved_execution_requirements": 1, "assessment_context.knowledge_version": 1})
+        data = make_report_data(run, results, findings, self.settings.report_disclaimer, fixtures)
+        if session_id:
             if session:
                 snapshot = session.get("ai_config_snapshot") or {}
                 calls = await get_collection("ai_calls").find({"session_id": session_id},
@@ -105,7 +129,12 @@ class ReportGenerator:
                      "ai_selected": 1, "coverage": 1, "timings": 1, "ai_calls": 1, "provider": 1, "model": 1,
                      "generation_cache_hits": 1, "generation_cache_lookups": 1, "retrieval_cache_hits": 1,
                      "retrieval_operations": 1, "workflows": 1, "strategy": 1, "error": 1}).to_list(length=10000)
+                for unit in units:
+                    for field in ("retrieval_activity", "workflows", "error", "coverage", "endpoint_id"):
+                        if field in unit:
+                            unit[field] = _fixture_content(unit[field], fixtures)
                 plan = session.get("plan") or {}
+                frozen_constraints = data.constraint_coverage
                 data.assessment = redact({
                     "session_id": session_id, "specification_hash": session.get("specification_hash"),
                     "suite_version": session.get("suite_version"), "approved_suite_hash": session.get("approved_suite_hash"),
@@ -116,9 +145,10 @@ class ReportGenerator:
                     "generation_metrics": session.get("generation_metrics"),
                     "knowledge_version": (session.get("assessment_context") or {}).get("knowledge_version")
                     or plan.get("knowledge_version"),
-                    "planning_retrieval": plan.get("retrieval_activity") or [],
+                    "planning_retrieval": _fixture_content(plan.get("retrieval_activity") or [], fixtures),
                     "planning_metrics": plan.get("planning_metrics"),
-                    "execution_requirements": session.get("approved_execution_requirements") or [],
+                    "execution_requirements": _fixture_content(session.get("approved_execution_requirements") or [], fixtures),
+                    "approved_constraint_coverage": frozen_constraints,
                     "stages": {key: {field: stage.get(field) for field in ("status", "started_at", "finished_at")}
                                for key, stage in (session.get("stages") or {}).items() if isinstance(stage, dict)},
                 })
@@ -189,7 +219,7 @@ class ReportGenerator:
             generation_metrics=report.generation_metrics, assessment=report.assessment, retrieval_activity=report.retrieval_activity,
             findings=report.findings,
             finding_summary=report.finding_summary,
-            check_coverage=report.check_coverage, knowledge_usage=report.knowledge_usage,
+            check_coverage=report.check_coverage, constraint_coverage=report.constraint_coverage, knowledge_usage=report.knowledge_usage,
             correlation=report.correlation, interpretation_summary=report.interpretation_summary,
             generated_at=report.generated_at.isoformat(),
             # Embed the stylesheet so downloaded HTML is self-contained and

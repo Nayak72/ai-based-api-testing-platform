@@ -387,6 +387,8 @@ class TestRunBase(BaseModel):
     name: str
     trigger: str = "manual"
     config: RunConfig
+    # Captured by the session pipeline at creation; absent on older runs.
+    approved_constraint_coverage: dict | None = None
 
 
 class TestRunCreate(TestRunBase):
@@ -540,6 +542,7 @@ class ReportBase(BaseModel):
     session_id: str | None = None
     json_path: str | None = None
     report_data_hash: str | None = None
+    fixture_privacy_version: int | None = None
     formats_available: list[str] = Field(default_factory=list)
     generation_status: str | None = None
     generation_errors: dict[str, str] = Field(default_factory=dict)

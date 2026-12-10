@@ -51,6 +51,25 @@ def test_complete_cached_artifact_is_checked_for_unconventional_fixture_values(f
     assert not cacheable(item, fixture_values=[value])
 
 
+@pytest.mark.parametrize("encoded,fixture", [
+    ("opaque=private%20value", "private value"),
+    (r"opaque=\u0037\u0036\u0035\u0034\u0033\u0032\u0031", "7654321"),
+    ("opaque=1", "1"),
+    ("opaque=private%2520value", "private value"),
+    ("opaque=private%2525252520value", "private value"),
+])
+def test_encoded_or_embedded_fixture_values_cannot_be_cached(encoded, fixture):
+    item = case()
+    item.metadata.generation["unconventional"] = encoded
+    assert not cacheable(item, fixture_values=[fixture])
+
+
+def test_fixture_embedded_in_dictionary_key_cannot_be_cached():
+    item = case()
+    item.metadata.generation["private%20value"] = "data"
+    assert not cacheable(item, fixture_values=["private value"])
+
+
 @pytest.mark.asyncio
 async def test_fallback_and_mixed_provider_results_are_not_reused_as_primary():
     mongomock = pytest.importorskip("mongomock_motor")

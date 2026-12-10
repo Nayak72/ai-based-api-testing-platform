@@ -19,7 +19,8 @@ async def test_filters_validation_and_redacts_legacy_case_without_modification(m
     db = mongomock_motor.AsyncMongoMockClient()["validation_listing"]
     monkeypatch.setattr(mongo, "_db", db)
     monkeypatch.setattr(test_case_repository, "_collection", db.test_cases)
-    owner, spec_id = ObjectId(), ObjectId()
+    owner, spec_id, session_id = ObjectId(), ObjectId(), ObjectId()
+    await db.sessions.insert_one({"_id": session_id, "user_id": owner, "spec_id": spec_id, "path_fixtures": {}})
     ids = [ObjectId(), ObjectId(), ObjectId()]
     base = {"spec_id": spec_id, "endpoint_id": "get_items", "category": "functional", "subcategory": "success",
             "title": "Fixture", "description": "example", "created_at": datetime.now(UTC),
@@ -31,7 +32,7 @@ async def test_filters_validation_and_redacts_legacy_case_without_modification(m
             "metadata": {"generated_by": "deterministic", "generation_prompt_hash": "x", "tokens_used": None,
                          "request_hash": "x", "generation": {"token": "metadata-secret"}}}
     await db.test_cases.insert_many([{**base, "_id": ids[0], "session_id": None, "validation_status": "valid"},
-        {**base, "_id": ids[1], "session_id": "session", "validation_status": "invalid",
+        {**base, "_id": ids[1], "session_id": str(session_id), "validation_status": "invalid",
          "validation_errors": ["A verified fixture is required or invalid."]}, {**base, "_id": ids[2]}])
     monkeypatch.setattr(spec_repository, "get_by_id", AsyncMock(return_value=SimpleNamespace(status="ready")))
 

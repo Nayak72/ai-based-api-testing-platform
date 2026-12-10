@@ -89,6 +89,10 @@ class RunContext:
 
         self.encrypted_auth: dict[str, tuple[str, str]] = {}
         self.known_secrets: set[str] = set()
+        # Fixture values have different matching rules from auth credentials:
+        # short identifiers must not erase digits throughout an entire URL.
+        self.known_fixtures: set[str] = set()
+        self.workflow_extractions: dict[str, dict] = {}
         # Remaining HTTP dispatches; ``None`` means the caller does not enforce a budget.
         self.dispatch_budget: int | None = None
         self.journal = None
@@ -211,6 +215,8 @@ class RunOrchestrator:
                 )
                 if not session:
                     raise RuntimeError("An approved active session is required for execution")
+                context.known_fixtures.update(str(value) for value in (session.get("path_fixtures") or {}).values()
+                                              if value is not None and str(value))
                 if run.config.auth_secret_ref:
                     if run.config.auth_secret_ref != run.config.session_id:
                         raise ValueError("Credential reference is outside the approved session")

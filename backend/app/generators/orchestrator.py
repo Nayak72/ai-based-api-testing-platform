@@ -381,11 +381,33 @@ class GenerationOrchestrator:
             for case in baseline:
                 case.session_id, case.unit_id = session_id, unit_id
             new_baseline = baseline
-            if regeneration_category is not None and session_id and not dry_run:
+            # An interrupted/degraded endpoint can already contain AI batches
+            # from an earlier attempt. Rehydrate those durable cases before
+            # calculating gaps; otherwise a retry drops their coverage and may
+            # regenerate or overwrite already accepted work. Targeted suite
+            # regeneration uses the same preservation rule.
+            retrying_unit = bool(unit and (unit.get("attempts", 0) or
+                                         unit.get("status") in {"failed", "degraded", "running"}))
+            if session_id and not dry_run and (regeneration_category is not None or retrying_unit):
                 existing_cases = await test_case_repository.list_by_session(session_id, endpoint_id=endpoint_id)
                 existing_keys = {(case.category, case.subcategory, case.metadata.request_hash) for case in existing_cases}
                 new_baseline = [case for case in baseline if
                                 (case.category, case.subcategory, case.metadata.request_hash) not in existing_keys]
+                # Stored AI coverage labels are claims, not proof. Re-evaluate
+                # them against the current contract and prerequisites in memory
+                # without changing the persisted historical case.
+                from app.generators.coverage import attribute_ai_case
+                for index, case in enumerate(existing_cases):
+                    if case.metadata.generated_by == "deterministic" or (regeneration_category is not None and
+                                                                         case.category != regeneration_category):
+                        continue
+                    safe_case = case.model_copy(deep=True)
+                    verified, unverified = attribute_ai_case(safe_case, checks, endpoint)
+                    safe_case.metadata.coverage_check_ids = verified
+                    safe_case.metadata.generation["verified_coverage_check_ids"] = verified
+                    safe_case.metadata.generation["unverified_coverage_check_ids"] = list(dict.fromkeys(
+                        (safe_case.metadata.generation.get("unverified_coverage_check_ids") or []) + unverified))
+                    existing_cases[index] = safe_case
                 baseline = existing_cases + new_baseline
             new_baseline_objects = {id(case) for case in new_baseline}
             accepted: set = set()
@@ -444,12 +466,6 @@ class GenerationOrchestrator:
                     raise
                 except (ProviderError, ValueError, TimeoutError, RuntimeError) as exc:
                     code = getattr(exc, "code", None) or ("timeout" if isinstance(exc, TimeoutError) else "ai_error")
-                    record["ai_rejection_diagnostics"]["unknown_responses"] += 1
-                    if unit:
-                        await generation_unit_repository.collection.update_one({"_id": unit["_id"]},
-                            {"$set": {"ai_rejection_diagnostics": record["ai_rejection_diagnostics"]}})
-                    await report(ENDPOINT_UNIT, "progress", "AI generation unavailable",
-                                 {"ai_rejection_delta": {"unknown_responses": 1}})
                     record["error_code"] = code
                     if accepted and self.settings.ai_failure_policy == "deterministic":
                         record["status"] = "degraded"
@@ -629,8 +645,28 @@ class GenerationOrchestrator:
                                          fixtures=context.declared_fixtures, passages=passages, max_cases=budget,
                                          knowledge_version=knowledge_version)
             started = perf_counter()
-            async with asyncio.timeout(self.settings.unit_deadline_seconds):
-                result = await _race_cancel(call, cancel_token)
+            try:
+                async with asyncio.timeout(self.settings.unit_deadline_seconds):
+                    result = await _race_cancel(call, cancel_token)
+            except (ProviderError, ValueError, TimeoutError, RuntimeError) as exc:
+                from app.generators.diagnostics import merge_diagnostics
+                from app.generators.enhancer import PromptBuildError
+                if isinstance(exc, PromptBuildError):
+                    category = "preflight_failures"
+                elif isinstance(exc, ProviderError) and exc.code in {"budget_exhausted", "budget_unavailable", "invalid_request"}:
+                    category = "admission_failures"
+                else:
+                    # This is a failed enhancement call, not a claim about the
+                    # number of actual provider attempts; the ledger records those.
+                    category = "unknown_responses"
+                delta = {category: 1}
+                diagnostics = merge_diagnostics(record.get("ai_rejection_diagnostics"), delta)
+                record["ai_rejection_diagnostics"] = diagnostics
+                if unit and not dry_run:
+                    await generation_unit_repository.collection.update_one({"_id": unit["_id"]},
+                        {"$set": {"ai_rejection_diagnostics": diagnostics}})
+                await report(ENDPOINT_UNIT, "progress", "AI generation unavailable", {"ai_rejection_delta": delta})
+                raise
             timings.add("ai_inference_ms", (perf_counter() - started) * 1000)
             record["ai_calls"] += 1
             self.counters["ai_calls"] += 1
@@ -650,23 +686,21 @@ class GenerationOrchestrator:
                               if result.provider and snapshot.get("provider") else None))
             before = len(stored)
             remaining, semantic_rejections, semantic_codes = await commit(result.cases, diagnose_ai=True)
-            structural = Counter(item.get("code", "invalid_structure") for item in getattr(result, "rejected", []))
+            early = Counter(item.get("code", "invalid_structure") for item in getattr(result, "rejected", []))
             allowed_codes = {"invalid_structure", "invalid_coverage_target", "invalid_scenario_intent", "identity_mismatch",
                              "identity_unavailable", "invalid_request_method", "invalid_expected_status", "invalid_request_body"}
-            structural = Counter({key: count for key, count in structural.items() if key in allowed_codes})
+            early = Counter({key: count for key, count in early.items() if key in allowed_codes})
             raw = getattr(result, "raw_scenarios", 0)
             raw = raw if isinstance(raw, int) and raw >= 0 else 0
-            structural_count = sum(structural.values())
+            structural_count = sum(early[key] for key in ("invalid_structure", "invalid_request_body"))
+            early_semantic_count = sum(early.values()) - structural_count
             delta = {"raw_model_scenarios": raw, "structurally_rejected": structural_count,
-                     "semantically_rejected": semantic_rejections,
-                     "uninspected_scenarios": max(0, raw - len(result.cases) - structural_count),
-                     "reason_counts": dict(structural + semantic_codes)}
-            diagnostics = record.setdefault("ai_rejection_diagnostics", {"raw_model_scenarios": 0,
-                "structurally_rejected": 0, "semantically_rejected": 0, "uninspected_scenarios": 0,
-                "unknown_responses": 0, "reason_counts": {}})
-            for key in ("raw_model_scenarios", "structurally_rejected", "semantically_rejected", "uninspected_scenarios"):
-                diagnostics[key] += delta[key]
-            diagnostics["reason_counts"] = dict(Counter(diagnostics["reason_counts"]) + Counter(delta["reason_counts"]))
+                     "semantically_rejected": semantic_rejections + early_semantic_count,
+                     "uninspected_scenarios": max(0, raw - len(result.cases) - sum(early.values())),
+                     "reason_counts": dict(early + semantic_codes)}
+            from app.generators.diagnostics import merge_diagnostics
+            diagnostics = merge_diagnostics(record.get("ai_rejection_diagnostics"), delta)
+            record["ai_rejection_diagnostics"] = diagnostics
             if unit and not dry_run:
                 await generation_unit_repository.collection.update_one({"_id": unit["_id"]},
                     {"$set": {"ai_rejection_diagnostics": diagnostics}})

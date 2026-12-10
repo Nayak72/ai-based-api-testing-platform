@@ -253,11 +253,15 @@ async def run_workflow_cases(
     async def finish(case_id: str, result: TestResultBase) -> None:
         # The executor saw a resolved copy. Keep the approved template separately.
         if by_id[case_id].metadata.depends_on or result.planned_request is None:
-            result.planned_request = planned_request(by_id[case_id], configured_secrets(context))
+            result.planned_request = planned_request(by_id[case_id], configured_secrets(context),
+                                                     getattr(context, "known_fixtures", ()))
         new_variables: dict[str, Any] = {}
         if result.status == "passed":
             try:
-                new_variables = extract_variables(by_id[case_id], result)
+                transient = getattr(context, "workflow_extractions", {})
+                new_variables = transient.pop(result.attempt_id, None)
+                if new_variables is None:
+                    new_variables = extract_variables(by_id[case_id], result)
             except (ValueError, TypeError, KeyError, json.JSONDecodeError):
                 result = result.model_copy(update={"status": "error", "error": "Workflow extraction failed or was unavailable"})
         saved = await persist(result)

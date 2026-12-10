@@ -32,6 +32,10 @@ async def test_result_detail_returns_only_owned_findings_and_deterministic_summa
     monkeypatch.setattr(mongo, "_db", database)
     owner, outsider, run_id, result_id = ObjectId(), ObjectId(), ObjectId(), ObjectId()
     run = TestRunInDB(_id=run_id, user_id=owner, spec_id=ObjectId(), name="Fixture", config=RunConfig())
+    session_id = ObjectId()
+    run.config.session_id = str(session_id)
+    await database.sessions.insert_one({"_id": session_id, "user_id": owner, "spec_id": run.spec_id,
+                                        "path_fixtures": {}})
     result = TestResultInDB(_id=result_id, run_id=run_id, test_case_id=ObjectId(), endpoint_id="GET /items",
                             category="functional", status="failed",
                             response={"status_code": 500, "duration_ms": 1},

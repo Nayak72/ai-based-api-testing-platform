@@ -44,3 +44,29 @@ def test_prompt_requires_exact_supplied_provenance_ids():
     assert 'reference id="known-id"' in prompt
     assert "never invent, alter or infer IDs" in prompt
     assert "copy its exact id" in prompt
+
+
+def test_prompt_preserves_response_schema_and_required_headers():
+    import json
+    from app.generators.enhancer import contract_summary
+
+    response_schema = {"type": "object", "required": ["item"], "properties": {
+        "item": {"type": "object", "properties": {"state": {"type": "string", "enum": ["new", "done"]}}}}}
+    endpoint = {"endpoint_id": "get_items", "method": "GET", "path": "/items", "responses": {
+        "200": {"description": "ok", "headers": {"X-Request-Id": {"required": True, "schema": {"type": "string"}}},
+                "content": {"application/json": {"schema": response_schema}}}}}
+    summary = json.loads(contract_summary(endpoint))
+    assert summary["responses"]["200"]["schema"] == response_schema
+    assert summary["responses"]["200"]["headers"]["X-Request-Id"]["required"] is True
+
+
+def test_prompt_fails_closed_when_essential_response_contract_cannot_fit():
+    import pytest
+    from app.generators.enhancer import contract_summary
+
+    schema = {"type": "object", "properties": {f"field_{i}": {"type": "string", "maxLength": 25}
+                                               for i in range(250)}}
+    endpoint = {"endpoint_id": "get_items", "method": "GET", "path": "/items", "responses": {
+        "200": {"content": {"application/json": {"schema": schema}}}}}
+    with pytest.raises(ValueError, match="bounded generation context"):
+        contract_summary(endpoint)

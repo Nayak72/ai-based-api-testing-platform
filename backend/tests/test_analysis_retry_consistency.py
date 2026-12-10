@@ -27,9 +27,10 @@ async def test_retry_preserves_explanations_and_report_versions_without_executin
     monkeypatch.setattr(mongo, "_db", database)
     monkeypatch.setattr(run_repository, "_collection", database.test_runs)
     monkeypatch.setattr(report_repository, "_collection", database.reports)
-    owner, other, run_id, result_id = ObjectId(), ObjectId(), ObjectId(), ObjectId()
-    await database.test_runs.insert_one({"_id": run_id, "user_id": owner, "spec_id": ObjectId(), "name": "Fixture",
-                                         "status": "completed", "config": RunConfig(session_id="fixture-session").model_dump()})
+    owner, other, run_id, result_id, session_id, spec_id = (ObjectId() for _ in range(6))
+    await database.sessions.insert_one({"_id": session_id, "user_id": owner, "spec_id": spec_id, "path_fixtures": {}})
+    await database.test_runs.insert_one({"_id": run_id, "user_id": owner, "spec_id": spec_id, "name": "Fixture",
+                                         "status": "completed", "config": RunConfig(session_id=str(session_id)).model_dump()})
     result = TestResultInDB(_id=result_id, run_id=run_id, test_case_id=ObjectId(), endpoint_id="GET /items",
                             category="functional", status="failed", response={"status_code": 500, "duration_ms": 1})
     monkeypatch.setattr(result_repository, "get_by_id", AsyncMock(return_value=result))

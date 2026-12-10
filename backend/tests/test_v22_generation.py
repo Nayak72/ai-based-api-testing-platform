@@ -217,7 +217,9 @@ async def test_enhancer_case_specific_attribution_and_suggestions():
                 "responses": {"201": {}, "400": {}, "401": {}}, "security_requirements": [{"bearer": []}]}
     gap = CheckApplicability(check_id="security.mass_assignment", endpoint_id="post_orders", category="security",
                              status="applicable", reason="", evidence_requirements=list(CHECKS["security.mass_assignment"].evidence_requirements))
-    supplied = {"supplied-1": RetrievedChunk(id="supplied-1", collection="owasp_kb", score=1, metadata={},
+    supplied = {"supplied-1": RetrievedChunk(id="supplied-1", collection="owasp_kb", score=1,
+                                             metadata={"document_version": "doc-v1", "content_hash": "chunk-hash",
+                                                       "chunking_version": "section-v1"},
                                              text="Mass assignment privileged role property admin"),
                 "unrelated": RetrievedChunk(id="unrelated", collection="http_kb", score=1, metadata={},
                                             text="Caching headers and ETag revalidation")}
@@ -226,6 +228,10 @@ async def test_enhancer_case_specific_attribution_and_suggestions():
                                      identities={"primary": True}, supplied=supplied)
     generation = case.metadata.generation
     assert generation["validated_reference_ids"] == ["supplied-1"]
+    import hashlib
+    reference = case.metadata.rag_sources[0]
+    assert reference["document_version"] == "doc-v1" and reference["content_hash"] == "chunk-hash"
+    assert reference["supplied_excerpt_hash"] == "sha256:" + hashlib.sha256(supplied["supplied-1"].text.encode()).hexdigest()
     assert generation["unverified_reference_ids"] == ["unrelated"] and generation["rejected_reference_ids"] == ["invented-9"]
     assert [a.origin for a in case.expected.assertions] == ["model_suggestion"] and generation["rejected_assertion_suggestions"] == 1
     assert case.expected.allowed_status_codes == [400, 201]

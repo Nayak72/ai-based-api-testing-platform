@@ -111,7 +111,7 @@ class SuiteRegeneration(BaseModel):
     model_config = ConfigDict(extra="forbid")
     suite_version: int
     endpoint_id: str = Field(min_length=1, max_length=256)
-    category: Literal["functional", "edge", "malformed"]
+    category: Literal["functional", "edge", "malformed", "security"]
     authorize: Literal[True]
     bypass_cache: bool = True
 
@@ -472,10 +472,18 @@ async def _review_suite_locked(session_id: str, user_id):
         raise HTTPException(status_code=409, detail="Suite changed during review; reload before continuing")
     from app.agents.suite_review import suite_coverage
     from app.generators.constraint_coverage import input_constraint_coverage
+    from app.generators.diagnostics import merge_diagnostics
     constraint_coverage = input_constraint_coverage(validation.endpoints, doc.get("plan") or {},
                                                     [tc for tc in cases if not workflow_errors.get(str(tc.id))], validation)
+    diagnostic_rows = await get_collection("generation_units").find(
+        {"session_id": session_id, "ai_rejection_diagnostics": {"$exists": True}},
+        {"_id": 0, "ai_rejection_diagnostics": 1}).to_list(length=10000)
+    diagnostics = None
+    for row in diagnostic_rows:
+        diagnostics = merge_diagnostics(diagnostics, row.get("ai_rejection_diagnostics"))
     return {"suite_version": doc.get("suite_version", 0), "cases": suite,
             "coverage": await suite_coverage(session_id), "generation_metrics": doc.get("generation_metrics"),
+            "ai_rejection_diagnostics": diagnostics,
             "constraint_coverage": constraint_coverage,
             "validation_context": validation.fingerprint()}
 
@@ -487,7 +495,7 @@ async def regenerate_suite(
     background_tasks: BackgroundTasks,
     user_id: CurrentUserId,
 ):
-    """Explicitly regenerate one non-security functional contract category for review."""
+    """Regenerate a planned endpoint category in an editable, unexecuted suite."""
     from app.agents.suite_review import suite_lock
 
     async with suite_lock(session_id):
@@ -500,8 +508,9 @@ async def regenerate_suite(
                 or doc.get("suite_version") != body.suite_version or doc.get("suite_approved") is True
                 or "suite_write_pending" in doc or doc.get("run_id")):
             raise HTTPException(status_code=409, detail="Suite is stale, approved, executing, or unavailable")
-        if body.category not in {"functional", "edge", "malformed"}:
-            raise HTTPException(status_code=422, detail="Only functional, edge, and malformed regeneration is allowed")
+        if body.category == "security" and doc.get("mode") == TargetPolicy.ONLINE \
+                and doc.get("owned_host_attestation") is not True:
+            raise HTTPException(status_code=403, detail="Online security regeneration requires ownership attestation")
         from app.config import get_settings
         if get_settings().ai_generation_strategy == "legacy_category":
             raise HTTPException(status_code=409, detail="Targeted regeneration is unavailable with the legacy generation strategy")
@@ -533,7 +542,8 @@ async def regenerate_suite(
                       "category": body.category, "bypass_cache": body.bypass_cache, "status": "pending",
                       "authorized_at": datetime.datetime.now(datetime.UTC)}},
              "$unset": {"approved_test_case_ids": "", "approved_suite_hash": "", "approved_suite_snapshot": "",
-                        "approved_execution_requirements": "", "approved_validation_context": ""},
+                        "approved_execution_requirements": "", "approved_validation_context": "",
+                        "approved_constraint_coverage": ""},
              "$inc": {"suite_version": 1}},
         )
         if claimed.modified_count != 1:
@@ -584,11 +594,22 @@ async def _approve_suite_locked(session_id: str, body: SuiteApproval, background
             invalid[case["id"]] = errors
     if invalid:
         raise HTTPException(status_code=422, detail={"message": "Selected cases require correction", "cases": invalid})
+    from app.generators.constraint_coverage import input_constraint_coverage
+    from app.safety.redaction import redact_fixtures
+
+    frozen_hash = suite_hash(suite)
+    frozen_constraints = input_constraint_coverage(validation.endpoints, doc.get("plan") or {}, selected, validation)
+    fixture_values = tuple((doc.get("path_fixtures") or {}).values())
+    for entry in frozen_constraints["entries"]:
+        for field in ("endpoint_id", "target", "check_id", "constraint", "intent"):
+            entry[field] = redact_fixtures(entry[field], fixture_values)
+    frozen_constraints.update(suite_version=body.suite_version, approved_case_ids=sorted(ids), suite_hash=frozen_hash)
     updated = await get_collection("sessions").update_one(
         {"_id": obj_id, "user_id": user_id, "status": "waiting_approval", "waiting_reason": "suite_approval", "suite_version": body.suite_version,
          "suite_write_pending": {"$exists": False}},
-        {"$set": {"suite_approved": True, "approved_test_case_ids": sorted(ids), "approved_suite_hash": suite_hash(suite),
+        {"$set": {"suite_approved": True, "approved_test_case_ids": sorted(ids), "approved_suite_hash": frozen_hash,
                    "approved_suite_snapshot": [tc.model_dump(by_alias=True) for tc in selected],
+                   "approved_constraint_coverage": frozen_constraints,
                    # Frozen with the suite: the requirements execution and reporting rely on.
                    "approved_execution_requirements": execution_requirements(selected),
                    "approved_validation_context": validation.fingerprint(),

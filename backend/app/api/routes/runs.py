@@ -20,7 +20,7 @@ from app.api.schemas.runs import (
 )
 from app.db.repositories import result_repository, run_repository, spec_repository
 from app.executor.runner import RunOrchestrator
-from app.safety.redaction import redact, redact_result, redact_url
+from app.safety.redaction import redact, redact_url
 
 logger = structlog.get_logger()
 
@@ -50,12 +50,39 @@ def _run_response(run) -> RunResponse:
     )
 
 
-def _result_response(result) -> ResultResponse:
-    data = redact_result(result.model_dump(mode="json"))
+def _result_response(result, fixtures=()) -> ResultResponse:
+    from app.reports.data import _sanitize_result
+    data = _sanitize_result(result, fixtures)
     data["id"] = str(result.id)
     data["run_id"] = str(result.run_id)
     data["test_case_id"] = str(result.test_case_id)
     return ResultResponse(**data)
+
+
+async def _result_fixture_context(run, user_id) -> tuple[str, ...]:
+    """Resolve fixture redaction context only inside the owner/spec scope."""
+    session_id = run.config.session_id
+    if not session_id:
+        # Sessionless legacy runs are readable, but have no fixture values to recover.
+        return ()
+    if not ObjectId.is_valid(str(session_id)):
+        raise HTTPException(status_code=409, detail="The associated session is unavailable; restore it to view protected evidence")
+    from app.db.mongo import get_collection
+    try:
+        session = await get_collection("sessions").find_one({
+            "_id": {"$in": [ObjectId(str(session_id)), str(session_id)]},
+            "user_id": {"$in": [user_id, str(user_id)]},
+            "spec_id": {"$in": [run.spec_id, str(run.spec_id)]},
+        }, {"path_fixtures": 1})
+    except Exception:
+        raise HTTPException(status_code=503, detail="Evidence privacy context is temporarily unavailable; try again") from None
+    if session is None:
+        raise HTTPException(status_code=409, detail="The associated session is unavailable; restore it to view protected evidence")
+    values = session.get("path_fixtures", {})
+    if not isinstance(values, dict) or any(not isinstance(value, (str, int, float)) or isinstance(value, bool)
+                                           for value in values.values()):
+        raise HTTPException(status_code=409, detail="Session fixture context cannot be verified")
+    return tuple(str(value) for value in values.values() if str(value))
 
 
 @router.post("", response_model=RunResponse, status_code=status.HTTP_201_CREATED)
@@ -142,12 +169,13 @@ async def list_results(
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
 
+    fixtures = await _result_fixture_context(run, user_id)
     skip = (page - 1) * page_size
     results = await result_repository.list_by_run(run_obj_id, status_filter, category, skip, page_size)
     total = await result_repository.count_by_run(run_obj_id, status_filter, category)
 
     return ResultListResponse(
-        results=[_result_response(r) for r in results],
+        results=[_result_response(r, fixtures) for r in results],
         total=total,
         page=page,
         page_size=page_size,
@@ -170,8 +198,12 @@ async def get_result(run_id: str, result_id: str, user_id: CurrentUserId):
     if not result or result.run_id != run_obj_id:
         raise HTTPException(status_code=404, detail="Result not found")
 
-    detail = _result_response(result)
-    detail.attempt_history = await result_repository.attempt_history(run_obj_id, result.test_case_id)
+    fixtures = await _result_fixture_context(run, user_id)
+    detail = _result_response(result, fixtures)
+    from app.safety.redaction import redact_fixtures
+    history = await result_repository.attempt_history(run_obj_id, result.test_case_id)
+    detail.attempt_history = [{**entry, **{field: redact_fixtures(entry[field], fixtures)
+                               for field in ("status", "dispatch_state") if field in entry}} for entry in history]
     from app.analyzer.result_analysis import build_result_analysis
     from app.db.mongo import get_collection
 
@@ -182,7 +214,11 @@ async def get_result(run_id: str, result_id: str, user_id: CurrentUserId):
         "user_id": {"$in": [str(user_id), user_id]},
         "evidence_result_ids": {"$in": [str(result_obj_id), result_obj_id]},
     }).to_list(length=1000)
-    detail.analysis = build_result_analysis(result, run, findings)
+    from app.reports.data import deduplicate_findings
+    safe_findings = [item for finding in findings for item in deduplicate_findings([finding], fixtures)]
+    safe_result = result.model_copy(update={"error": redact_fixtures(result.error, fixtures)})
+    safe_run = run.model_copy(update={"analysis_error": redact_fixtures(run.analysis_error, fixtures)})
+    detail.analysis = build_result_analysis(safe_result, safe_run, safe_findings)
     return detail
 
 
@@ -196,7 +232,6 @@ async def cancel_run(run_id: str, user_id: CurrentUserId):
     run = await run_repository.get_by_id(obj_id, user_id)
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
-
     if run.status not in ("pending", "running"):
         raise HTTPException(status_code=400, detail=f"Cannot cancel run in status: {run.status}")
 
@@ -265,8 +300,11 @@ async def review_finding(run_id: str, finding_id: str, body: FindingReview, user
     run = await run_repository.get_by_id(obj_id, user_id)
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
+    fixtures = await _result_fixture_context(run, user_id)
+    from app.reports.data import deduplicate_findings
+    from app.safety.redaction import redact_fixtures
     reopened = body.decision == "reopened"
-    fields = {"review_state": "unreviewed" if reopened else "reviewed", "reviewer_note": body.note,
+    fields = {"review_state": "unreviewed" if reopened else "reviewed", "reviewer_note": redact_fixtures(body.note, fixtures),
               "reviewed_at": datetime.now(UTC)}
     if not reopened:
         fields.update(confirmation_status=body.decision, status=body.decision)
@@ -275,4 +313,4 @@ async def review_finding(run_id: str, finding_id: str, body: FindingReview, user
         projection={"_id": 0}, return_document=True)
     if not updated:
         raise HTTPException(status_code=404, detail="Finding not found")
-    return updated
+    return deduplicate_findings([updated], fixtures)[0]

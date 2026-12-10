@@ -1,5 +1,16 @@
 import { api } from './client'
 
+export interface AIRejectionDiagnostics {
+  raw_model_scenarios: number
+  structurally_rejected: number
+  semantically_rejected: number
+  uninspected_scenarios: number
+  unknown_responses: number
+  preflight_failures?: number
+  admission_failures?: number
+  reason_counts: Record<string, number>
+}
+
 export interface User {
   id: string
   email: string
@@ -320,6 +331,13 @@ export interface CoverageEntry {
   reason?: string; state?: string; deterministic_case_ids?: string[]; ai_case_ids?: string[]; validated_case_ids?: string[]
 }
 
+export interface ConstraintCoverage {
+  covered: number; denominator: number; percentage: number | null; enumerated_total: number
+  omitted_due_to_limit: number; unsupported_targets_excluded: number; denominator_label: string; limitations: string
+  entries: Array<{ endpoint_id: string; location: string; target: string; constraint: string; intent: string; case_ids: string[] }>
+  suite_version?: number; suite_hash?: string; approved_case_ids?: string[]
+}
+
 export interface GenerationMetrics extends Partial<CoverageSummary> {
   strategy?: string; generated_cases?: number; validated_cases?: number | null; rejected_cases?: number | null
   validation_acceptance_rate?: number | null; duplicate_cases?: number; ai_calls?: number
@@ -348,6 +366,7 @@ export interface ReportData {
   generation_metrics?: GenerationMetrics
   retrieval_activity?: RetrievalActivity[]
   check_coverage?: { complete: boolean; summary: CoverageSummary | null; entries: CoverageEntry[] }
+  constraint_coverage?: ConstraintCoverage | null
   knowledge_usage?: Record<string, Record<string, number>>
   correlation?: { findings: number; correlated_findings: number; supporting_records: number }
   interpretation_summary?: Record<string, number>
@@ -540,12 +559,9 @@ export const sessionsApi = {
     suite_version: number
     cases: Array<{ id: string; title: string; category: string; endpoint_id: string; request: any; expected: any; metadata: any; execution_eligible: boolean; validation_errors: string[]; validation_warnings?: string[]; requires_fixture?: boolean }>
     coverage?: { summary: CoverageSummary | null; entries: CoverageEntry[]; complete: boolean }
-    constraint_coverage?: {
-      covered: number; denominator: number; percentage: number | null; enumerated_total: number
-      omitted_due_to_limit: number; unsupported_targets_excluded: number; denominator_label: string; limitations: string
-      entries: Array<{ endpoint_id: string; location: string; target: string; constraint: string; intent: string; case_ids: string[] }>
-    }
+    constraint_coverage?: ConstraintCoverage
     generation_metrics?: GenerationMetrics | null
+    ai_rejection_diagnostics?: AIRejectionDiagnostics | null
   }>(`/sessions/${sessionId}/suite`),
   approveSuite: (sessionId: string, suite_version: number, test_case_ids: string[]) =>
     api.post(`/sessions/${sessionId}/approve-suite`, { suite_version, test_case_ids }),

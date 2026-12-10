@@ -10,12 +10,12 @@ from urllib.parse import parse_qs, urlencode
 from bson import ObjectId
 
 from app.db.models import BodyEvidence, PreparedRequest, TestResultBase
-from app.safety.redaction import redact, redact_url
+from app.safety.redaction import redact, redact_fixture_url, redact_fixtures, redact_url
 
 BODY_LIMIT = 51200
 
 
-def body_evidence(raw, media_type, *, present, secrets=(), truncated=False, limit=BODY_LIMIT):
+def body_evidence(raw, media_type, *, present, secrets=(), fixtures=(), truncated=False, limit=BODY_LIMIT):
     media = (media_type or "").partition(";")[0].strip().lower()
     info = BodyEvidence(
         body_present=present,
@@ -45,7 +45,7 @@ def body_evidence(raw, media_type, *, present, secrets=(), truncated=False, limi
                 value = json.loads(value, parse_constant=_reject_constant)
             elif info.body_format == "form":
                 value = parse_qs(value, keep_blank_values=True)
-            info.body_content = redact(value, secrets)
+            info.body_content = redact_fixtures(redact(value, secrets), fixtures)
             info.body_redacted = info.body_content != value
         except (ValueError, RecursionError):
             info.body_unavailable_reason = "Body could not be safely decoded"
@@ -62,7 +62,7 @@ def identity_for(case):
     return case.metadata.identity
 
 
-def planned_request(case, secrets=()):
+def planned_request(case, secrets=(), fixtures=()):
     from app.executor.workflows import _case_references
 
     request = case.request
@@ -74,27 +74,27 @@ def planned_request(case, secrets=()):
         media = request.content_type or next(
             (v for k, v in request.headers.items() if k.lower() == "content-type"), None
         )
-        body = body_evidence(request.raw_body.encode(), media, present=True, secrets=secrets)
+        body = body_evidence(request.raw_body.encode(), media, present=True, secrets=secrets, fixtures=fixtures)
     else:
         present = request.body is not None or request.json_null
         raw = json.dumps(request.body, ensure_ascii=True).encode() if present else b""
-        body = body_evidence(raw, "application/json", present=present, secrets=secrets)
+        body = body_evidence(raw, "application/json", present=present, secrets=secrets, fixtures=fixtures)
         body.body_size_bytes = None  # A template has no serialized size.
     return redact(
         dict(
-            title=case.title,
-            intent=case.description,
+            title=redact_fixtures(case.title, fixtures),
+            intent=redact_fixtures(case.description, fixtures),
             method=request.method,
-            endpoint_template=redact_url(request.path, secrets),
-            headers=request.headers,
-            query_params=request.query_params,
+            endpoint_template=redact_fixture_url(redact_url(request.path, secrets), fixtures),
+            headers=redact_fixtures(request.headers, fixtures),
+            query_params=redact_fixtures(request.query_params, fixtures),
             body_evidence=body.model_dump(),
             required_variables=variables,
             dependencies=case.metadata.depends_on,
             identity_reference=identity_for(case),
             generation_source=case.metadata.generated_by,
             expected_status=case.expected.status_code,
-            rag_sources=case.metadata.rag_sources,
+            rag_sources=redact_fixtures(case.metadata.rag_sources, fixtures),
         ),
         secrets,
     )
@@ -113,7 +113,7 @@ def new_attempt(case, context, secrets=()):
         started_at=datetime.now(UTC),
         dispatch_state="not_prepared",
         dispatch_attempted=False,
-        planned_request=planned_request(case, secrets),
+        planned_request=planned_request(case, secrets, getattr(context, "known_fixtures", ())),
     )
 
 
@@ -125,9 +125,9 @@ def finish(result, start, status, reason=None):
     return result
 
 
-def prepared_request(request, identity, present, secrets):
+def prepared_request(request, identity, present, secrets, fixtures=()):
     media = request.headers.get("content-type")
-    body = body_evidence(request.content, media, present=present, secrets=secrets)
+    body = body_evidence(request.content, media, present=present, secrets=secrets, fixtures=fixtures)
     serialized = None
     if present and not body.body_unavailable_reason:
         if not body.body_redacted:
@@ -141,10 +141,10 @@ def prepared_request(request, identity, present, secrets):
     return PreparedRequest(
         serialized_body=serialized,
         method=request.method,
-        url=redact_url(str(request.url), secrets),
-        headers=redact(dict(request.headers), secrets),
+        url=redact_fixture_url(redact_url(str(request.url), secrets), fixtures),
+        headers=redact_fixtures(redact(dict(request.headers), secrets), fixtures),
         identity_reference=identity,
-        query_params=redact({k: request.url.params.get_list(k) for k in request.url.params}, secrets),
+        query_params=redact_fixtures(redact({k: request.url.params.get_list(k) for k in request.url.params}, secrets), fixtures),
         content_type=media,
         body=body.body_content,
         body_evidence=body,

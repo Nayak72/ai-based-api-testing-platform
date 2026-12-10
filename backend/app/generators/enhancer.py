@@ -29,11 +29,13 @@ from app.ai import GenerationRequest
 from app.db.models import Assertion, ExpectedResponse, RequestTemplate, TestCaseCreate, TestCaseMetadata
 from app.generators.catalogue import CHECKS, CheckApplicability
 from app.rag.lexical import overlap_ratio
-from app.safety.redaction import redact, redact_text
+from app.safety.redaction import redact, redact_fixtures, redact_text
 
 logger = structlog.get_logger()
 
-PROMPT_VERSION = "endpoint-gap-v1"
+# Contract schema and privacy framing changed; do not reuse templates produced
+# under the older prompt for the same endpoint and model.
+PROMPT_VERSION = "endpoint-gap-v2"
 PROMPT_DIR = Path(__file__).parent / "prompts"
 MAX_PROMPT_CHARS = 12000
 MAX_CONTRACT_CHARS = 4000
@@ -48,19 +50,8 @@ _ALLOWED_ASSERTION_TYPES = {"header", "json_path", "response_time"}
 
 
 def _redact_fixture_values(value, secrets):
-    """Hide known fixture values, matching short values only as complete fields."""
-    if isinstance(value, dict):
-        return {_redact_fixture_values(str(key), secrets): _redact_fixture_values(item, secrets)
-                for key, item in value.items()}
-    if isinstance(value, list):
-        return [_redact_fixture_values(item, secrets) for item in value]
-    if isinstance(value, str):
-        for secret in secrets:
-            if len(secret) >= 4:
-                value = value.replace(secret, "[REDACTED]")
-            elif value == secret:
-                value = "[REDACTED]"
-    return value
+    """Hide known fixture values in free text and structured context."""
+    return redact_fixtures(value, secrets)
 
 
 @dataclass
@@ -76,6 +67,10 @@ class EnhancementResult:
     prompt_hash: str | None = None
     prompt_chars: int = 0
     raw_scenarios: int = 0
+
+
+class PromptBuildError(ValueError):
+    """Essential prompt context cannot be safely sent to a provider."""
 
 
 # Exact, application-defined messages only; model text and validation exception
@@ -115,24 +110,35 @@ def contract_summary(endpoint: dict) -> str:
             continue
         media = ((response.get("content") or {}).get("application/json") or {}) if isinstance(response.get("content"), dict) else {}
         schema = media.get("schema") if isinstance(media, dict) else None
-        responses[str(code)] = {"description": str(response.get("description", ""))[:120],
-                                "required": (schema or {}).get("required") if isinstance(schema, dict) else None}
+        # The model must see the actual response constraints, not only the
+        # names of required fields. Otherwise a prompt can look complete while
+        # silently omitting enum, type, length, and nested schema rules.
+        responses[str(code)] = {"description": redact(str(response.get("description", ""))[:120]),
+                                "schema": schema if isinstance(schema, dict) else None,
+                                "headers": response.get("headers") or {},
+                                "media_types": sorted((response.get("content") or {}).keys())
+                                if isinstance(response.get("content"), dict) else []}
     summary = {
         "endpoint_id": endpoint.get("endpoint_id"), "method": endpoint.get("method"), "path": endpoint.get("path"),
-        "summary": str(endpoint.get("summary", ""))[:200], "description": str(endpoint.get("description", ""))[:300],
+        "summary": redact(str(endpoint.get("summary", ""))[:200]),
+        "description": redact(str(endpoint.get("description", ""))[:300]),
         "parameters": [{"name": p.get("name"), "in": p.get("in"), "required": bool(p.get("required")),
                         "schema": p.get("schema")} for p in endpoint.get("parameters") or []],
         "request_body_required": bool((endpoint.get("request_body") or {}).get("required")),
         "request_schema": endpoint.get("request_schema") or None, "responses": responses,
         "authentication_required": bool(endpoint.get("security_requirements")),
     }
-    text = json.dumps(redact(summary), default=str, separators=(",", ":"))
+    # Redaction must never silently replace a schema or other essential
+    # contract structure. Fail closed when it detects sensitive content.
+    if redact(summary) != summary:
+        raise ValueError("Essential endpoint contract contains sensitive content that cannot be safely supplied")
+    text = json.dumps(summary, default=str, separators=(",", ":"))
     if len(text) > MAX_CONTRACT_CHARS:
         summary["summary"] = ""
         summary["description"] = ""
         for response in responses.values():
             response["description"] = ""
-        text = json.dumps(redact(summary), default=str, separators=(",", ":"))
+        text = json.dumps(summary, default=str, separators=(",", ":"))
     if len(text) > MAX_CONTRACT_CHARS:
         raise ValueError("Essential endpoint contract exceeds the bounded generation context")
     return text
@@ -218,8 +224,11 @@ class EndpointEnhancer:
                       baseline: list[TestCaseCreate], identities: dict[str, bool], fixtures: dict[str, str],
                       passages: list, max_cases: int, knowledge_version: str | None) -> EnhancementResult:
         started = perf_counter()
-        built = self.build_prompt_result(endpoint=endpoint, gaps=gaps, baseline=baseline, identities=identities,
-                                         fixtures=fixtures, passages=passages, max_cases=max_cases)
+        try:
+            built = self.build_prompt_result(endpoint=endpoint, gaps=gaps, baseline=baseline, identities=identities,
+                                             fixtures=fixtures, passages=passages, max_cases=max_cases)
+        except ValueError as exc:
+            raise PromptBuildError(str(exc)) from exc
         prompt = built.final_prompt
         prompt_hash = built.prompt_hash
         request = GenerationRequest(prompt=prompt, system_prompt=SYSTEM_PROMPT, temperature=0.1,
@@ -260,7 +269,7 @@ class EndpointEnhancer:
             try:
                 case = self._to_case(spec_id, endpoint, scenario, open_ids=open_ids, identities=identities,
                                      supplied=supplied)
-            except (ValueError, TypeError, KeyError) as exc:
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
                 outcome.rejected.append({"index": index, "code": REJECTION_CODES.get(str(exc), "invalid_structure")})
                 continue
             case.metadata.generated_by = outcome.provider or "ai"
@@ -374,7 +383,9 @@ class EndpointEnhancer:
                                                                   f"{endpoint['method']} {endpoint['path']}")[:200],
                 required_fixtures=[str(f) for f in item.get("required_fixture_references") or [] if isinstance(f, str)][:10],
                 evidence_requirements=list(definition.evidence_requirements),
-                rag_sources=[supplied[ref].reference(300) | {"validation": "validated" if ref in validated else "unverified"}
+                rag_sources=[supplied[ref].reference(300) | {
+                    "validation": "validated" if ref in validated else "unverified",
+                    "supplied_excerpt_hash": "sha256:" + hashlib.sha256(supplied[ref].text.encode()).hexdigest()}
                              for ref in valid_refs],
                 generation={"unverified_coverage_check_ids": unverified_checks,
                             "referenced_chunk_ids": referenced, "validated_reference_ids": validated,

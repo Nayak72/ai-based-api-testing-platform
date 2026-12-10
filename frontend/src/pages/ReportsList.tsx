@@ -28,7 +28,9 @@ export function ReportsList() {
       document.body.removeChild(a)
       toast.success(`Downloaded ${format.toUpperCase()} report`)
     } catch (err: any) {
-      toast.error(err.response?.data?.detail || 'Download failed')
+      toast.error(err.response?.status === 409
+        ? 'This report predates fixture privacy checks. Open the report and regenerate it for a protected copy.'
+        : 'Download failed')
     }
   }
 

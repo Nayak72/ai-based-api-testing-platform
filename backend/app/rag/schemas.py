@@ -28,6 +28,8 @@ class RetrievedChunk:
         meta = self.metadata or {}
         return {"id": self.id, "collection": self.collection, "document_id": meta.get("document_id"),
                 "title": meta.get("document_title"), "section": meta.get("section_path") or meta.get("section"),
+                "document_version": meta.get("document_version"), "content_hash": meta.get("content_hash"),
+                "chunking_version": meta.get("chunking_version"),
                 "category": meta.get("category"), "source_url": meta.get("source_url") or None,
                 "score": round(self.score, 4), "vector_similarity": _round(self.vector_similarity),
                 "lexical_score": _round(self.lexical_score), "excerpt": self.text[:limit]}

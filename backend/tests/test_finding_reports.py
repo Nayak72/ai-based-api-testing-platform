@@ -66,6 +66,23 @@ def test_report_metrics_use_persisted_results_and_hide_secrets():
     assert "token=secret" not in str(exported)
 
 
+def test_constraint_snapshot_is_available_only_for_matching_approved_run():
+    from app.reports.data import matching_constraint_snapshot
+
+    snapshot = {"approved_case_ids": ["a", "b"], "suite_hash": "hash", "covered": 1, "denominator": 3}
+    assert matching_constraint_snapshot(snapshot, ["b", "a"]) == snapshot
+    assert matching_constraint_snapshot(snapshot, ["a"]) is None
+    assert matching_constraint_snapshot({**snapshot, "suite_hash": None}, ["a", "b"]) is None
+    assert matching_constraint_snapshot(None, ["a", "b"]) is None
+    run = TestRunInDB(_id=ObjectId(), user_id=ObjectId(), spec_id=ObjectId(), name="Historical", config=RunConfig())
+    report = make_report_data(run, [], [], "disclaimer")
+    assert report.constraint_coverage is None and report.to_json()["constraint_coverage"] is None
+    run.config.test_case_ids = ["a", "b"]
+    run.approved_constraint_coverage = snapshot
+    report = make_report_data(run, [], [], "disclaimer")
+    assert not report.assessment and report.to_json()["constraint_coverage"] == snapshot
+
+
 @pytest.mark.parametrize("path", ["$.profile.password", "Authorization", "X-API-Key", "Set-Cookie"])
 def test_sensitive_assertion_values_are_removed_from_findings_and_legacy_reports(path):
     case = result()
@@ -130,6 +147,19 @@ async def test_html_report_labels_test_case_identifier_accurately(monkeypatch, t
     html = Path(path).read_text(encoding="utf-8")
     assert "<th>Test case ID</th>" in html
     assert "<th>Subcategory</th>" not in html
+
+
+@pytest.mark.asyncio
+async def test_historical_html_labels_missing_constraint_coverage_unavailable(monkeypatch, tmp_path):
+    from pathlib import Path
+    from app.reports import generator
+
+    monkeypatch.setattr(generator, "get_settings", lambda: SimpleNamespace(reports_dir=str(tmp_path)))
+    run = TestRunInDB(_id=ObjectId(), user_id=ObjectId(), spec_id=ObjectId(), name="Historical", config=RunConfig())
+    report = make_report_data(run, [], [], "disclaimer")
+    report.assessment = {"suite_version": 1, "approved_case_ids": [], "ai_calls": []}
+    html = Path(await generator.ReportGenerator()._generate_html(report)).read_text(encoding="utf-8")
+    assert "Approval-time representative input-constraint coverage is unavailable" in html
 
 
 def test_owasp_coverage_counts_unique_cases_and_keeps_conflicting_evidence():

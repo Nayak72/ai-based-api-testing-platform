@@ -128,6 +128,45 @@ async def test_competing_regeneration_requests_cannot_both_claim_suite(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_security_regeneration_requires_plan_scope_and_online_ownership(monkeypatch):
+    import app.parsers
+    from app.api.routes.sessions import SuiteRegeneration, regenerate_suite
+    from app.db import mongo
+    from app.db.repositories import spec_repository
+    from app.agents.pipeline import PipelineRunner
+
+    db = mongomock_motor.AsyncMongoMockClient()["security_regeneration"]
+    monkeypatch.setattr(mongo, "_db", db)
+    user, session, spec_id = ObjectId(), ObjectId(), ObjectId()
+    await db.sessions.insert_one({"_id": session, "user_id": user, "spec_id": spec_id, "mode": "online",
+        "status": "waiting_approval", "waiting_reason": "suite_approval", "suite_version": 1,
+        "suite_approved": False, "owned_host_attestation": False,
+        "plan": {"endpoints": [{"endpoint_id": "get_a", "categories": ["functional", "security"]}]}})
+    monkeypatch.setattr(spec_repository, "get_by_id", AsyncMock(return_value=SimpleNamespace(parsed_spec={"paths": {}})))
+    monkeypatch.setattr(app.parsers, "extract_endpoints", lambda _: [{"endpoint_id": "get_a"}])
+    worker = AsyncMock()
+    monkeypatch.setattr(PipelineRunner, "run", worker)
+    body = SuiteRegeneration(suite_version=1, endpoint_id="get_a", category="security", authorize=True)
+    with pytest.raises(HTTPException) as denied:
+        await regenerate_suite(str(session), body, BackgroundTasks(), user)
+    assert denied.value.status_code == 403
+    await db.sessions.update_one({"_id": session}, {"$set": {"owned_host_attestation": True,
+        "plan.endpoints": [{"endpoint_id": "get_a", "categories": ["functional"]}]}})
+    with pytest.raises(HTTPException) as unplanned:
+        await regenerate_suite(str(session), body, BackgroundTasks(), user)
+    assert unplanned.value.status_code == 422
+    await db.sessions.update_one({"_id": session}, {"$set": {"plan.endpoints": [{"endpoint_id": "get_a", "categories": ["security"]}]}})
+    tasks = BackgroundTasks()
+    response = await regenerate_suite(str(session), body, tasks, user)
+    assert response["suite_version"] == 2 and len(tasks.tasks) == 1
+    assert tasks.tasks[0].kwargs["regeneration_category"] == "security"
+    assert tasks.tasks[0].args[1] == "generate"
+    worker.assert_not_awaited()
+    current = await db.sessions.find_one({"_id": session})
+    assert current["suite_approved"] is False and "run_id" not in current
+
+
+@pytest.mark.asyncio
 async def test_regeneration_keeps_edited_baseline_and_unrelated_coverage(monkeypatch):
     from app.config import Settings
     from app.db import mongo

@@ -219,6 +219,16 @@ async def test_full_lifecycle_in_every_ai_rag_configuration(monkeypatch, tmp_pat
             from pathlib import Path
             snapshot = json.loads(Path(report["json_path"]).read_text(encoding="utf-8"))
             assert snapshot["check_coverage"]["complete"] and snapshot["generation_metrics"]["strategy"] == "gap_based"
+            approved_coverage = snapshot["constraint_coverage"]
+            assert approved_coverage is not None and set(approved_coverage["approved_case_ids"]) == set(eligible)
+            assert all(set(entry["case_ids"]) <= set(eligible) for entry in approved_coverage["entries"])
+            original_report = Path(report["json_path"]).read_bytes()
+            await database.test_cases.update_one({"session_id": session_id}, {"$set": {"title": "changed later"}})
+            await database.sessions.update_one({"_id": ObjectId(session_id)},
+                {"$set": {"approved_suite_hash": "later-revision"}, "$unset": {"approved_constraint_coverage": ""}})
+            rebuilt = await report_generator.ReportGenerator().collect_data(ObjectId(session["run_id"]), user_id)
+            assert rebuilt.to_json()["constraint_coverage"] == approved_coverage
+            assert Path(report["json_path"]).read_bytes() == original_report, "existing report versions remain immutable"
             assert "primary-secret-token" not in json.dumps(snapshot)
             ai_calls = await database.ai_calls.find({"session_id": session_id}).to_list(length=50)
             assert (ai_calls == []) == (not ai)

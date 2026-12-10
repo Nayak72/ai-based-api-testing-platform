@@ -28,7 +28,7 @@ export function SpecUpload() {
   const [name, setName] = useState('')
   const [sourceType, setSourceType] = useState('openapi')
   const [sourceFormat, setSourceFormat] = useState('yaml')
-  const [authType, setAuthType] = useState('bearer')
+  const [authType, setAuthType] = useState('')
   const [authTokenEnvVar, setAuthTokenEnvVar] = useState('')
   const [dragActive, setDragActive] = useState(false)
   const [specId, setSpecId] = useState<string | null>(null)
@@ -78,7 +78,8 @@ export function SpecUpload() {
     try {
       const response = await uploadMutation.mutateAsync({
         file,
-        data: { name, source_type: sourceType, source_format: sourceFormat, auth_type: authType, auth_token_env_var: authTokenEnvVar || undefined },
+        data: { name, source_type: sourceType, source_format: sourceFormat,
+          auth_type: authType || undefined, auth_token_env_var: authType ? authTokenEnvVar || undefined : undefined },
       })
       setSpecId(response.data.id)
       setStep('parsing')
@@ -189,24 +190,26 @@ export function SpecUpload() {
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-sm font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">Auth Type</label>
+                    <label htmlFor="auth-type" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">Auth Type</label>
                     <select
+                      id="auth-type"
                       value={authType}
                       onChange={(e) => setAuthType(e.target.value)}
                       className="input"
                     >
+                      <option value="">None</option>
                       <option value="bearer">Bearer Token</option>
                       <option value="api_key">API Key</option>
                       <option value="basic">Basic Auth</option>
                     </select>
                   </div>
-                  <Input
+                  {authType && <Input
                     label="Environment Variable Name"
                     value={authTokenEnvVar}
                     onChange={(e) => setAuthTokenEnvVar(e.target.value)}
                     placeholder="e.g., STRIPE_SECRET_KEY"
                     helperText="Name of the environment variable containing the token"
-                  />
+                  />}
                 </div>
               </div>
 

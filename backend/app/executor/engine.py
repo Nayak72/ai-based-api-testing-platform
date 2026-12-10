@@ -15,7 +15,7 @@ from app.db.models import (
     TestResultBase,
 )
 from app.executor.evidence import body_evidence, configured_secrets, finish, identity_for, new_attempt, prepared_request
-from app.safety.redaction import redact, redact_assertion
+from app.safety.redaction import redact, redact_assertion, redact_fixtures
 
 if TYPE_CHECKING:
     from app.executor.runner import RunContext
@@ -95,6 +95,7 @@ class TestExecutor:
         start = time.perf_counter()
         config = run_context.config
         secrets = configured_secrets(run_context)
+        fixtures = tuple(getattr(run_context, "known_fixtures", ()))
         result = new_attempt(test_case, run_context, secrets)
         template = test_case.request
         identity = identity_for(test_case)
@@ -163,7 +164,7 @@ class TestExecutor:
                 for key in _SENSITIVE_HEADERS - explicit:
                     request.headers.pop(key, None)
                 present = template.raw_body is not None or template.body is not None or template.json_null
-                result.prepared_request = prepared_request(request, identity, present, secrets)
+                result.prepared_request = prepared_request(request, identity, present, secrets, fixtures)
                 result.request_sent = result.prepared_request
                 result.dispatch_state = "prepared"
                 if run_context.is_cancelled():
@@ -181,7 +182,7 @@ class TestExecutor:
                 response = await self.client.send(request, auth=None, stream=True, follow_redirects=False)
                 result.dispatch_state = "response_received"
                 result.response = ResponseReceived(
-                    status_code=response.status_code, headers=redact(dict(response.headers), secrets), duration_ms=0
+                    status_code=response.status_code, headers=redact_fixtures(redact(dict(response.headers), secrets), fixtures), duration_ms=0
                 )
                 buffer = bytearray()
                 truncated = False
@@ -200,6 +201,7 @@ class TestExecutor:
                     present=bool(raw) or truncated,
                     truncated=truncated,
                     secrets=secrets,
+                    fixtures=fixtures,
                 )
                 result.response.body_evidence = body
                 result.response.body_truncated = body.body_truncated
@@ -232,7 +234,14 @@ class TestExecutor:
                     truncated,
                     allowed_status_codes=test_case.expected.accepted_statuses(),
                 )
-                result.assertions = [type(item)(**redact_assertion(item.model_dump(), secrets)) for item in assertions]
+                result.assertions = []
+                for item in assertions:
+                    safe = redact_assertion(item.model_dump(), secrets)
+                    for field in ("actual", "expected", "evidence", "message"):
+                        safe[field] = redact_fixtures(safe.get(field), fixtures)
+                    if isinstance(safe.get("assertion"), dict):
+                        safe["assertion"]["value"] = redact_fixtures(safe["assertion"].get("value"), fixtures)
+                    result.assertions.append(type(item)(**safe))
                 if resolver is not None and schema is not None and result.validated_contract is not None                         and raw and not truncated:
                     from app.executor.contract import contract_mismatches
                     try:
@@ -249,6 +258,21 @@ class TestExecutor:
                     if all(a.result for a in assertions)
                     else "failed"
                 )
+                # Extract approved workflow variables from the original response
+                # only in process, before retaining redacted evidence. A resumed
+                # run can use stored evidence only when the value was not masked.
+                if (status == "passed" and test_case.metadata.extract and raw and not truncated
+                        and body.body_format == "json"):
+                    from app.executor.workflows import extract_variables
+                    try:
+                        transient_response = result.response.model_copy(update={"body": raw.decode("utf-8")})
+                        transient_result = result.model_copy(update={"response": transient_response, "status": status})
+                        run_context.workflow_extractions[result.attempt_id] = extract_variables(test_case, transient_result)
+                    except (ValueError, TypeError, KeyError, UnicodeDecodeError, json.JSONDecodeError):
+                        pass
+                if result.validated_contract and "property_constraints" in result.validated_contract:
+                    result.validated_contract["property_constraints"] = redact_fixtures(
+                        result.validated_contract["property_constraints"], fixtures)
                 return finish(result, start, status)
         except asyncio.CancelledError:
             result.dispatch_state = "cancelled"

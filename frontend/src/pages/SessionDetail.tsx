@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { AssessmentEvidence } from '../components/AssessmentEvidence'
+import { CandidateDiagnostics } from '../components/CandidateDiagnostics'
 import { useParams, Link } from 'react-router-dom'
 import { Card, Button, Modal } from '../components/ui'
 import { reportsApi, sessionsApi, testCasesApi, AICall, Session } from '../api/endpoints'
@@ -330,6 +331,7 @@ export function SessionDetail() {
               <p>{suite.generation_metrics.applicable_checks ?? 'N/A'} applicable checks · {suite.generation_metrics.blocked_checks ?? 0} blocked · baseline {suite.generation_metrics.baseline_check_coverage == null ? 'N/A' : `${suite.generation_metrics.baseline_check_coverage}%`} of {suite.generation_metrics.executable_checks ?? 'N/A'} executable checks · validated {suite.generation_metrics.overall_generation_coverage == null ? 'N/A' : `${suite.generation_metrics.overall_generation_coverage}%`} of executable checks</p>
               <p>{suite.generation_metrics.generated_cases ?? 0} generated · {suite.generation_metrics.validated_cases ?? 'N/A'} validated · {suite.generation_metrics.rejected_cases ?? 'N/A'} rejected · {suite.generation_metrics.duplicate_cases ?? 0} duplicates · {suite.generation_metrics.ai_calls ?? 0} AI calls · {suite.generation_metrics.retrieval_operations ?? 0} retrievals ({suite.generation_metrics.retrieval_cache_hits ?? 0} cache hits) · generation cache {suite.generation_metrics.generation_cache_hits ?? 0}/{suite.generation_metrics.generation_cache_lookups ?? 0}</p>
               {suite.generation_metrics.provider_metrics_source === 'session_ledger' && <p>Provider attempts {suite.generation_metrics.provider_attempts} · completed {suite.generation_metrics.completed_provider_calls} · failed {suite.generation_metrics.failed_provider_calls} · unresolved {suite.generation_metrics.unresolved_provider_calls} · retries {suite.generation_metrics.provider_retries} · fallback attempts {suite.generation_metrics.fallback_calls} · reported tokens {suite.generation_metrics.actual_reported_tokens} · unresolved usage {suite.generation_metrics.unresolved_usage_attempts}</p>}
+              {suite.ai_rejection_diagnostics && <CandidateDiagnostics data={suite.ai_rejection_diagnostics} />}
               {suite.generation_metrics.timings_ms && <p>Timings (ms): {Object.entries(suite.generation_metrics.timings_ms).map(([key, value]) => `${key.replace(/_ms$/, '')} ${Number(value).toFixed(0)}`).join(' · ')}</p>}
               {suite.coverage?.entries?.some((entry) => entry.applicability_status !== 'not_applicable' && entry.applicability_status !== 'applicable') && <details>
                 <summary>Checks that need prerequisites</summary>
@@ -349,7 +351,7 @@ export function SessionDetail() {
                 <select className="input max-w-lg" value={regenerationUnit} onChange={(event) => setRegenerationUnit(event.target.value)} aria-label="Endpoint and category to regenerate">
                   <option value="">Choose an endpoint and category</option>
                   {Array.from(new Set([...(suite.coverage?.entries || []), ...suite.cases]
-                    .filter((item) => ['functional', 'edge', 'malformed'].includes(item.category))
+                    .filter((item) => ['functional', 'edge', 'malformed', 'security'].includes(item.category))
                     .map((item) => JSON.stringify([item.endpoint_id, item.category])))).sort().map((unit) => {
                       const [endpoint, category] = JSON.parse(unit) as [string, string]
                       return <option key={unit} value={unit}>{endpoint} · {category}</option>

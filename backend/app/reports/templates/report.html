@@ -87,6 +87,12 @@
 {% for call in assessment.ai_calls %}<p>{{ call.stage }} · {{ call.actual_provider or 'Provider unavailable' }} · {{ call.actual_model or 'Model unavailable' }} · {{ call.status }}</p>
 {% else %}<p>No provider calls recorded for this session.</p>{% endfor %}
 {% endif %}
+{% if constraint_coverage is not none %}
+<p>Approved representative input constraints: {{ constraint_coverage.covered }} / {{ constraint_coverage.denominator }}
+({{ '%.1f%%'|format(constraint_coverage.percentage) if constraint_coverage.percentage is not none else 'N/A' }}).
+{{ constraint_coverage.denominator_label }}. {{ constraint_coverage.limitations }}</p>
+<p>{{ constraint_coverage.omitted_due_to_limit }} targets omitted at the display limit · {{ constraint_coverage.unsupported_targets_excluded }} unsupported targets excluded. These counts describe approved cases, not dispatched requests or observed responses.</p>
+{% else %}<p>Approval-time representative input-constraint coverage is unavailable for this historical assessment.</p>{% endif %}
 </div>
 <div class="section technical-scope">
     <div class="section-heading"><h2>Technical execution scope</h2><span class="badge badge-running">{{ run.config.mode }} mode</span></div>

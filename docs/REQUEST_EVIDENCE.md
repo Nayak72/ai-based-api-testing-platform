@@ -1,5 +1,9 @@
 # HTTP request evidence and migration
 
+Session fixture values are redacted from newly recorded request and response evidence. During a live run, an approved workflow can use a required extracted value held transiently in process before the redacted result is persisted. After an interruption, a value that was intentionally redacted from the persisted response cannot be reconstructed from that evidence; dependent work is skipped rather than replaying the producer or guessing the missing value. A fresh reviewed assessment may be needed. Historical report snapshots are not rewritten automatically.
+
+Historical runs without a session remain readable using standard secret redaction. Because no associated fixture context exists, arbitrary historical fixture values cannot be identified or reconstructed for additional fixture-specific redaction. When a run references a session that is missing or outside the owner's specification, result evidence is withheld until its context is available.
+
 An execution result is one attempt. Its MongoDB ObjectId doubles as the stable attempt ID for version 2. The owner-scoped result detail includes a history of other persisted attempts for the same run and case. New sessions begin their own histories. Standalone replay is disabled.
 
 ```mermaid

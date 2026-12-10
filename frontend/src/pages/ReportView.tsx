@@ -51,7 +51,7 @@ export function ReportView() {
       document.body.removeChild(a)
       toast.success(`Downloaded ${format.toUpperCase()} report`)
     } catch (err: any) {
-      toast.error(err.response?.data?.detail || 'Download failed')
+      toast.error(err.response?.status === 409 ? 'This report predates fixture privacy checks. Regenerate it for a protected copy.' : 'Download failed')
     }
   }
 
@@ -63,7 +63,7 @@ export function ReportView() {
       const url = window.URL.createObjectURL(blob)
       window.open(url, '_blank', 'noopener,noreferrer')
     } catch (err: any) {
-      toast.error(err.response?.data?.detail || 'Failed to open HTML report')
+      toast.error(err.response?.status === 409 ? 'This report predates fixture privacy checks. Regenerate it for a protected copy.' : 'Failed to open HTML report')
     }
   }
 
@@ -79,8 +79,8 @@ export function ReportView() {
       anchor.click()
       anchor.remove()
       window.URL.revokeObjectURL(url)
-    } catch {
-      toast.error('Could not export report data')
+    } catch (err: any) {
+      toast.error(err.response?.status === 409 ? 'This report predates fixture privacy checks. Regenerate it for a protected copy.' : 'Could not export report data')
     }
   }
 
@@ -189,11 +189,16 @@ export function ReportView() {
                   <p>{summaryQuery.data.data.summary.passed} passed · {summaryQuery.data.data.summary.failed} failed · {summaryQuery.data.data.summary.errors} errors · {summaryQuery.data.data.summary.skipped} skipped · {summaryQuery.data.data.summary.blocked} blocked</p>
                   <p>Test pass rate: {summaryQuery.data.data.summary.pass_rate === null ? 'N/A' : `${summaryQuery.data.data.summary.pass_rate.toFixed(1)}%`} · Assertion pass rate: {summaryQuery.data.data.summary.assertion_pass_rate === null ? 'N/A' : `${summaryQuery.data.data.summary.assertion_pass_rate.toFixed(1)}%`}</p>
                   <p>Confirmed: {summaryQuery.data.data.finding_summary.confirmed} · Suspected: {summaryQuery.data.data.finding_summary.suspected} · Inconclusive: {summaryQuery.data.data.finding_summary.inconclusive}</p>
+                  {summaryQuery.data.data.constraint_coverage ? <div className="rounded-lg border p-3 text-xs space-y-1">
+                    <p>Approved representative input constraints: {summaryQuery.data.data.constraint_coverage.covered} / {summaryQuery.data.data.constraint_coverage.denominator} ({summaryQuery.data.data.constraint_coverage.percentage == null ? 'N/A' : `${summaryQuery.data.data.constraint_coverage.percentage}%`})</p>
+                    <p>{summaryQuery.data.data.constraint_coverage.denominator_label}. {summaryQuery.data.data.constraint_coverage.limitations}</p>
+                    <p>{summaryQuery.data.data.constraint_coverage.omitted_due_to_limit} omitted at the display limit · {summaryQuery.data.data.constraint_coverage.unsupported_targets_excluded} unsupported targets excluded. These counts describe approved cases, not dispatched requests or observed responses.</p>
+                  </div> : <p className="text-xs text-zinc-500">Approval-time representative input-constraint coverage is unavailable for this historical assessment.</p>}
                   <AssessmentEvidence data={summaryQuery.data.data} runId={runId!} />
                   {summaryQuery.data.data.summary.persisted_summary_mismatch && <p className="text-amber-700 dark:text-amber-300">The stored run summary differs from persisted results; these totals use persisted evidence.</p>}
                 </div>
               )}
-              {summaryQuery.isError && <p className="text-sm text-red-600">Report data could not be loaded.</p>}
+              {summaryQuery.isError && <p className="text-sm text-red-600">{(summaryQuery.error as any)?.response?.status === 409 ? 'This report predates fixture privacy checks. Regenerate it to view a protected copy.' : 'Report data could not be loaded.'}</p>}
               <div className="flex flex-wrap gap-3">
                 <Button variant="secondary" onClick={handleDownloadJson}><Download className="h-4 w-4" />Download JSON</Button>
                 {report.html_path && (

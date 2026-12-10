@@ -18,7 +18,7 @@ from bson import ObjectId
 
 from app.ai import GenerationRequest, create_orchestrator
 from app.config import get_settings
-from app.safety.redaction import redact
+from app.safety.redaction import redact, redact_fixtures
 
 logger = structlog.get_logger()
 PROMPT_VERSION = "grouped-explanation-v1"
@@ -29,14 +29,30 @@ _FIELDS = ("plain_language", "technical_interpretation", "manual_review")
 _LISTS = ("root_cause_hypotheses", "remediation", "limitations")
 
 
-def _summary(finding: dict) -> dict:
-    return redact({"finding_id": finding["finding_id"], "interpretation": finding.get("interpretation"),
+def _summary(finding: dict, fixtures=()) -> dict:
+    return redact_fixtures(redact({"finding_id": finding["finding_id"], "interpretation": finding.get("interpretation"),
                    "finding_type": finding.get("finding_type"), "title": finding.get("title"),
                    "description": finding.get("description"), "endpoint_id": finding.get("endpoint_id"),
                    "constraint": finding.get("contract_constraint_reference"),
                    "observed_mismatch": finding.get("observed_mismatch"),
                    "http_status": (finding.get("observed_behaviour") or {}).get("http_status"),
-                   "occurrences": finding.get("occurrences", 1), "confirmation_status": finding.get("confirmation_status")})
+                   "occurrences": finding.get("occurrences", 1), "confirmation_status": finding.get("confirmation_status")}), fixtures)
+
+
+async def _owned_fixture_values(run, user_id):
+    """Read fixture context only from the run owner's session; fail closed if missing."""
+    from app.db.mongo import get_collection
+
+    session_id = run.config.session_id
+    if not session_id or not ObjectId.is_valid(str(session_id)):
+        return None
+    owners = [str(user_id)] + ([ObjectId(str(user_id))] if ObjectId.is_valid(str(user_id)) else [])
+    session = await get_collection("sessions").find_one(
+        {"_id": ObjectId(str(session_id)), "user_id": {"$in": owners}}, {"path_fixtures": 1})
+    if session is None or not isinstance(session.get("path_fixtures", {}), dict):
+        return None
+    return tuple(str(value) for value in session.get("path_fixtures", {}).values()
+                 if value is not None and str(value))
 
 
 def _validate(payload, batch_ids: set[str], supplied: set[str]) -> dict[str, dict]:
@@ -79,6 +95,13 @@ async def explain_findings(run, user_id, collection, service=None) -> dict:
     findings = await collection.find(query, {"_id": 0}).to_list(length=500)
     if not findings:
         return stats
+    try:
+        fixtures = await _owned_fixture_values(run, user_id)
+    except Exception:
+        fixtures = None
+    if fixtures is None:
+        stats["error"] = "fixture_context_unavailable"
+        return stats
     # Group related observations so one call explains a coherent set.
     findings.sort(key=lambda f: (f.get("interpretation") or "", f.get("finding_type") or "", f.get("endpoint_id") or ""))
     size = settings.ai_triage_batch_size
@@ -91,8 +114,12 @@ async def explain_findings(run, user_id, collection, service=None) -> dict:
             supplied = {source.get("id"): source for finding in batch for source in finding.get("rag_sources") or []
                         if isinstance(source, dict) and source.get("id")}
             supplied = dict(list(supplied.items())[:6])
-            prompt = json.dumps({"observations": [_summary(f) for f in batch],
-                                 "reference_passages": [{"id": ref, "text": redact(str(src.get("text") or src.get("excerpt") or "")[:500])}
+            if any(redact_fixtures(str(item), fixtures) != str(item)
+                   for item in [*(f["finding_id"] for f in batch), *supplied]):
+                stats["error"] = "fixture_context_conflict"
+                break
+            prompt = json.dumps({"observations": [_summary(f, fixtures) for f in batch],
+                                 "reference_passages": [{"id": ref, "text": redact_fixtures(redact(str(src.get("text") or src.get("excerpt") or "")[:500]), fixtures)}
                                                         for ref, src in list(supplied.items())[:6]],
                                  "output": {"explanations": [{"finding_id": "str", "plain_language": "str",
                                                               "technical_interpretation": "str",
@@ -117,6 +144,16 @@ async def explain_findings(run, user_id, collection, service=None) -> dict:
             used_tokens += response.tokens_used or 0
             provider = getattr(response.provider, "value", str(response.provider))
             for finding_id, explanation in explanations.items():
+                for field in (*_FIELDS, *_LISTS):
+                    explanation[field] = redact_fixtures(explanation.get(field), fixtures)
+                # A model can return arbitrary rejected reference IDs. Do not
+                # persist an ID that happens to echo a known fixture value.
+                explanation["rejected_reference_ids"] = [redact_fixtures(ref, fixtures)
+                                                          for ref in explanation["rejected_reference_ids"]]
+                explanation["reference_status"] = {
+                    **{ref: "reference_unverified" for ref in explanation["referenced_knowledge_ids"]},
+                    **{ref: "reference_rejected" for ref in explanation["rejected_reference_ids"]},
+                }
                 explanation.update(provider=provider, model=response.model, prompt_version=PROMPT_VERSION,
                                    generated_at=datetime.now(UTC).isoformat(), batch_size=len(batch),
                                    tokens_used=response.tokens_used, grouped_with=sorted(batch_ids - {finding_id}),

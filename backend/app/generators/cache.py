@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 
 import structlog
 
-from app.safety.redaction import redact
+from app.safety.redaction import redact, redact_fixtures
 
 logger = structlog.get_logger()
 
@@ -73,20 +73,9 @@ def cacheable(case, *, fixture_values=()) -> bool:
         return False
     if redact(artifact) != artifact:
         return False
-    # Runtime fixture values can be sensitive even in unconventional fields.
-    # Short values are checked as complete scalar values to avoid matching every
-    # incidental digit in hashes, timestamps and normal text.
-    def contains_fixture(value):
-        if isinstance(value, dict):
-            return any(contains_fixture(k) or contains_fixture(v) for k, v in value.items())
-        if isinstance(value, list):
-            return any(contains_fixture(item) for item in value)
-        if not isinstance(value, str):
-            return False
-        return any((str(secret) in value if len(str(secret)) >= 4 else str(secret) == value)
-                   for secret in fixture_values if secret is not None and str(secret))
-
-    return not contains_fixture(artifact)
+    # Apply the same recursive, encoded-value-aware detection used for evidence.
+    # Reject instead of redacting: cache entries must remain valid templates.
+    return redact_fixtures(artifact, fixture_values) == artifact
 
 
 class GenerationCache:

@@ -261,6 +261,7 @@ async def test_grouped_ai_explanations_cannot_change_confirmation(monkeypatch):
             pass
 
     monkeypatch.setattr(explanations, "create_orchestrator", lambda **kwargs: FakeAI())
+    monkeypatch.setattr(explanations, "_owned_fixture_values", AsyncMock(return_value=()))
     stats = await explanations.explain_findings(run, owner, collection)
     assert stats["calls"] == 2 and [len(batch) for batch in calls] == [2, 2], "bounded calls and batch size"
     rows = await collection.find({}).to_list(length=10)

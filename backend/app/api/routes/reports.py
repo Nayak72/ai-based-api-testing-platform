@@ -14,7 +14,7 @@ from app.api.schemas.reports import (
     ReportResponse,
 )
 from app.db.repositories import report_repository, run_repository
-from app.reports.generator import ReportGenerator
+from app.reports.generator import ReportGenerator, ReportPrivacyError
 
 logger = structlog.get_logger()
 
@@ -46,6 +46,8 @@ async def export_report_json(run_id: str, user_id: CurrentUserId):
     generator = ReportGenerator()
     try:
         data = await generator.collect_data(run_obj_id, user_id)
+    except ReportPrivacyError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
     except ValueError:
         raise HTTPException(status_code=404, detail="Run not found")
     return JSONResponse(data.to_json(), headers={"Content-Disposition": f'attachment; filename="run_{run_obj_id}.json"'})
@@ -71,7 +73,10 @@ async def generate_report(
     generator = ReportGenerator()
     # Generation is deliberately awaited. Returning before the file has been
     # replaced allowed the client to reopen the previous report artifact.
-    formats = await generator.generate(run_obj_id, user_id, request.format)
+    try:
+        formats = await generator.generate(run_obj_id, user_id, request.format)
+    except ReportPrivacyError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
 
     message = "Report generated"
     if request.format in {"pdf", "both"} and not formats["pdf_available"]:
@@ -124,6 +129,9 @@ async def download_report(report_id: str, user_id: CurrentUserId, format: str = 
     report = await report_repository.get_by_id(obj_id)
     if not report or report.user_id != user_id:
         raise HTTPException(status_code=404, detail="Report not found")
+
+    if report.fixture_privacy_version != 2:
+        raise HTTPException(status_code=409, detail="This report predates current fixture privacy checks. Regenerate it to download a protected copy; the original remains preserved.")
 
     recorded = getattr(report, f"{format}_path")
     root = Path(get_settings().reports_dir).resolve()

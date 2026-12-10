@@ -223,7 +223,8 @@ async def resume_after_plan_approval(state: SessionState) -> SessionState:
     Resume the pipeline after the user has approved (or edited) the plan.
     Runs: Generate -> Execute -> Triage -> Report.
     """
-    from app.api.schemas.runs import RunConfigSchema, RunCreateRequest
+    from app.api.schemas.runs import RunConfigSchema
+    from app.db.models import RunConfig, TestRunCreate
     from app.db.mongo import get_collection
     from app.db.repositories import run_repository, test_case_repository
     from app.executor.runner import RunOrchestrator
@@ -384,10 +385,11 @@ async def resume_after_plan_approval(state: SessionState) -> SessionState:
                 test_case_ids=test_case_ids,
                 session_id=session_id,
             )
-            req = RunCreateRequest(
+            req = TestRunCreate(
                 spec_id=spec_id,
                 name=f"Session {session_id[:8]} Run",
-                config=run_config,
+                config=RunConfig.model_validate(run_config.model_dump()),
+                approved_constraint_coverage=session_doc.get("approved_constraint_coverage"),
             )
             run = await run_repository.create(req, ObjectId(user_id))
             created_run_id = run.id

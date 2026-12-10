@@ -8,7 +8,8 @@ import { Badge, SeverityBadge } from '../components/ui/Badge'
 import { Table, Pagination } from '../components/ui/Table'
 import { Modal, ConfirmDialog } from '../components/ui/Modal'
 import { Input } from '../components/ui/Input'
-import type { TestCase } from '../api/endpoints'
+import type { AIRejectionDiagnostics, TestCase } from '../api/endpoints'
+import { CandidateDiagnostics } from '../components/CandidateDiagnostics'
 import { PlayCircle, Trash, Funnel, CheckCircle, XCircle, Database, Lightning, Shield } from '@phosphor-icons/react'
 import { clsx } from 'clsx'
 import toast from 'react-hot-toast'
@@ -133,6 +134,7 @@ export function TestCases() {
         <span>Failed units: {String(data.data.generation_summary.failed_units ?? 0)}</span>
       </div><p className="mt-2 text-xs text-zinc-500">Stored template count includes existing templates from previous jobs; validation counts describe completed generation units.</p>
         {Array.isArray(data.data.generation_summary.error_codes) && data.data.generation_summary.error_codes.length > 0 && <p className="mt-2">Issues: {data.data.generation_summary.error_codes.map(String).join(', ').replace(/_/g, ' ')}</p>}
+        {!!data.data.generation_summary.ai_rejection_diagnostics && <CandidateDiagnostics data={data.data.generation_summary.ai_rejection_diagnostics as AIRejectionDiagnostics} />}
       </Card>}
       {!!data?.data.unreadable_records_on_page && <div role="alert" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">{data.data.unreadable_records_on_page} stored {data.data.unreadable_records_on_page === 1 ? 'record could' : 'records could'} not be displayed on this page. The total includes these records; check backend logs for diagnostics.</div>}
       <Card>
