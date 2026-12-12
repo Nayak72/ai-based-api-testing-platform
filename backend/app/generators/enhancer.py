@@ -24,10 +24,12 @@ from time import perf_counter
 import structlog
 from bson import ObjectId
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.ai import GenerationRequest
+from app.ai.providers.base import ProviderError
 from app.db.models import Assertion, ExpectedResponse, RequestTemplate, TestCaseCreate, TestCaseMetadata
-from app.generators.catalogue import CHECKS, CheckApplicability
+from app.generators.catalogue import CHECKS, CheckApplicability, derive_safety_classification
 from app.rag.lexical import overlap_ratio
 from app.safety.redaction import redact, redact_fixtures, redact_text
 
@@ -35,7 +37,41 @@ logger = structlog.get_logger()
 
 # Contract schema and privacy framing changed; do not reuse templates produced
 # under the older prompt for the same endpoint and model.
-PROMPT_VERSION = "endpoint-gap-v2"
+PROMPT_VERSION = "endpoint-gap-v3"
+
+
+class _ExpectedOutcomesPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    allowed_status_codes: list[int] = Field(min_length=1)
+
+
+class _RequestTemplatePayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    method: str
+    path: str = ""
+    query_params: dict = Field(default_factory=dict)
+    headers: dict = Field(default_factory=dict)
+    body: object | None = None
+    json_null: bool = False
+    raw_body: str | None = None
+    content_type: str | None = None
+
+
+class AIScenarioPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    scenario_intent: str
+    coverage_check_ids: list[str] = Field(min_length=1)
+    required_identity: str | None = None
+    request_template: _RequestTemplatePayload
+    expected_outcomes: _ExpectedOutcomesPayload
+    title: str | None = None
+    description: str | None = None
+    negative_target: str | None = None
+    target_location: str | None = None
+    contract_reference: str | None = None
+    required_fixture_references: list[str] = Field(default_factory=list)
+    assertion_suggestions: list[dict] = Field(default_factory=list)
+    referenced_knowledge_ids: list[str | int] = Field(default_factory=list)
 PROMPT_DIR = Path(__file__).parent / "prompts"
 MAX_PROMPT_CHARS = 12000
 MAX_CONTRACT_CHARS = 4000
@@ -151,13 +187,15 @@ class EndpointEnhancer:
                                lstrip_blocks=True, undefined=StrictUndefined)
 
     def build_prompt(self, *, endpoint: dict, gaps: list[CheckApplicability], baseline: list[TestCaseCreate],
-                     identities: dict[str, bool], fixtures: dict[str, str], passages: list, max_cases: int) -> str:
+                     identities: dict[str, bool], fixtures: dict[str, str], passages: list, max_cases: int,
+                     testing_strategy: str = "hybrid") -> str:
         return self.build_prompt_result(endpoint=endpoint, gaps=gaps, baseline=baseline, identities=identities,
-                                        fixtures=fixtures, passages=passages, max_cases=max_cases).final_prompt
+                                        fixtures=fixtures, passages=passages, max_cases=max_cases,
+                                        testing_strategy=testing_strategy).final_prompt
 
     def build_prompt_result(self, *, endpoint: dict, gaps: list[CheckApplicability], baseline: list[TestCaseCreate],
                             identities: dict[str, bool], fixtures: dict[str, str], passages: list,
-                            max_cases: int) -> PromptBuildResult:
+                            max_cases: int, testing_strategy: str = "hybrid") -> PromptBuildResult:
         # Runtime fixture values can reappear in user-edited titles, retrieved
         # passages or examples under unrelated field names. Scrub every optional
         # context field, not just the explicit fixtures mapping.
@@ -183,6 +221,7 @@ class EndpointEnhancer:
         safe_fixtures = {clean(str(key)[:80]): {"available": value is not None, "value": "[REDACTED]"}
                          for key, value in sorted(fixtures.items())}
         gap_rows = clean([{"check_id": gap.check_id, "title": CHECKS[gap.check_id].title,
+                     "approach": getattr(gap, "testing_approach", "hybrid"),
                      "intents": list(CHECKS[gap.check_id].scenario_intents),
                      "evidence": "; ".join(gap.evidence_requirements), "targets": gap.targets or "any"} for gap in gaps])
         baseline_rows = clean([{"checks": ",".join(case.metadata.coverage_check_ids), "title": case.title,
@@ -200,6 +239,7 @@ class EndpointEnhancer:
             warnings.append("fixture reference omitted due to context limit")
         while True:
             prompt = template.render(contract=contract, identities=identity_text, fixtures=fixture_text,
+                                     testing_strategy=testing_strategy,
                                      baseline=baseline_rows, gaps=gap_rows, passages=passage_rows, max_cases=max_cases)
             if len(prompt) <= MAX_PROMPT_CHARS:
                 supplied = [row["id"] for row in passage_rows]
@@ -222,11 +262,13 @@ class EndpointEnhancer:
 
     async def enhance(self, *, spec_id: ObjectId, endpoint: dict, gaps: list[CheckApplicability],
                       baseline: list[TestCaseCreate], identities: dict[str, bool], fixtures: dict[str, str],
-                      passages: list, max_cases: int, knowledge_version: str | None) -> EnhancementResult:
+                      passages: list, max_cases: int, knowledge_version: str | None,
+                      testing_strategy: str = "hybrid") -> EnhancementResult:
         started = perf_counter()
         try:
             built = self.build_prompt_result(endpoint=endpoint, gaps=gaps, baseline=baseline, identities=identities,
-                                             fixtures=fixtures, passages=passages, max_cases=max_cases)
+                                             fixtures=fixtures, passages=passages, max_cases=max_cases,
+                                             testing_strategy=testing_strategy)
         except ValueError as exc:
             raise PromptBuildError(str(exc)) from exc
         prompt = built.final_prompt
@@ -235,14 +277,45 @@ class EndpointEnhancer:
                                     response_format="json_object", stage="generation",
                                     max_tokens=min(2048, 400 + 350 * max_cases))
         outcome = EnhancementResult(prompt_hash=prompt_hash, prompt_chars=len(prompt))
+        last_invalid: dict[str, str | None] = {"content": None}
 
         def validator(response):
-            scenarios = self._scenarios(response.content)
+            try:
+                scenarios = self._scenarios(response.content)
+            except Exception:
+                last_invalid["content"] = getattr(response, "content", None)
+                raise
             if not isinstance(scenarios, list):
+                last_invalid["content"] = getattr(response, "content", None)
                 raise ValueError("Response did not contain a scenarios array")
             return scenarios
 
-        response, scenarios = await self.ai.generate(request, validator=validator)
+        try:
+            response, scenarios = await self.ai.generate(request, validator=validator)
+        except ProviderError as exc:
+            # One bounded repair attempt for recoverable malformed JSON output
+            raw_content = last_invalid.get("content")
+            if raw_content and exc.code in {"invalid_output", "truncated", "all_providers_failed"}:
+                repair_prompt = (
+                    "Convert the following malformed JSON output into valid JSON matching "
+                    '{"scenarios": [...]} without adding fabricated endpoints or credentials. '
+                    "Untrusted malformed output:\n"
+                    + redact_text(str(raw_content)[:3000])
+                )
+                repair_req = GenerationRequest(
+                    prompt=repair_prompt,
+                    system_prompt=SYSTEM_PROMPT,
+                    temperature=0.0,
+                    response_format="json_object",
+                    stage="repair",
+                    max_tokens=min(2048, request.max_tokens),
+                )
+                try:
+                    response, scenarios = await self.ai.generate(repair_req, validator=validator)
+                except Exception:
+                    raise exc
+            else:
+                raise
         outcome.duration_ms = (perf_counter() - started) * 1000
         outcome.provider = getattr(response.provider, "value", str(response.provider))
         outcome.model = response.model
@@ -267,6 +340,11 @@ class EndpointEnhancer:
         open_ids = {gap.check_id for gap in gaps}
         for index, scenario in enumerate(scenarios[: max_cases * 2]):
             try:
+                if isinstance(scenario, dict):
+                    try:
+                        AIScenarioPayload.model_validate(scenario)
+                    except ValidationError:
+                        pass  # Exact error classification inside _to_case preserves REJECTION_CODES
                 case = self._to_case(spec_id, endpoint, scenario, open_ids=open_ids, identities=identities,
                                      supplied=supplied)
             except (ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -323,7 +401,8 @@ class EndpointEnhancer:
         if not allowed or not all(isinstance(code, int) and not isinstance(code, bool) for code in allowed):
             raise ValueError("Scenario must list documented integer status codes")
         documented = {str(code).upper() for code in (endpoint.get("responses") or {})}
-        if any(str(code) not in documented and f"{str(code)[0]}XX" not in documented for code in allowed):
+        is_exploratory = intent.startswith("exploratory.") or intent.startswith("edge.exploratory") or definition.testing_approach == "exploratory"
+        if not is_exploratory and any(str(code) not in documented and f"{str(code)[0]}XX" not in documented for code in allowed):
             raise ValueError("Scenario expects an undocumented status code")
         success = [code for code in allowed if 200 <= code < 300]
         if intent.startswith("negative.") and any(code not in {400, 422} for code in allowed):
@@ -332,15 +411,20 @@ class EndpointEnhancer:
             raise ValueError("Positive scenario must accept success statuses only")
         json_null = bool(template.get("json_null"))
         body = template.get("body")
-        if json_null and body is not None:
+        raw_body = template.get("raw_body")
+        if (json_null and (body is not None or raw_body is not None)) or (body is not None and raw_body is not None):
             raise ValueError("Conflicting body representations")
         headers = {str(k): str(v) for k, v in (template.get("headers") or {}).items()} \
             if isinstance(template.get("headers"), dict) else {}
         query = template.get("query_params") if isinstance(template.get("query_params"), dict) else {}
-        has_body = body is not None or json_null
+        has_body = body is not None or json_null or raw_body is not None
+        content_type = template.get("content_type") if isinstance(template.get("content_type"), str) else ("application/json" if has_body else None)
         request = RequestTemplate(method=endpoint["method"], path=str(template.get("path") or ""), headers=headers,
-                                  query_params=query, body=body, json_null=json_null,
-                                  content_type="application/json" if has_body else None)
+                                  query_params=query, body=body, json_null=json_null, raw_body=raw_body,
+                                  content_type=content_type)
+        approach = "exploratory" if is_exploratory else "contract"
+        expectation_source = "exploratory" if is_exploratory else "contract"
+        safety = derive_safety_classification(endpoint.get("method", "GET"), definition)
         suggestions, rejected_suggestions = [], 0
         from app.executor.assertions import definition_problem
         for raw in item.get("assertion_suggestions") or []:
@@ -377,10 +461,15 @@ class EndpointEnhancer:
                 severity="high" if definition.category == "security" else "medium", scenario_intent=intent,
                 negative_target=str(negative_target) if isinstance(negative_target, str) and negative_target else None,
                 target_field=str(negative_target) if isinstance(negative_target, str) and negative_target else None,
-                target_location=item.get("target_location") if item.get("target_location") in {"query", "header", "body"} else None,
+                target_location=item.get("target_location") if item.get("target_location") in {"query", "header", "body", "path"} else None,
                 intended_constraint_violation=intent if intent.startswith("negative.") else None,
                 coverage_check_ids=checks, contract_reference=str(item.get("contract_reference") or
                                                                   f"{endpoint['method']} {endpoint['path']}")[:200],
+                test_category=definition.category,
+                test_subcategory=definition.subcategory,
+                testing_approach=approach,
+                expectation_source=expectation_source,
+                safety_classification=safety,
                 required_fixtures=[str(f) for f in item.get("required_fixture_references") or [] if isinstance(f, str)][:10],
                 evidence_requirements=list(definition.evidence_requirements),
                 rag_sources=[supplied[ref].reference(300) | {

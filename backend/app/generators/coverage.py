@@ -1,7 +1,8 @@
-"""Check-level coverage matrix shared by generation, the frontend and reports.
+"""Check-level and category-level coverage matrix shared by generation, UI, and reports.
 
-Coverage counts *applicable checks*, not generated cases, so an endpoint with
-many trivial cases does not look better covered than one with a few meaningful ones.
+Coverage counts *applicable checks* and *selected categories*, not raw case
+counts, so an endpoint with many trivial cases never looks better covered than
+one with meaningful coverage across all selected categories.
 """
 from __future__ import annotations
 
@@ -12,19 +13,21 @@ from app.generators.catalogue import CheckApplicability
 EXECUTABLE_STATUSES = {"applicable"}
 BLOCKED_STATUSES = {"requires_fixture", "requires_identity", "blocked_by_policy", "unsupported"}
 
+CategoryStatus = str  # generated_and_validated | partially_covered | not_applicable | requires_fixture | requires_identity | blocked_by_policy | unsupported | generation_failed
+
 
 def attribute_ai_case(case, checks: list[CheckApplicability], endpoint: dict) -> tuple[list[str], list[str]]:
-    """Conservatively credit a single AI claim only when its request supports it.
-
-    The caller must first validate the case against the same assessment context.
-    Unverified labels remain in metadata for review and never increase coverage.
-    """
+    """Conservatively credit a single AI claim only when its request supports it."""
+    from app.agents.suite_review import _parameter_value
     from app.generators.catalogue import CHECKS, input_targets
     from app.generators.values import boundary_variants, synthesize
-    from app.agents.suite_review import _parameter_value
 
     claims = list(dict.fromkeys(case.metadata.coverage_check_ids or []))
     verified = []
+    is_exploratory = (
+        getattr(case.metadata, "testing_approach", "contract") == "exploratory"
+        or getattr(case.metadata, "expectation_source", "contract") == "exploratory"
+    )
     for check_id in claims[:1]:
         check = next((item for item in checks if item.check_id == check_id), None)
         definition = CHECKS.get(check_id)
@@ -37,22 +40,26 @@ def attribute_ai_case(case, checks: list[CheckApplicability], endpoint: dict) ->
             continue
         allowed = case.expected.accepted_statuses()
         documented = {str(code).upper() for code in (endpoint.get("responses") or {})}
-        if not allowed or any(str(code) not in documented and f"{str(code)[0]}XX" not in documented for code in allowed):
+        if not allowed:
             continue
-        if intent.startswith("negative.") and any(code not in {400, 422} for code in allowed):
+        if not is_exploratory and any(str(code) not in documented and f"{str(code)[0]}XX" not in documented for code in allowed):
+            continue
+        if intent.startswith("negative.") and not is_exploratory and any(code not in {400, 422, 415} for code in allowed):
             continue
         if intent.startswith("positive.") or intent == "edge.boundary_valid":
-            if any(not 200 <= code < 300 for code in allowed):
+            if intent != "positive.not_found" and any(not 200 <= code < 300 for code in allowed):
                 continue
         if check_id == "security.authentication_required" and any(code not in {401, 403} for code in allowed):
             continue
         if check_id == "security.object_level_authorization" and any(code not in {403, 404} for code in allowed):
             continue
         target = case.metadata.negative_target or case.metadata.target_field
-        if check.targets and target not in check.targets:
+        if check.targets and target and target not in check.targets:
+            continue
+        if check.targets and not target and intent in {"edge.boundary_valid", "positive.allowed_value"}:
             continue
         if intent in {"edge.boundary_valid", "positive.allowed_value"}:
-            targets = [(place, schema) for place, name, schema, _required in input_targets(endpoint)
+            targets = [(place, schema) for place, name, schema, _required in input_targets(endpoint, include_path=False)
                        if name == target and (not case.metadata.target_location or place == case.metadata.target_location)]
             if len(targets) != 1:
                 continue
@@ -92,6 +99,7 @@ class CoverageEntry:
     applicability_status: str
     prerequisite_status: str
     reason: str = ""
+    testing_approach: str = "contract"
     deterministic_case_ids: list[str] = field(default_factory=list)
     ai_case_ids: list[str] = field(default_factory=list)
     validated_case_ids: list[str] = field(default_factory=list)
@@ -133,10 +141,17 @@ def build_matrix(checks: list[CheckApplicability], cases: list, validated_keys: 
     """Attach generated and validated case identifiers to every evaluated check."""
     entries = []
     for check in checks:
-        entry = CoverageEntry(check_id=check.check_id, endpoint_id=check.endpoint_id, category=check.category,
-                              applicability_status=check.status, reason=check.reason,
-                              prerequisite_status="satisfied" if check.status == "applicable" else
-                              ("not_required" if check.status == "not_applicable" else check.status))
+        entry = CoverageEntry(
+            check_id=check.check_id,
+            endpoint_id=check.endpoint_id,
+            category=check.category,
+            applicability_status=check.status,
+            prerequisite_status="satisfied" if check.status == "applicable" else (
+                "not_required" if check.status == "not_applicable" else check.status
+            ),
+            reason=check.reason,
+            testing_approach=getattr(check, "testing_approach", "contract"),
+        )
         for case in cases:
             if check.check_id not in (case.metadata.coverage_check_ids or []):
                 continue
@@ -149,13 +164,75 @@ def build_matrix(checks: list[CheckApplicability], cases: list, validated_keys: 
     return entries
 
 
-def coverage_gaps(entries: list[CoverageEntry], checks: list[CheckApplicability], *, strategy: str) -> list[CheckApplicability]:
-    """Open, executable, AI-capable checks that the validated baseline does not cover.
+def build_category_coverage(
+    checks: list[CheckApplicability],
+    matrix: list[CoverageEntry],
+    selected_categories: list[str],
+    *,
+    failed_categories: set[str] | None = None,
+) -> dict[str, dict]:
+    """Compute explicit per-category coverage state and understandable reasons."""
+    failed = failed_categories or set()
+    by_cat_checks: dict[str, list[CheckApplicability]] = {cat: [] for cat in selected_categories}
+    by_cat_entries: dict[str, list[CoverageEntry]] = {cat: [] for cat in selected_categories}
+    for check in checks:
+        if check.category in by_cat_checks:
+            by_cat_checks[check.category].append(check)
+    for entry in matrix:
+        if entry.category in by_cat_entries:
+            by_cat_entries[entry.category].append(entry)
 
-    Checks blocked by a missing fixture, identity or policy are excluded: an AI
-    request cannot make them executable. ``comprehensive`` additionally offers
-    covered AI-capable checks for extra representative scenarios.
-    """
+    result: dict[str, dict] = {}
+    for category in selected_categories:
+        cat_checks = by_cat_checks[category]
+        cat_entries = by_cat_entries[category]
+        applicable = [c for c in cat_checks if c.status == "applicable"]
+        covered = [e for e in cat_entries if e.applicability_status == "applicable" and e.validated_case_ids]
+        validated_cases = sum(len(e.validated_case_ids) for e in cat_entries)
+        blocked_statuses = [c.status for c in cat_checks if c.status in BLOCKED_STATUSES]
+
+        if category in failed and not covered:
+            status = "generation_failed"
+            reason = "Generation failed before any valid test case could be saved for this category."
+        elif applicable:
+            if len(covered) == len(applicable) and category not in failed:
+                status = "generated_and_validated"
+                reason = f"All {len(applicable)} applicable check(s) generated and validated."
+            elif covered:
+                status = "partially_covered"
+                missing_count = len(applicable) - len(covered)
+                reason = f"{len(covered)}/{len(applicable)} applicable check(s) covered ({missing_count} uncovered)."
+            elif category in failed:
+                status = "generation_failed"
+                reason = "AI/baseline generation failed for applicable checks in this category."
+            else:
+                status = "generation_failed"
+                reason = "Applicable checks produced no validated cases."
+        elif blocked_statuses:
+            priority = next((s for s in ("requires_fixture", "requires_identity", "blocked_by_policy", "unsupported") if s in blocked_statuses), "blocked_by_policy")
+            status = priority
+            sample = next((c.reason for c in cat_checks if c.status == priority), "Prerequisites or policy restrict this category.")
+            reason = sample
+        else:
+            status = "not_applicable"
+            sample = next((c.reason for c in cat_checks if c.status == "not_applicable"), None)
+            reason = sample or f"No checks in {category} apply to this endpoint."
+
+        result[category] = {
+            "category": category,
+            "status": status,
+            "reason": reason,
+            "planned_checks": len(cat_checks),
+            "applicable_checks": len(applicable),
+            "covered_checks": len(covered),
+            "validated_cases": validated_cases,
+            "blocked_checks": len(blocked_statuses),
+        }
+    return result
+
+
+def coverage_gaps(entries: list[CoverageEntry], checks: list[CheckApplicability], *, strategy: str) -> list[CheckApplicability]:
+    """Open, executable, AI-capable checks that the validated baseline does not cover."""
     by_id = {check.check_id: check for check in checks}
     gaps = []
     for entry in entries:

@@ -85,7 +85,7 @@ def test_evaluation_scores_unique_confirmed_security_findings_only():
 
 def test_evaluation_undefined_precision_and_real_ground_truth():
     score = evaluation.score_results([], evaluation.load_ground_truth())
-    assert len(score["unmatched_ground_truth"]) == 7
+    assert len(score["unmatched_ground_truth"]) == 12
     assert score["false_negatives"] is None
     assert score["precision"] is None
     assert score["recall"] is None

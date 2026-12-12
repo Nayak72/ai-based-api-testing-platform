@@ -19,11 +19,12 @@ from datetime import UTC, datetime, timedelta
 
 import structlog
 
+from app.generators.catalogue import CATALOGUE_VERSION
 from app.safety.redaction import redact, redact_fixtures
 
 logger = structlog.get_logger()
 
-VALIDATION_POLICY_VERSION = "validation-v2.3-cache-scope-1"
+VALIDATION_POLICY_VERSION = "validation-v3.0"
 COLLECTION = "generation_cache_v2"
 
 
@@ -36,9 +37,15 @@ def cache_key_fields(*, specification_hash: str, endpoint: dict, applicable_chec
                      knowledge_version: str | None, retrieved_chunk_ids: list[str],
                      identity_context: dict | None = None, fixture_context: dict | None = None,
                      generation_settings: dict | None = None, validation_context: dict | None = None,
-                     baseline_summary: list | None = None, provider_endpoint: str | None = None) -> dict:
+                     baseline_summary: list | None = None, provider_endpoint: str | None = None,
+                     testing_strategy: str = "hybrid", selected_categories: list[str] | None = None,
+                     catalogue_version: str = CATALOGUE_VERSION, spec_version: str | None = None) -> dict:
     return {
         "specification_hash": specification_hash,
+        "spec_version": spec_version,
+        "catalogue_version": catalogue_version,
+        "testing_strategy": testing_strategy,
+        "selected_categories": sorted(selected_categories or []),
         "normalized_endpoint_hash": stable_hash({k: endpoint.get(k) for k in (
             "endpoint_id", "method", "path", "parameters", "request_body", "responses", "security_requirements")}),
         "applicable_check_ids": sorted(applicable_check_ids), "coverage_gap_hash": stable_hash(sorted(gap_ids)),

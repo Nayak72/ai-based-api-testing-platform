@@ -151,4 +151,8 @@ async def create_indexes() -> None:
     await db.ai_calls.create_index([("generation_job_id", 1), ("spec_id", 1), ("user_id", 1), ("stage", 1)])
     await db.ai_calls.create_index([("session_id", 1), ("stage", 1), ("status", 1)])
 
+    # V3.0 persisted run-level AI analysis documents
+    await db.run_analyses.create_index([("run_id", 1), ("user_id", 1), ("analysis_revision", 1)], unique=True)
+    await db.run_analyses.create_index([("run_id", 1), ("user_id", 1), ("generated_at", -1)])
+
     logger.info("All indexes created")

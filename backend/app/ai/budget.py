@@ -52,6 +52,12 @@ class SessionAIBudget:
         *,
         triage_max_calls: int | None = None,
         triage_max_tokens: int | None = None,
+        generation_max_calls: int | None = None,
+        generation_max_tokens: int | None = None,
+        analysis_max_calls: int | None = None,
+        analysis_max_tokens: int | None = None,
+        repair_max_calls: int | None = None,
+        repair_max_tokens: int | None = None,
     ):
         try:
             self.session_id = ObjectId(session_id)
@@ -62,6 +68,12 @@ class SessionAIBudget:
         self.snapshot = snapshot
         self.triage_max_calls = triage_max_calls
         self.triage_max_tokens = triage_max_tokens
+        self.generation_max_calls = generation_max_calls
+        self.generation_max_tokens = generation_max_tokens
+        self.analysis_max_calls = analysis_max_calls
+        self.analysis_max_tokens = analysis_max_tokens
+        self.repair_max_calls = repair_max_calls
+        self.repair_max_tokens = repair_max_tokens
 
     @property
     def sessions(self):
@@ -73,10 +85,10 @@ class SessionAIBudget:
         from app.db.mongo import get_collection
         return get_collection("ai_calls")
 
-    async def triage_usage(self) -> tuple[int, int]:
-        """Return cumulative (calls, conservative_tokens) for analysis triage from ai_calls."""
+    async def stage_usage(self, stage: str) -> tuple[int, int]:
+        """Return cumulative (calls, conservative_tokens) for a single AI stage."""
         cursor = self.calls.find(
-            {"session_id": str(self.session_id), "stage": "analysis"},
+            {"session_id": str(self.session_id), "stage": stage},
             {"status": 1, "tokens_used": 1, "token_reservation": 1},
         )
         docs = await cursor.to_list(length=10000)
@@ -87,11 +99,14 @@ class SessionAIBudget:
             if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
                 tokens += used
             else:
-                # Unresolved 'started' reservations or missing-usage calls stay conservatively reserved.
                 reserve_val = doc.get("token_reservation")
                 if isinstance(reserve_val, int) and not isinstance(reserve_val, bool) and reserve_val > 0:
                     tokens += reserve_val
         return calls, tokens
+
+    async def triage_usage(self) -> tuple[int, int]:
+        """Return cumulative (calls, conservative_tokens) for analysis triage from ai_calls."""
+        return await self.stage_usage("analysis")
 
     async def start_attempt(self, request, *, requested_provider: str, requested_model: str,
                             provider: str, model: str, retry_count: int, fallback: bool) -> tuple[ObjectId, int]:
@@ -103,7 +118,11 @@ class SessionAIBudget:
                 reserve,
             ]
         }
-        allowed_statuses = ["running", "completed", "completed_with_errors"] if request.stage == "analysis" else ["running"]
+        allowed_statuses = (
+            ["running", "completed", "completed_with_errors", "waiting_approval"]
+            if request.stage in {"analysis", "run_analysis"}
+            else ["running"]
+        )
         lock = _session_lock(str(self.session_id))
         async with lock:
             try:
@@ -113,17 +132,50 @@ class SessionAIBudget:
                         raise BudgetError("budget_exhausted", "Session AI triage call budget is exhausted")
                     if self.triage_max_tokens is not None and prior_tokens + reserve > self.triage_max_tokens:
                         raise BudgetError("budget_exhausted", "Session AI triage token budget is exhausted")
+                elif request.stage == "generation" and (self.generation_max_calls is not None or self.generation_max_tokens is not None):
+                    prior_calls, prior_tokens = await self.stage_usage("generation")
+                    if self.generation_max_calls is not None and prior_calls + 1 > self.generation_max_calls:
+                        raise BudgetError("budget_exhausted", "Session AI generation call budget is exhausted")
+                    if self.generation_max_tokens is not None and prior_tokens + reserve > self.generation_max_tokens:
+                        raise BudgetError("budget_exhausted", "Session AI generation token budget is exhausted")
+                elif request.stage == "repair" and (self.repair_max_calls is not None or self.repair_max_tokens is not None):
+                    prior_calls, prior_tokens = await self.stage_usage("repair")
+                    if self.repair_max_calls is not None and prior_calls + 1 > self.repair_max_calls:
+                        raise BudgetError("budget_exhausted", "Session AI repair call budget is exhausted")
+                    if self.repair_max_tokens is not None and prior_tokens + reserve > self.repair_max_tokens:
+                        raise BudgetError("budget_exhausted", "Session AI repair token budget is exhausted")
+                elif request.stage == "run_analysis" and (self.analysis_max_calls is not None or self.analysis_max_tokens is not None):
+                    prior_calls, prior_tokens = await self.stage_usage("run_analysis")
+                    if self.analysis_max_calls is not None and prior_calls + 1 > self.analysis_max_calls:
+                        raise BudgetError("budget_exhausted", "Session AI run-analysis call budget is exhausted")
+                    if self.analysis_max_tokens is not None and prior_tokens + reserve > self.analysis_max_tokens:
+                        raise BudgetError("budget_exhausted", "Session AI run-analysis token budget is exhausted")
+
+                # Prioritized aggregate run_analysis checks its own dedicated pool above;
+                # non-analysis stages reserve run_analysis headroom inside session ceilings.
+                effective_max_calls = self.max_calls
+                effective_max_tokens = self.max_tokens
+                if request.stage in {"generation", "repair", "analysis"}:
+                    if self.analysis_max_calls and self.max_calls > self.analysis_max_calls:
+                        effective_max_calls = self.max_calls - self.analysis_max_calls
+                    if self.analysis_max_tokens and self.max_tokens > self.analysis_max_tokens:
+                        effective_max_tokens = self.max_tokens - self.analysis_max_tokens
 
                 call_id = ObjectId()
                 snapshot_filter = {f"ai_config_snapshot.{key}": value for key, value in (self.snapshot or {}).items()}
+                session_expr = (
+                    {"$expr": {"$and": [
+                        {"$lt": [{"$ifNull": ["$ai_usage.attempts", 0]}, effective_max_calls]},
+                        {"$lte": [counters, effective_max_tokens]},
+                    ]}}
+                    if request.stage != "run_analysis"
+                    else {}
+                )
                 updated = await self.sessions.find_one_and_update(
                     {"_id": self.session_id, "status": {"$in": allowed_statuses}, "ai_config_snapshot.max_calls": self.max_calls,
                      "ai_config_snapshot.max_tokens": self.max_tokens,
                      **snapshot_filter,
-                     "$expr": {"$and": [
-                         {"$lt": [{"$ifNull": ["$ai_usage.attempts", 0]}, self.max_calls]},
-                         {"$lte": [counters, self.max_tokens]},
-                     ]}},
+                     **session_expr},
                     {"$inc": {"ai_usage.attempts": 1, "ai_usage.reserved_tokens": reserve}},
                     return_document=ReturnDocument.AFTER,
                 )

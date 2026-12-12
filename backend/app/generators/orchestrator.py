@@ -29,7 +29,8 @@ from app.ai.providers.base import ProviderError
 from app.config import get_settings
 from app.db.repositories import generation_unit_repository
 from app.generators.cache import GenerationCache, cache_key_fields, cacheable
-from app.generators.coverage import build_matrix, coverage_gaps
+from app.generators.catalogue import CATALOGUE_VERSION
+from app.generators.coverage import build_category_coverage, build_matrix, coverage_gaps
 from app.generators.deterministic import DeterministicGenerator
 from app.generators.enhancer import PROMPT_VERSION, EndpointEnhancer
 from app.generators.functional import EdgeGenerator, FunctionalGenerator, MalformedGenerator, SecurityGenerator
@@ -169,6 +170,9 @@ class GenerationOrchestrator:
         force_regenerate: bool = False,
         selected_endpoint_id: str | None = None,
         regeneration_category: str | None = None,
+        regeneration_categories: list[str] | None = None,
+        regeneration_checks: list[str] | None = None,
+        force_deterministic: bool = False,
     ) -> dict:
         if self.strategy == "legacy_category" and selected_endpoint_id is not None:
             raise ValueError("Targeted regeneration is unavailable for the legacy generation strategy")
@@ -230,7 +234,9 @@ class GenerationOrchestrator:
                 endpoint=endpoints[endpoint_id], context=context, validation=validation, spec_obj_id=spec_obj_id,
                 session_id=session_id, user_id=str(user_id), dry_run=dry_run, only_failed=only_failed,
                 cancel_token=cancel_token, semaphore=semaphore, report=report, force_regenerate=force_regenerate,
-                knowledge_version=knowledge_version, regeneration_category=regeneration_category)
+                knowledge_version=knowledge_version, regeneration_category=regeneration_category,
+                regeneration_categories=regeneration_categories, regeneration_checks=regeneration_checks,
+                force_deterministic=force_deterministic)
             async with progress_lock:
                 records.append(record)
                 progress["done"] += 1
@@ -336,7 +342,8 @@ class GenerationOrchestrator:
 
     async def _endpoint_unit(self, *, endpoint, context, validation, spec_obj_id, session_id, user_id, dry_run,
                              only_failed, cancel_token, semaphore, report, force_regenerate, knowledge_version,
-                             regeneration_category=None) -> dict:
+                             regeneration_category=None, regeneration_categories=None, regeneration_checks=None,
+                             force_deterministic=False) -> dict:
         from app.db.repositories import test_case_repository
 
         endpoint_id = endpoint["endpoint_id"]
@@ -345,10 +352,10 @@ class GenerationOrchestrator:
             unit = await generation_unit_repository.ensure(session_id=session_id, spec_id=spec_obj_id,
                                                            endpoint_id=endpoint_id, category=ENDPOINT_UNIT,
                                                            subcategory="all")
-            if unit.get("status") == "done" and not only_failed and regeneration_category is None:
+            if unit.get("status") == "done" and not only_failed and regeneration_category is None and not regeneration_categories and not regeneration_checks:
                 await report(ENDPOINT_UNIT, "progress", f"Skipped completed unit {endpoint_id}")
                 return unit
-            if only_failed and unit.get("status") not in {"failed", "pending", "degraded", "running"}:
+            if only_failed and unit.get("status") not in {"failed", "pending", "degraded", "running"} and not unit.get("gaps") and not unit.get("failed_categories"):
                 return unit
         if cancel_token and await cancel_token.cancelled():
             if unit:
@@ -368,12 +375,19 @@ class GenerationOrchestrator:
             timings.add("ai_queue_wait_ms", (perf_counter() - queued) * 1000)
             if unit:
                 await generation_unit_repository.start(unit["_id"])
-            checks = context.checks_for(endpoint_id)
+            full_checks = context.checks_for(endpoint_id)
+            checks = list(full_checks)
             preserved_coverage = []
-            if regeneration_category is not None:
+            target_cats = set(regeneration_categories or ([] if regeneration_category is None else [regeneration_category]))
+            if target_cats:
                 preserved_coverage = [item for item in (unit or {}).get("coverage", [])
-                                      if item.get("category") != regeneration_category]
-                checks = [check for check in checks if check.category == regeneration_category]
+                                      if item.get("category") not in target_cats]
+                checks = [check for check in checks if check.category in target_cats]
+            if regeneration_checks:
+                wanted_checks = set(regeneration_checks)
+                preserved_coverage = [item for item in (unit or {}).get("coverage", [])
+                                      if item.get("check_id") not in wanted_checks]
+                checks = [check for check in checks if check.check_id in wanted_checks]
             with timings.measure("deterministic_generation_ms"):
                 deterministic = self.deterministic.generate_for_checks(spec_id=spec_obj_id, endpoint=endpoint,
                                                                        checks=checks, fixtures=context.declared_fixtures)
@@ -388,7 +402,7 @@ class GenerationOrchestrator:
             # regeneration uses the same preservation rule.
             retrying_unit = bool(unit and (unit.get("attempts", 0) or
                                          unit.get("status") in {"failed", "degraded", "running"}))
-            if session_id and not dry_run and (regeneration_category is not None or retrying_unit):
+            if session_id and not dry_run and (target_cats or regeneration_checks or retrying_unit):
                 existing_cases = await test_case_repository.list_by_session(session_id, endpoint_id=endpoint_id)
                 existing_keys = {(case.category, case.subcategory, case.metadata.request_hash) for case in existing_cases}
                 new_baseline = [case for case in baseline if
@@ -398,8 +412,7 @@ class GenerationOrchestrator:
                 # without changing the persisted historical case.
                 from app.generators.coverage import attribute_ai_case
                 for index, case in enumerate(existing_cases):
-                    if case.metadata.generated_by == "deterministic" or (regeneration_category is not None and
-                                                                         case.category != regeneration_category):
+                    if case.metadata.generated_by == "deterministic" or (target_cats and case.category not in target_cats):
                         continue
                     safe_case = case.model_copy(deep=True)
                     verified, unverified = attribute_ai_case(safe_case, checks, endpoint)
@@ -438,13 +451,22 @@ class GenerationOrchestrator:
                                          notes=deterministic.notes, reasons=rejection_reasons,
                                          preserved_coverage=preserved_coverage)
             ai_cases: list = []
-            ai_attempted = bool(gaps) and self.settings.ai_enabled and self.strategy in {"gap_based", "comprehensive"} \
-                and self.settings.ai_max_calls_per_endpoint > 0 and self.settings.ai_max_additional_cases_per_endpoint > 0
+            ai_attempted = (
+                bool(gaps)
+                and not force_deterministic
+                and self.settings.ai_enabled
+                and self.strategy in {"gap_based", "comprehensive"}
+                and self.settings.ai_max_calls_per_endpoint > 0
+                and self.settings.ai_max_additional_cases_per_endpoint > 0
+            )
+            failed_cats: set[str] = set()
             activity = {"stage": "generation", "purpose": "generation", "unit_id": unit_id, "endpoint_id": endpoint_id,
                         "method": "none", "status": "disabled" if not self.settings.rag_enabled else "not_needed",
                         "cache_hit": None, "sources_queried": [], "warnings": [], "passages": []}
             if not ai_attempted:
-                reason = ("no open coverage gaps" if not gaps else "AI disabled" if not self.settings.ai_enabled
+                reason = ("deterministic fallback requested" if force_deterministic
+                          else "no open coverage gaps" if not gaps
+                          else "AI disabled" if not self.settings.ai_enabled
                           else f"strategy {self.strategy}")
                 await report(ENDPOINT_UNIT, "progress", f"Skipped AI enhancement for {endpoint_id}: {reason}",
                              {"publish": True, "ai_skipped": True, "gaps": len(gaps)})
@@ -467,6 +489,7 @@ class GenerationOrchestrator:
                 except (ProviderError, ValueError, TimeoutError, RuntimeError) as exc:
                     code = getattr(exc, "code", None) or ("timeout" if isinstance(exc, TimeoutError) else "ai_error")
                     record["error_code"] = code
+                    failed_cats.update(gap.category for gap in gaps)
                     if accepted and self.settings.ai_failure_policy == "deterministic":
                         record["status"] = "degraded"
                         record["error"] = "AI enhancement failed; deterministic cases retained"
@@ -480,22 +503,46 @@ class GenerationOrchestrator:
             enhanced = {case.metadata.request_hash for case in ai_cases} & accepted
             matrix = build_matrix(checks, all_cases, accepted)
             gaps = coverage_gaps(matrix, checks, strategy=self.strategy)
+            full_matrix = build_matrix(full_checks, all_cases, accepted)
+            selected_cats = list(dict.fromkeys(
+                (getattr(context, "approved_scope", {}) or {}).get(endpoint_id)
+                or [c.category for c in full_checks]
+            ))
+            cat_cov = build_category_coverage(full_checks, full_matrix, selected_cats, failed_categories=failed_cats)
+            uncovered_checks = [e.check_id for e in full_matrix if e.applicability_status == "applicable" and not e.validated_case_ids]
+            blocked_prereqs = [{"check_id": c.check_id, "category": c.category, "status": c.status, "reason": c.reason}
+                               for c in full_checks if c.status in {"requires_fixture", "requires_identity", "blocked_by_policy", "unsupported"}]
+            has_executable = any(c.status == "applicable" for c in full_checks)
             if record["status"] == "running":
-                record["status"] = "done" if accepted else "failed"
-                if not accepted:
+                if accepted:
+                    record["status"] = "done"
+                elif not has_executable:
+                    record["status"] = "done"
+                else:
+                    record["status"] = "failed"
                     blocked = any(check.status in {"requires_fixture", "requires_identity"} for check in checks)
                     record["error_code"] = "requires_prerequisites" if blocked else "no_valid_cases"
                     record["error"] = ("Applicable checks require fixtures or identities" if blocked
                                        else "No generated case passed contract and safety validation")
             record.update(validation={"accepted": sorted(accepted), "rejected": sorted(rejected - accepted),
                                       "baseline": sorted(accepted - enhanced), "enhanced": sorted(enhanced)},
-                          coverage=preserved_coverage + [entry.as_dict() for entry in matrix], gaps=[gap.check_id for gap in gaps],
+                          coverage=preserved_coverage + [entry.as_dict() for entry in matrix],
+                          category_coverage=cat_cov,
+                          failed_categories=sorted(failed_cats),
+                          uncovered_checks=uncovered_checks,
+                          blocked_prerequisites=blocked_prereqs,
+                          planned_checks=[c.check_id for c in full_checks],
+                          applicable_checks=[c.check_id for c in full_checks if c.status != "not_applicable"],
+                          executable_checks=[c.check_id for c in full_checks if c.status == "applicable"],
+                          gaps=[gap.check_id for gap in gaps],
                           timings=timings.as_dict(), retrieval_activity=activity, notes=deterministic.notes)
             if unit:
                 persisted_ids = [str(tc.id) for tc in await test_case_repository.list_by_session(
                     session_id, endpoint_id=endpoint_id) if tc.unit_id == unit_id]
                 fields = {key: record[key] for key in (
-                    "validation", "coverage", "gaps", "timings", "retrieval_activity", "notes", "ai_calls", "prompt_tokens",
+                    "validation", "coverage", "category_coverage", "failed_categories", "uncovered_checks",
+                    "blocked_prerequisites", "planned_checks", "applicable_checks", "executable_checks",
+                    "gaps", "timings", "retrieval_activity", "notes", "ai_calls", "prompt_tokens",
                     "completion_tokens", "generated_cases", "duplicate_cases", "retrieval_operations",
                     "retrieval_cache_hits", "generation_cache_hits", "generation_cache_lookups", "strategy")}
                 fields.update(ai_selected=self.settings.ai_enabled, rejection_reasons=_reasons(rejection_reasons),
@@ -585,6 +632,10 @@ class GenerationOrchestrator:
             model=snapshot.get("model"), prompt_version=PROMPT_VERSION, knowledge_version=knowledge_version,
             retrieved_chunk_ids=[chunk.id for chunk in passages], provider_endpoint=snapshot.get("base_url"),
             identity_context=context.available_identity_references, fixture_context=context.declared_fixtures,
+            testing_strategy=getattr(context, "testing_strategy", "hybrid"),
+            selected_categories=getattr(context, "approved_scope", {}).get(endpoint_id, []),
+            catalogue_version=getattr(context, "catalogue_version", CATALOGUE_VERSION),
+            spec_version=getattr(context, "spec_version", None),
             generation_settings={"temperature": 0.1, "response_format": "json_object",
                                  "max_output_tokens": self.settings.ai_max_output_tokens,
                                  "max_calls_per_endpoint": self.settings.ai_max_calls_per_endpoint,
@@ -643,7 +694,8 @@ class GenerationOrchestrator:
             call = self.enhancer.enhance(spec_id=spec_obj_id, endpoint=endpoint, gaps=requested, baseline=baseline,
                                          identities=context.available_identity_references,
                                          fixtures=context.declared_fixtures, passages=passages, max_cases=budget,
-                                         knowledge_version=knowledge_version)
+                                         knowledge_version=knowledge_version,
+                                         testing_strategy=getattr(context, "testing_strategy", "hybrid"))
             started = perf_counter()
             try:
                 async with asyncio.timeout(self.settings.unit_deadline_seconds):

@@ -55,6 +55,12 @@ class TestCaseMetadataSchema(BaseModel):
     workflow_id: str | None = None
     run_after: list[str] = Field(default_factory=list)
     generation: dict = Field(default_factory=dict)
+    test_category: str | None = None
+    test_subcategory: str | None = None
+    testing_approach: Literal["contract", "exploratory", "hybrid"] = "contract"
+    expectation_source: Literal["contract", "exploratory", "hybrid"] = "contract"
+    safety_classification: Literal["read_only", "state_changing", "simulated_security", "restricted"] = "read_only"
+    coverage_status: str | None = None
 
 
 class ExtractionRuleSchema(BaseModel):

@@ -43,7 +43,10 @@ def _run_response(run) -> RunResponse:
         result_integrity=ResultStorageIntegritySchema(**run.result_integrity.model_dump()),
         owasp_coverage=[OwaspCoverageAssessmentSchema(**item.model_dump()) for item in run.owasp_coverage],
         started_at=run.started_at, completed_at=run.completed_at, created_at=run.created_at,
-        analysis_status=run.analysis_status, analysis_total=run.analysis_total,
+        analysis_status=run.analysis_status,
+        evidence_review_status=getattr(run, "evidence_review_status", None),
+        ai_analysis_status=getattr(run, "ai_analysis_status", None),
+        analysis_total=run.analysis_total,
         analysis_completed=run.analysis_completed, analysis_error_count=run.analysis_error_count,
         analysis_error=run.analysis_error, analysis_revision=getattr(run, "analysis_revision", None),
         analysis_started_at=run.analysis_started_at,
@@ -282,7 +285,8 @@ async def analyze_run(run_id: str, user_id: CurrentUserId, background_tasks: Bac
     now = datetime.now(UTC)
     claimed = await get_collection("test_runs").update_one(
         {"_id": obj_id, "user_id": user_id, "analysis_status": {"$nin": ["pending", "running"]}},
-        {"$set": {"analysis_status": "pending", "analysis_revision": analysis_revision,
+        {"$set": {"analysis_status": "pending", "evidence_review_status": "pending", "ai_analysis_status": "pending",
+                  "analysis_revision": analysis_revision,
                   "analysis_completed": 0, "analysis_error_count": 0,
                   "analysis_error": None, "analysis_started_at": now, "analysis_completed_at": None,
                   "analysis_job_id": analysis_revision, "analysis_heartbeat": now}},
@@ -291,6 +295,147 @@ async def analyze_run(run_id: str, user_id: CurrentUserId, background_tasks: Bac
         background_tasks.add_task(manual_review, obj_id, user_id, analysis_revision)
         return {"message": "Analysis queued", "run_id": run_id, "status": "pending",
                 "analysis_revision": analysis_revision}
+    latest = await run_repository.get_by_id(obj_id, user_id)
+    return {
+        "message": f"Analysis is already {(latest.analysis_status if latest else 'running')}",
+        "run_id": run_id,
+        "status": latest.analysis_status if latest else "running",
+        "analysis_revision": getattr(latest, "analysis_revision", None) if latest else None,
+    }
+
+
+@router.get("/{run_id}/analysis")
+async def get_run_analysis(run_id: str, user_id: CurrentUserId, revision: str | None = Query(None)):
+    """Return owner-scoped persisted run-level analysis (with deterministic summary & AI status)."""
+    from app.analyzer.run_analysis import build_deterministic_run_summary, deterministic_fallback_analysis
+    from app.db.mongo import get_collection
+    from app.db.repositories import test_case_repository
+    from app.reports.data import deduplicate_findings
+
+    obj_id = parse_object_id(run_id, "run")
+    run = await run_repository.get_by_id(obj_id, user_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+
+    query: dict = {"run_id": str(obj_id), "user_id": str(user_id)}
+    if revision:
+        query["analysis_revision"] = revision
+    doc = await get_collection("run_analyses").find_one(query, {"_id": 0}, sort=[("generated_at", -1)])
+
+    if doc is not None:
+        if doc.get("generated_at") and hasattr(doc["generated_at"], "isoformat"):
+            doc["generated_at"] = doc["generated_at"].isoformat()
+        doc["run_status"] = run.status
+        doc["run_analysis_status"] = run.analysis_status
+        doc["evidence_review_status"] = getattr(run, "evidence_review_status", doc.get("evidence_review_status"))
+        doc["ai_analysis_status"] = getattr(run, "ai_analysis_status", doc.get("analysis_status"))
+        return doc
+
+    # No run_analyses document persisted yet — synthesize safe deterministic view
+    results = await result_repository.all_by_run(run.id)
+    test_cases = await test_case_repository.list_by_session(str(run.config.session_id), limit=10000) if run.config.session_id else []
+    if not test_cases:
+        test_cases = await test_case_repository.list_by_spec(run.spec_id, category=None, limit=10000)
+    raw_findings = await get_collection("assessment_findings").find(
+        {"run_id": {"$in": [str(run.id), run.id]}, "user_id": {"$in": [str(user_id), ObjectId(user_id)]}},
+        {"_id": 0},
+    ).to_list(length=5000)
+    fixtures = await _result_fixture_context(run, user_id)
+    findings = deduplicate_findings(raw_findings, fixtures)
+    summary = build_deterministic_run_summary(run, results, test_cases, findings, None)
+    status_label = getattr(run, "ai_analysis_status", None) or run.analysis_status or "not_started"
+    fallback = deterministic_fallback_analysis(summary, findings, reason=f"Analysis state: {status_label}")
+    return {
+        "run_id": str(run.id),
+        "user_id": str(user_id),
+        "session_id": str(run.config.session_id) if run.config.session_id else None,
+        "analysis_revision": getattr(run, "analysis_revision", None),
+        "evidence_snapshot_hash": summary["evidence_snapshot_hash"],
+        "deterministic_summary": summary,
+        "structured_ai_analysis": fallback.model_dump(mode="json"),
+        "provider": None,
+        "model": None,
+        "analysis_status": status_label,
+        "evidence_review_status": getattr(run, "evidence_review_status", "completed" if findings else "pending"),
+        "ai_analysis_status": status_label,
+        "analysis_source": "deterministic_fallback",
+        "evidence_references": fallback.supporting_evidence_references,
+        "knowledge_references": [],
+        "token_usage": None,
+        "generated_at": None,
+        "error_code": run.analysis_error,
+        "limitations": summary["limitations"],
+        "run_status": run.status,
+        "run_analysis_status": run.analysis_status,
+    }
+
+
+@router.get("/{run_id}/findings")
+async def list_run_findings(run_id: str, user_id: CurrentUserId):
+    """Return owner-scoped deduplicated findings and observations for a run."""
+    from app.db.mongo import get_collection
+    from app.reports.data import deduplicate_findings
+
+    obj_id = parse_object_id(run_id, "run")
+    run = await run_repository.get_by_id(obj_id, user_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    fixtures = await _result_fixture_context(run, user_id)
+    raw_findings = await get_collection("assessment_findings").find(
+        {"run_id": {"$in": [str(obj_id), obj_id]}, "user_id": {"$in": [str(user_id), ObjectId(user_id)]}},
+        {"_id": 0},
+    ).to_list(length=5000)
+    findings = deduplicate_findings(raw_findings, fixtures)
+    return {
+        "run_id": str(obj_id),
+        "total": len(findings),
+        "findings": findings,
+        "evidence_review_status": getattr(run, "evidence_review_status", None),
+        "ai_analysis_status": getattr(run, "ai_analysis_status", None),
+        "analysis_status": run.analysis_status,
+    }
+
+
+@router.post("/{run_id}/analysis/retry", status_code=status.HTTP_202_ACCEPTED)
+async def retry_run_analysis(run_id: str, user_id: CurrentUserId, background_tasks: BackgroundTasks):
+    """Idempotently retry run-level AI analysis and missing explanations while preserving reviews/evidence."""
+    from datetime import UTC, datetime
+    from uuid import uuid4
+    from app.analyzer.review import manual_review
+    from app.db.mongo import get_collection
+
+    obj_id = parse_object_id(run_id, "run")
+    run = await run_repository.get_by_id(obj_id, user_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if run.status not in {"completed", "completed_with_errors"}:
+        raise HTTPException(status_code=400, detail="Run must be completed before retrying analysis")
+    if run.analysis_status in {"pending", "running"}:
+        return {
+            "message": f"Analysis is already {run.analysis_status}",
+            "run_id": run_id,
+            "status": run.analysis_status,
+            "analysis_revision": getattr(run, "analysis_revision", None),
+        }
+
+    new_rev = str(uuid4())
+    now = datetime.now(UTC)
+    claimed = await get_collection("test_runs").update_one(
+        {"_id": obj_id, "user_id": user_id, "analysis_status": {"$nin": ["pending", "running"]}},
+        {"$set": {
+            "analysis_status": "pending",
+            "ai_analysis_status": "pending",
+            "analysis_revision": new_rev,
+            "analysis_error": None,
+            "analysis_started_at": now,
+            "analysis_completed_at": None,
+            "analysis_job_id": new_rev,
+            "analysis_heartbeat": now,
+        }},
+    )
+    if claimed.modified_count:
+        background_tasks.add_task(manual_review, obj_id, user_id, new_rev)
+        return {"message": "Analysis retry queued", "run_id": run_id, "status": "pending", "analysis_revision": new_rev}
     latest = await run_repository.get_by_id(obj_id, user_id)
     return {
         "message": f"Analysis is already {(latest.analysis_status if latest else 'running')}",

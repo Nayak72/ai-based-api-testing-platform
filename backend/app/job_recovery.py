@@ -49,7 +49,7 @@ async def recover_stale_jobs(now: datetime | None = None) -> tuple[int, int]:
     )
     runs = await get_collection("test_runs").update_many(
         {"analysis_status": {"$in": ["pending", "running"]}, "analysis_heartbeat": {"$lt": cutoff}},
-        {"$set": {"analysis_status": "failed", "analysis_error": "interrupted",
+        {"$set": {"analysis_status": "failed", "ai_analysis_status": "failed", "analysis_error": "interrupted",
                   "analysis_completed_at": now}},
     )
     return specs.modified_count, runs.modified_count

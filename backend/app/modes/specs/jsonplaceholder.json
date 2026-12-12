@@ -1,26 +1,106 @@
 {
   "openapi": "3.0.0",
-  "info": {"title": "JSONPlaceholder", "version": "1.0.0", "description": "Free fake REST API for testing"},
+  "info": {
+    "title": "JSONPlaceholder",
+    "version": "1.0.0",
+    "description": "Free fake REST API for testing. Public docs do not publish explicit 400/422 validation contracts; negative/edge checks use exploratory behavior assessment."
+  },
   "servers": [{"url": "https://jsonplaceholder.typicode.com"}],
   "paths": {
     "/posts": {
-      "get": {"summary": "List posts", "parameters": [{"name": "_limit", "in": "query", "schema": {"type": "integer"}}, {"name": "_page", "in": "query", "schema": {"type": "integer"}}], "responses": {"200": {"description": "List of posts"}}},
-      "post": {"summary": "Create post", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"title": {"type": "string"}, "body": {"type": "string"}, "userId": {"type": "integer"}}}}}}, "responses": {"201": {"description": "Created"}}}
+      "get": {
+        "summary": "List posts",
+        "parameters": [
+          {"name": "_limit", "in": "query", "required": false, "schema": {"type": "integer", "example": 10}},
+          {"name": "_page", "in": "query", "required": false, "schema": {"type": "integer", "example": 1}},
+          {"name": "userId", "in": "query", "required": false, "schema": {"type": "integer", "example": 1}}
+        ],
+        "responses": {
+          "200": {
+            "description": "List of posts",
+            "content": {"application/json": {"schema": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "integer"}, "title": {"type": "string"}, "body": {"type": "string"}, "userId": {"type": "integer"}}}}}}
+          }
+        }
+      },
+      "post": {
+        "summary": "Create post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["title", "body", "userId"],
+                "properties": {
+                  "title": {"type": "string", "example": "API assessment sample"},
+                  "body": {"type": "string", "example": "Sample payload content"},
+                  "userId": {"type": "integer", "example": 1}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "integer"}, "title": {"type": "string"}, "body": {"type": "string"}, "userId": {"type": "integer"}}}}}
+          }
+        }
+      }
     },
     "/posts/{id}": {
-      "get": {"summary": "Get post", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}}], "responses": {"200": {"description": "Post"}, "404": {"description": "Not found"}}},
-      "put": {"summary": "Update post", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}}], "responses": {"200": {"description": "Updated"}}},
-      "delete": {"summary": "Delete post", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}}], "responses": {"200": {"description": "Deleted"}}}
+      "get": {
+        "summary": "Get post",
+        "parameters": [{"name": "id", "in": "path", "required": true, "example": 1, "schema": {"type": "integer", "example": 1}}],
+        "responses": {
+          "200": {"description": "Post", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "integer"}, "title": {"type": "string"}, "body": {"type": "string"}, "userId": {"type": "integer"}}}}}},
+          "404": {"description": "Not found"}
+        }
+      },
+      "put": {
+        "summary": "Update post",
+        "parameters": [{"name": "id", "in": "path", "required": true, "example": 1, "schema": {"type": "integer", "example": 1}}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["title", "body", "userId"],
+                "properties": {
+                  "id": {"type": "integer", "example": 1},
+                  "title": {"type": "string", "example": "Updated title"},
+                  "body": {"type": "string", "example": "Updated content"},
+                  "userId": {"type": "integer", "example": 1}
+                }
+              }
+            }
+          }
+        },
+        "responses": {"200": {"description": "Updated"}}
+      },
+      "delete": {
+        "summary": "Delete post",
+        "parameters": [{"name": "id", "in": "path", "required": true, "example": 1, "schema": {"type": "integer", "example": 1}}],
+        "responses": {"200": {"description": "Deleted"}}
+      }
     },
     "/users": {
       "get": {"summary": "List users", "responses": {"200": {"description": "List of users"}}}
     },
     "/users/{id}": {
-      "get": {"summary": "Get user", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}}], "responses": {"200": {"description": "User"}}}
+      "get": {
+        "summary": "Get user",
+        "parameters": [{"name": "id", "in": "path", "required": true, "example": 1, "schema": {"type": "integer", "example": 1}}],
+        "responses": {"200": {"description": "User"}, "404": {"description": "Not found"}}
+      }
     },
     "/comments": {
-      "get": {"summary": "List comments", "parameters": [{"name": "postId", "in": "query", "schema": {"type": "integer"}}], "responses": {"200": {"description": "Comments"}}}
+      "get": {
+        "summary": "List comments",
+        "parameters": [{"name": "postId", "in": "query", "required": false, "schema": {"type": "integer", "example": 1}}],
+        "responses": {"200": {"description": "Comments"}}
+      }
     }
   }
 }
-

@@ -1,15 +1,15 @@
-# Known limitations (V2.2)
+# Known limitations (V2.3.2)
 
-Limitations that could be closed in code have been closed (see [Closed in V2.2](#closed-in-v22)). What remains either needs an action on your side or is an inherent design boundary.
+For the authoritative V2.3.2 verification record, see [V2_3_2_FINAL_VERIFICATION.md](V2_3_2_FINAL_VERIFICATION.md). Limitations that could be closed in code have been closed. What remains either needs an action on your side or is an inherent design boundary.
 
 ## Needs an action on your side
 
 | Limitation | What to do |
 | --- | --- |
-| Live AI providers (NIM, OpenRouter, Ollama) were never called; generation, triage and benchmark results use mocked or simulated providers, so live latency, token cost and model output quality are unverified. | Put real credentials in `backend/.env`, run one assessment, and rerun `python -m eval.generation_benchmark` with a live provider if you need live numbers. |
-| Vector retrieval was not evaluated: the optional `sentence-transformers`/PyTorch install was stopped before it finished, so only lexical (BM25) retrieval numbers exist. | `python -m pip install -e ".[rag]"`, `python -m app.rag.ingest_kb`, then `python -m eval.retrieval_eval`. |
-| Automated tests use `mongomock-motor`; the opt-in real-MongoDB lifecycle test was not rerun for V2.2. | Start a dedicated local MongoDB and run `tests/test_real_local_lifecycle.py` with the variables in [RUN_GUIDE.md](../RUN_GUIDE.md#tests-and-evaluation). |
-| PDF export was not rendered (WeasyPrint needs native libraries). | Install the WeasyPrint system dependencies for Windows/GTK and generate a report. |
+| Live AI providers were bounded-verified with OpenRouter in V2.3 / V2.3.2, but free-tier reasoning models (e.g. `nvidia/nemotron-3-ultra-550b-a55b:free`) can truncate before emitting JSON under tight token caps (`error_code=truncated`). Broad multi-provider latency, cost, and quality benchmarks remain environment-dependent. | Ensure valid credentials in `backend/.env` and use a non-truncating model or higher output token cap when running live assessments. |
+| Real ChromaDB + Sentence Transformers (`all-MiniLM-L6-v2`, 384-dim) indexing and hybrid retrieval are verified in V2.3.2 on the 27+6 retrieval set (`eval/retrieval_eval_real_20261210.json` and `tests/test_real_*`), but broad semantic quality beyond this curated set is unverified. | Run `COE_RUN_CHROMA=1 COE_RUN_SENTENCE_MODEL=1 .venv312/bin/pytest tests/test_real_chroma_store.py tests/test_real_sentence_transformer.py` after installing `.[rag]`. |
+| Automated offline regression tests use `mongomock-motor`; opt-in real MongoDB migration and acceptance checks require a running MongoDB instance. | Configure `MONGODB_URI` / `COE_LOCAL_MONGO_URI` and run the opt-in `test_remote_mongo_migration.py` or `test_real_local_lifecycle.py` tests in [RUN_GUIDE.md](../RUN_GUIDE.md). |
+| PDF export is verified via WeasyPrint (`88,460` bytes in V2.3.2), but requires native GTK/Pango/WeasyPrint libraries on the host; when unavailable, HTML and JSON remain available independently. | Install WeasyPrint system libraries if PDF export is needed on a fresh host. |
 | The retrieval set (24 positive, 4 negative queries) and the ContractShop fixture were authored during this implementation. Thresholds are now chosen on a tuning split and reported on a held-out split, but both splits come from the same author and corpus. | For an independent estimate, have someone else label queries or point the accuracy harness at an API with independently reviewed defects. |
 | VulnShop's generated specification omits security denial responses and typed bodies, yielding 0/7 security review-candidate recall in the original evaluation. A separate proposed assessment policy now yields 1/7 in a narrower read-only comparison; it has not been independently approved and the candidate has not been independently reviewed. | Review intended policies with the fixture owner and assess the untested checks separately; do not treat candidate recall as confirmed security coverage. |
 

@@ -138,10 +138,22 @@ class Settings(BaseSettings):
     generation_cache_enabled: bool = True
     generation_cache_ttl_seconds: int = Field(default=604800, ge=60, le=7776000)
 
-    # Post-run analysis
+    # Post-run analysis & isolated AI budget pools
+    ai_generation_max_calls: int = Field(default=35, ge=1)
+    ai_generation_max_tokens: int = Field(default=30000, ge=1)
+    ai_analysis_max_calls: int = Field(default=8, ge=1)
+    ai_analysis_max_tokens: int = Field(default=12000, ge=1)
+    ai_repair_max_calls: int = Field(default=8, ge=0)
+    ai_repair_max_tokens: int = Field(default=4000, ge=0)
     ai_triage_enabled: bool = True
     ai_max_triage_calls_per_session: int = Field(default=5, ge=0, le=20)
     ai_triage_batch_size: int = Field(default=4, ge=1, le=10)
+
+    # VulnShop controlled demonstration configuration (synthetic identities only)
+    vulnshop_base_url: str = "http://127.0.0.1:8001"
+    vulnshop_alice_token: str = "vulnshop-alice-token-secret"
+    vulnshop_bob_token: str = "vulnshop-bob-token-secret"
+    vulnshop_admin_token: str = "vulnshop-admin-token-secret"
 
     # Instrumentation
     pipeline_timing_enabled: bool = True
@@ -252,7 +264,13 @@ class Settings(BaseSettings):
                 "rag_enabled": self.rag_enabled, "rag_top_k": self.rag_top_k, "embedding_model": self.embedding_model,
                 "embedding_provider": self.embedding_provider, "generation_strategy": self.ai_generation_strategy,
                 "max_calls_per_endpoint": self.ai_max_calls_per_endpoint,
-                "max_additional_cases_per_endpoint": self.ai_max_additional_cases_per_endpoint}
+                "max_additional_cases_per_endpoint": self.ai_max_additional_cases_per_endpoint,
+                "generation_max_calls": self.ai_generation_max_calls,
+                "generation_max_tokens": self.ai_generation_max_tokens,
+                "analysis_max_calls": self.ai_analysis_max_calls,
+                "analysis_max_tokens": self.ai_analysis_max_tokens,
+                "repair_max_calls": self.ai_repair_max_calls,
+                "repair_max_tokens": self.ai_repair_max_tokens}
 
     def effective_configuration(self) -> dict:
         """Read-only, secret-free view of the environment configuration for the UI."""
@@ -264,7 +282,9 @@ class Settings(BaseSettings):
                 "generation_cache_ttl_seconds": self.generation_cache_ttl_seconds,
                 "generation_concurrency": self.generation_concurrency, "ai_triage_enabled": self.ai_triage_enabled,
                 "ai_max_triage_calls_per_session": self.ai_max_triage_calls_per_session,
-                "ai_triage_batch_size": self.ai_triage_batch_size, "pipeline_timing_enabled": self.pipeline_timing_enabled}
+                "ai_triage_batch_size": self.ai_triage_batch_size, "pipeline_timing_enabled": self.pipeline_timing_enabled,
+                "vulnshop_base_url": self.vulnshop_base_url,
+                "vulnshop_identities_configured": bool(self.vulnshop_alice_token and self.vulnshop_bob_token and self.vulnshop_admin_token)}
 
 
 @lru_cache

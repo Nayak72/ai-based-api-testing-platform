@@ -23,6 +23,9 @@ class FormatAvailability(BaseModel):
 class ReportResponse(BaseModel):
     version: str | None = None
     report_data_hash: str | None = None
+    analysis_revision: str | None = None
+    outdated: bool = False
+    outdated_reason: str | None = None
     fixture_privacy_version: int | None = None
     privacy_compatible: bool = False
     regeneration_eligible: bool = False

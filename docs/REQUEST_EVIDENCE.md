@@ -44,4 +44,4 @@ Known credential values and common secret field names are masked in structured h
 3. Open an earlier run. Legacy records are normalized on read. A recorded positive HTTP status establishes a response. A historical zero status becomes an absent response. A legacy request remains explicitly incomplete and its unknown dispatch history stays unknown.
 4. Generate a new report and compare its stable report ID, file name and SHA-256 hash with the prior version. The version identifier is an ObjectId string. Downloads require the report owner and the expected filename under the configured report directory.
 
-A worker crash before the completed attempt is inserted can leave no durable record. There is no crash-safe dispatch journal. Interrupted execution requires review.
+A worker crash before the completed attempt is inserted can leave no durable record. For crash-safe dispatch accounting, execution uses a durable pre-dispatch attempt journal (`dispatch_reserved` / `outcome_unknown`) so interrupted requests are never silently replayed. Interrupted execution requires review.

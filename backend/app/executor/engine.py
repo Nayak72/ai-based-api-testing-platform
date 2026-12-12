@@ -152,11 +152,16 @@ class TestExecutor:
 
                 if template.json_null and (template.body is not None or template.raw_body is not None):
                     return finish(result, start, "blocked", "Conflicting body representations")
-                payload = {"content": template.raw_body} if template.raw_body is not None else {"json": template.body}
-                if template.json_null:
+                if template.raw_body is not None:
+                    payload = {"content": template.raw_body.encode("utf-8")}
+                    if not types and not template.content_type:
+                        headers["Content-Type"] = "application/json"
+                elif template.json_null:
                     payload = {"content": b"null"}
                     if not types and not template.content_type:
                         headers["Content-Type"] = "application/json"
+                else:
+                    payload = {"json": template.body}
                 request = self.client.build_request(
                     template.method, url, headers=headers, params=template.query_params, **payload
                 )
@@ -251,13 +256,23 @@ class TestExecutor:
                     if parsed is not None:
                         # Paths and keywords only; values stay in the redacted body evidence.
                         result.validated_contract["mismatches"] = contract_mismatches(schema, parsed)
-                status = (
-                    "error"
-                    if any(a.outcome in {"not_evaluable", "invalid_definition"} for a in assertions)
-                    else "passed"
-                    if all(a.result for a in assertions)
-                    else "failed"
-                )
+                expectation_source = getattr(test_case.metadata, "expectation_source", "contract")
+                testing_approach = getattr(test_case.metadata, "testing_approach", "contract")
+                if any(a.outcome in {"not_evaluable", "invalid_definition"} for a in assertions):
+                    status = "error"
+                elif expectation_source == "exploratory" or testing_approach == "exploratory":
+                    # Exploratory cases never inflate contract pass rates; only unexpected
+                    # 5xx server errors or explicit security/contract assertion failures mark failed.
+                    status_failed = any(a.assertion.type == "status_code" and not a.result for a in assertions)
+                    other_failed = any(a.assertion.type != "status_code" and not a.result for a in assertions)
+                    if response.status_code >= 500 or (test_case.category == "security" and (status_failed or other_failed)):
+                        status = "failed"
+                    elif test_case.category == "functional" and other_failed:
+                        status = "failed"
+                    else:
+                        status = "observed"
+                else:
+                    status = "passed" if all(a.result for a in assertions) else "failed"
                 # Extract approved workflow variables from the original response
                 # only in process, before retaining redacted evidence. A resumed
                 # run can use stored evidence only when the value was not masked.

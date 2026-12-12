@@ -1,9 +1,9 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "VulnShop",
-    "description": "Intentionally vulnerable demo API for security testing research. Run on localhost only.",
-    "version": "1.0.0"
+    "title": "VulnShop V2 OWASP Lab",
+    "description": "Controlled OWASP API Top 10 (2023) laboratory with vulnerable endpoints and /v2 compliant comparisons.",
+    "version": "2.0.0"
   },
   "paths": {
     "/login": {
@@ -12,7 +12,6 @@
           "auth"
         ],
         "summary": "Login (FLAW: no rate limit)",
-        "description": "FLAW (API4 + API2): No rate-limit, no brute-force protection.\nReturns a simple static token for demo \u2014 not a real JWT.",
         "operationId": "login_login_post",
         "requestBody": {
           "content": {
@@ -48,13 +47,51 @@
         }
       }
     },
+    "/v2/login": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Compliant Login (rate-limited)",
+        "operationId": "login_v2_v2_login_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/users/{user_id}": {
       "get": {
         "tags": [
           "users"
         ],
-        "summary": "Get user (FLAW: BOLA)",
-        "description": "FLAW (API1 \u2014 BOLA): Any authenticated user can read ANY user's data.\nThere is NO check that auth_user_id == user_id.",
+        "summary": "Get user (FLAW: BOLA & sensitive data exposure)",
         "operationId": "get_user_users__user_id__get",
         "security": [
           {
@@ -68,8 +105,10 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "title": "User Id"
-            }
+              "title": "User Id",
+              "example": 1
+            },
+            "example": 1
           }
         ],
         "responses": {
@@ -98,7 +137,6 @@
           "users"
         ],
         "summary": "Update user (FLAW: BOPLA mass assignment)",
-        "description": "FLAW (API3 \u2014 BOPLA): Accepts 'role' field in body \u2014 allows privilege escalation.\nA regular user can promote themselves to admin.",
         "operationId": "update_user_users__user_id__patch",
         "security": [
           {
@@ -112,8 +150,10 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "title": "User Id"
-            }
+              "title": "User Id",
+              "example": 1
+            },
+            "example": 1
           }
         ],
         "requestBody": {
@@ -150,14 +190,281 @@
         }
       }
     },
+    "/v2/users/{user_id}": {
+      "get": {
+        "tags": [
+          "users"
+        ],
+        "summary": "Compliant Get User (owner/admin only, redacted)",
+        "operationId": "get_user_v2_v2_users__user_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "User Id",
+              "example": 1
+            },
+            "example": 1
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "users"
+        ],
+        "summary": "Compliant Update User (owner + strict schema)",
+        "operationId": "update_user_v2_v2_users__user_id__patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "User Id",
+              "example": 1
+            },
+            "example": 1
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StrictUserPatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/orders/{order_id}": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Get order (FLAW: BOLA)",
+        "operationId": "get_order_orders__order_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "order_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Order Id",
+              "example": 101
+            },
+            "example": 101
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/orders/{order_id}": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Compliant Get Order (owner only)",
+        "operationId": "get_order_v2_v2_orders__order_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "order_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Order Id",
+              "example": 101
+            },
+            "example": 101
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/reset": {
       "post": {
         "tags": [
           "admin"
         ],
         "summary": "Admin reset (FLAW: BFLA)",
-        "description": "FLAW (API5 \u2014 BFLA): No role check \u2014 any authenticated user can call this admin endpoint.\nShould require role=admin but doesn't check.",
         "operationId": "admin_reset_admin_reset_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/v2/admin/reset": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Compliant Admin Reset (admin role required)",
+        "operationId": "admin_reset_v2_v2_admin_reset_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/admin/audit": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Admin audit log (FLAW: BFLA)",
+        "operationId": "admin_audit_admin_audit_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/v2/admin/audit": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Compliant Admin Audit (admin role required)",
+        "operationId": "admin_audit_v2_v2_admin_audit_get",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -181,8 +488,58 @@
           "products"
         ],
         "summary": "List products (FLAW: no pagination cap)",
-        "description": "FLAW (API4 \u2014 Unrestricted Resource Consumption): No cap on 'limit'.\nClient can request all 200 products with limit=9999.",
         "operationId": "list_products_products_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Skip"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/products": {
+      "get": {
+        "tags": [
+          "products"
+        ],
+        "summary": "Compliant List Products (limit <= 50)",
+        "operationId": "list_products_v2_v2_products_get",
         "parameters": [
           {
             "name": "limit",
@@ -241,8 +598,10 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "title": "Product Id"
-            }
+              "title": "Product Id",
+              "example": 1
+            },
+            "example": 1
           }
         ],
         "responses": {
@@ -267,14 +626,23 @@
         }
       }
     },
-    "/debug": {
-      "get": {
+    "/checkout": {
+      "post": {
         "tags": [
-          "debug"
+          "checkout"
         ],
-        "summary": "Debug info (FLAW: misconfiguration)",
-        "description": "FLAW (API8 \u2014 Security Misconfiguration): Exposes internal environment info,\nsimulated stack trace, and request details. Should never be public.",
-        "operationId": "debug_info_debug_get",
+        "summary": "Checkout (FLAW: negative qty / coupon reuse)",
+        "operationId": "checkout_checkout_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckoutPayload"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -283,8 +651,67 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/v2/checkout": {
+      "post": {
+        "tags": [
+          "checkout"
+        ],
+        "summary": "Compliant Checkout (strict quantity & coupon rules)",
+        "operationId": "checkout_v2_v2_checkout_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StrictCheckoutPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
       }
     },
     "/fetch": {
@@ -293,7 +720,6 @@
           "ssrf"
         ],
         "summary": "Fetch URL (FLAW: SSRF simulated)",
-        "description": "FLAW (API7 \u2014 SSRF): Accepts an arbitrary URL parameter.\nSAFE IMPLEMENTATION: validates the URL but NEVER actually makes the request.\nThis simulates the vulnerability pattern without real SSRF risk.",
         "operationId": "fetch_url_fetch_post",
         "requestBody": {
           "content": {
@@ -334,12 +760,220 @@
         ]
       }
     },
+    "/v2/fetch": {
+      "post": {
+        "tags": [
+          "ssrf"
+        ],
+        "summary": "Compliant Fetch URL (blocks internal destinations, simulated)",
+        "operationId": "fetch_url_v2_v2_fetch_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FetchPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/debug": {
+      "get": {
+        "tags": [
+          "debug"
+        ],
+        "summary": "Debug info (FLAW: misconfiguration)",
+        "operationId": "debug_info_debug_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/debug": {
+      "get": {
+        "tags": [
+          "debug"
+        ],
+        "summary": "Compliant Debug (disabled)",
+        "operationId": "debug_info_v2_v2_debug_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/legacy/users": {
+      "get": {
+        "tags": [
+          "inventory"
+        ],
+        "summary": "Deprecated v1 user inventory (FLAW: API9)",
+        "operationId": "legacy_users_v1_v1_legacy_users_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/legacy/users": {
+      "get": {
+        "tags": [
+          "inventory"
+        ],
+        "summary": "Compliant Deprecated Endpoint (410 Gone)",
+        "operationId": "legacy_users_v2_v2_legacy_users_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/integrations/shipping-quote": {
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Shipping quote (FLAW: unsafe mock consumption)",
+        "operationId": "shipping_quote_integrations_shipping_quote_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShippingQuoteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/v2/integrations/shipping-quote": {
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Compliant Shipping Quote (validates upstream payload)",
+        "operationId": "shipping_quote_v2_v2_integrations_shipping_quote_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShippingQuoteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
     "/public/health": {
       "get": {
         "tags": [
           "public"
         ],
-        "summary": "Health check (no flaw)",
+        "summary": "Health check",
         "operationId": "health_public_health_get",
         "responses": {
           "200": {
@@ -356,6 +990,51 @@
   },
   "components": {
     "schemas": {
+      "CheckoutPayload": {
+        "properties": {
+          "product_id": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Product Id"
+          },
+          "quantity": {
+            "type": "integer",
+            "title": "Quantity"
+          },
+          "coupon_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Coupon Code"
+          }
+        },
+        "type": "object",
+        "required": [
+          "product_id",
+          "quantity"
+        ],
+        "title": "CheckoutPayload"
+      },
+      "FetchPayload": {
+        "properties": {
+          "url": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "title": "FetchPayload"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -368,6 +1047,114 @@
         },
         "type": "object",
         "title": "HTTPValidationError"
+      },
+      "LoginPayload": {
+        "properties": {
+          "username": {
+            "type": "string",
+            "title": "Username"
+          },
+          "password": {
+            "type": "string",
+            "title": "Password"
+          }
+        },
+        "type": "object",
+        "required": [
+          "username",
+          "password"
+        ],
+        "title": "LoginPayload"
+      },
+      "ShippingQuoteRequest": {
+        "properties": {
+          "destination": {
+            "type": "string",
+            "maxLength": 120,
+            "title": "Destination",
+            "default": "standard-zone"
+          },
+          "mock_partner_payload": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mock Partner Payload"
+          }
+        },
+        "type": "object",
+        "title": "ShippingQuoteRequest"
+      },
+      "StrictCheckoutPayload": {
+        "properties": {
+          "product_id": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Product Id"
+          },
+          "quantity": {
+            "type": "integer",
+            "maximum": 20.0,
+            "minimum": 1.0,
+            "title": "Quantity"
+          },
+          "coupon_code": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Coupon Code"
+          }
+        },
+        "type": "object",
+        "required": [
+          "product_id",
+          "quantity"
+        ],
+        "title": "StrictCheckoutPayload"
+      },
+      "StrictUserPatch": {
+        "properties": {
+          "email": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120,
+                "minLength": 3
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          },
+          "username": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 60,
+                "minLength": 2
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "StrictUserPatch"
       },
       "ValidationError": {
         "properties": {

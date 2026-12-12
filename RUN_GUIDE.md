@@ -1,6 +1,6 @@
 # Local run guide
 
-This guide covers native local execution of V2.2. See the [V2.2 audit](docs/V2_2_AUDIT.md) for what was verified, the [migration steps](docs/V2_2_AUDIT.md#migration) when upgrading, and [known limitations](docs/KNOWN_LIMITATIONS.md).
+This guide covers native local execution of V2.3.2. See [V2_3_2_FINAL_VERIFICATION.md](docs/V2_3_2_FINAL_VERIFICATION.md) for the authoritative verification record, [V2_3_MONGO_MIGRATION.md](docs/V2_3_MONGO_MIGRATION.md) for MongoDB migration steps, and [known limitations](docs/KNOWN_LIMITATIONS.md).
 
 ## Quick start on Windows (PowerShell)
 

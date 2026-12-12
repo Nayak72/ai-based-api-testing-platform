@@ -82,6 +82,10 @@ The lexical threshold sweep (0.5–3.0, tuning split) produced identical scores:
 
 Limitations: the set is small, was labelled during this implementation and shares vocabulary with the documents (favouring lexical matching); the split separates tuning from reporting but not the author. See [known limitations](KNOWN_LIMITATIONS.md#retrieval).
 
-### Vector results
+### Vector & Hybrid Results (V2.3.2 Update)
 
-Not measured: the optional `sentence-transformers`/PyTorch install was stopped before it completed, so no vector numbers are reported. Run `python -m eval.retrieval_eval` after `python -m pip install -e ".[rag]"` to produce them; the script compares the original whole-document L2 configuration with the V2.2 variants and reports both splits.
+In V2.3 / V2.3.2, real ChromaDB + Sentence Transformers (`all-MiniLM-L6-v2`, 384-dim) indexing and retrieval were verified:
+- **Index configuration identities**: Manifests now track `corpus_content_version`, `chunking_configuration_version` (including `rag_chunk_size` and `rag_chunk_overlap`), `embedding_configuration_version` (model, dimensions, normalization, distance metric), and `vector_index_version`.
+- **Safe staged activation & reader protection**: Rebuilds write to versioned collections (`owasp_kb_r<rev>`, `http_kb_r<rev>`), validate counts/dimensions/retrieval before atomic `os.replace()` manifest activation, and defer obsolete collection deletion while in-flight readers are active.
+- **Private spec revision isolation**: Private specification chunks are scoped by `(user_id, spec_id, spec_hash, revision_id)` and fall back to normalized contract lookup if the active revision is unavailable.
+- **Evaluated hybrid retrieval**: On the expanded 27 positive / 6 negative query set (`backend/eval/results/retrieval_eval_real_20261210.json`), `section_hybrid` achieved Recall@4 = 1.000 and 6/6 negative rejections (vs lexical Recall@4 = 0.9444). Real integration tests (`test_real_chroma_store.py`, `test_real_sentence_transformer.py`) and V2.3.2 Assessment B (`method="hybrid"`, 4 chunks retrieved) passed.

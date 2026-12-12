@@ -13,7 +13,7 @@ from collections import OrderedDict
 
 from pydantic import BaseModel, Field
 
-from app.generators.catalogue import CheckApplicability, evaluate_checks
+from app.generators.catalogue import CATALOGUE_VERSION, CheckApplicability, evaluate_checks
 from app.generators.workflows import discover_relationships, workflow_fixture_names
 
 _CACHE: OrderedDict[tuple, AssessmentContext] = OrderedDict()
@@ -34,6 +34,9 @@ class AssessmentContext(BaseModel):
     resource_relationships: list[dict] = Field(default_factory=list)
     provider_configuration_snapshot: dict = Field(default_factory=dict)
     knowledge_version: str | None = None
+    testing_strategy: str = "hybrid"
+    catalogue_version: str = CATALOGUE_VERSION
+    spec_version: str | None = None
     retrieved_context: dict[str, dict] = Field(default_factory=dict)
     applicable_checks: dict[str, list[dict]] = Field(default_factory=dict)
     generation_policy: dict = Field(default_factory=dict)
@@ -88,10 +91,15 @@ def build_assessment_context(session: dict | None, spec, *, user_id: str, plan: 
     fixtures = {str(k): str(v) for k, v in (session.get("path_fixtures") or {}).items()}
     identities = identity_availability(session, spec) if session else {"primary": False, "secondary": False, "anonymous": True}
     snapshot = session.get("ai_config_snapshot") or settings.ai_snapshot()
+    testing_strategy = session.get("testing_strategy") or "hybrid"
+    mode_val = str(getattr(session.get("mode", "local"), "value", session.get("mode", "local")))
+    owned_attestation = bool(session.get("owned_host_attestation"))
+    demo_preset = session.get("demo_preset")
+    include_auth_demo = bool(session.get("include_auth_demo", False))
     policy = (settings.ai_generation_strategy, settings.generation_cache_enabled, settings.ai_enabled,
               settings.rag_enabled, settings.ai_max_calls_per_endpoint, settings.ai_max_additional_cases_per_endpoint,
-              str(session.get("mode", "local")), session.get("owned_host_attestation"),
-              session.get("max_total_requests", 200))
+              mode_val, owned_attestation, session.get("max_total_requests", 200),
+              testing_strategy, CATALOGUE_VERSION, demo_preset, include_auth_demo)
     key = (str(user_id), str(getattr(spec, "id", "") or session.get("spec_id") or ""),
            str(session.get("_id")), spec_hash, json.dumps(plan, sort_keys=True, default=str),
            json.dumps(identities, sort_keys=True), knowledge_version, tuple(categories),
@@ -105,8 +113,16 @@ def build_assessment_context(session: dict | None, spec, *, user_id: str, plan: 
     endpoints = normalized_endpoints(spec.parsed_spec, spec_hash)
     by_id = {ep["endpoint_id"]: ep for ep in endpoints}
     plan_items = (plan or {}).get("endpoints")
-    scope = ({item["endpoint_id"]: list(item.get("categories", [])) for item in plan_items if item.get("endpoint_id") in by_id}
-             if plan_items is not None else {ep_id: list(categories) for ep_id in by_id})
+    if plan_items is not None:
+        scope = {item["endpoint_id"]: list(item.get("categories", [])) for item in plan_items if item.get("endpoint_id") in by_id}
+    else:
+        scope = {}
+        for ep_id, ep in by_id.items():
+            # Ordinary VulnShop demo excludes POST /login unless OWASP auth demo is enabled.
+            if demo_preset == "vulnshop" and not include_auth_demo:
+                if str(ep.get("method", "")).upper() == "POST" and str(ep.get("path", "")).rstrip("/").endswith("/login"):
+                    continue
+            scope[ep_id] = list(categories)
     relationships = discover_relationships(endpoints)
     intensity = session.get("intensity", "standard")
     checks: dict[str, list[dict]] = {}
@@ -117,7 +133,8 @@ def build_assessment_context(session: dict | None, spec, *, user_id: str, plan: 
         selected = scope[endpoint_id] if plan_items is not None else categories
         checks[endpoint_id] = [item.as_dict() for item in evaluate_checks(
             endpoint, categories=selected, identities=identities, fixtures=fixtures, intensity=intensity,
-            workflow_fixtures=None)]
+            workflow_fixtures=None, testing_strategy=testing_strategy, mode=mode_val,
+            owned_host_attestation=owned_attestation)]
         for parameter in endpoint.get("path_parameters") or []:
             name = parameter.get("name")
             sources = []
@@ -135,14 +152,19 @@ def build_assessment_context(session: dict | None, spec, *, user_id: str, plan: 
         normalized_endpoints=by_id, approved_scope=scope, available_identity_references=identities,
         available_fixture_references=fixture_refs, declared_fixtures=fixtures,
         resource_relationships=[rel.as_dict() for rel in relationships], provider_configuration_snapshot=snapshot,
-        knowledge_version=knowledge_version, applicable_checks=checks,
+        knowledge_version=knowledge_version,
+        testing_strategy=testing_strategy,
+        catalogue_version=CATALOGUE_VERSION,
+        spec_version=getattr(spec, "spec_version", None),
+        applicable_checks=checks,
         generation_policy={"strategy": settings.ai_generation_strategy, "ai_enabled": settings.ai_enabled,
-                           "rag_enabled": settings.rag_enabled,
+                           "rag_enabled": settings.rag_enabled, "testing_strategy": testing_strategy,
+                           "catalogue_version": CATALOGUE_VERSION,
                            "max_calls_per_endpoint": settings.ai_max_calls_per_endpoint,
                            "max_additional_cases_per_endpoint": settings.ai_max_additional_cases_per_endpoint,
                            "generation_cache_enabled": settings.generation_cache_enabled},
-        execution_policy={"mode": str(getattr(session.get("mode", "local"), "value", session.get("mode", "local"))),
-                          "intensity": intensity, "owned_host_attestation": bool(session.get("owned_host_attestation")),
+        execution_policy={"mode": mode_val,
+                          "intensity": intensity, "owned_host_attestation": owned_attestation,
                           "max_total_requests": session.get("max_total_requests", 200)},
     )
     if not fixtures:

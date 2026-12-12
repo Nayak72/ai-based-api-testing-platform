@@ -184,6 +184,7 @@ class AssessmentReportData:
     generated_at: datetime
 
     assessment: dict = field(default_factory=dict)
+    run_analysis: dict | None = None
     report_id: str = field(default_factory=lambda: str(ObjectId()))
 
     @property
@@ -284,7 +285,9 @@ class AssessmentReportData:
         config = self.run.config
         target = config.base_url_override or config.spec_base_url or ""
         payload = {
-            "report_id": self.report_id, "assessment": self.assessment, "retrieval_activity": self.retrieval_activity,
+            "report_id": self.report_id, "assessment": self.assessment,
+            "run_analysis": self.run_analysis,
+            "retrieval_activity": self.retrieval_activity,
             "run": {"id": str(self.run.id), "name": self.run.name, "spec_id": str(self.run.spec_id),
                     "status": self.run.status, "trigger": self.run.trigger,
                     "started_at": self.run.started_at.isoformat() if self.run.started_at else None,

@@ -1,10 +1,11 @@
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query'
 import { runsApi, reportsApi } from '../api/endpoints'
 
 export function useRuns(page = 1, pageSize = 20, specId?: string, status?: string) {
   return useQuery({
     queryKey: ['runs', page, pageSize, specId, status],
     queryFn: () => runsApi.list({ page, page_size: pageSize, spec_id: specId, status }),
+    placeholderData: keepPreviousData,
   })
 }
 
@@ -13,10 +14,36 @@ export function useRun(runId: string) {
     queryKey: ['run', runId],
     queryFn: () => runsApi.get(runId),
     enabled: !!runId,
+    placeholderData: keepPreviousData,
     refetchInterval: (query) => {
-      const st = query.state.data?.data.analysis_status
-      return st === 'pending' || st === 'running' ? 1800 : false
+      const data = query.state.data?.data
+      const runSt = data?.status
+      const analysisSt = data?.analysis_status
+      if (runSt === 'pending' || runSt === 'running' || analysisSt === 'pending' || analysisSt === 'running') {
+        return 1800
+      }
+      return false
     },
+  })
+}
+
+export function useRunAnalysis(runId: string, isAnalyzing: boolean) {
+  return useQuery({
+    queryKey: ['run-analysis', runId],
+    queryFn: () => runsApi.getAnalysis(runId),
+    enabled: !!runId,
+    placeholderData: keepPreviousData,
+    refetchInterval: isAnalyzing ? 1800 : false,
+  })
+}
+
+export function useRunFindings(runId: string, isAnalyzing: boolean) {
+  return useQuery({
+    queryKey: ['run-findings', runId],
+    queryFn: () => runsApi.getFindings(runId),
+    enabled: !!runId,
+    placeholderData: keepPreviousData,
+    refetchInterval: isAnalyzing ? 2000 : false,
   })
 }
 
@@ -25,6 +52,7 @@ export function useRunResults(runId: string, page = 1, pageSize = 50, status?: s
     queryKey: ['run-results', runId, page, pageSize, status, category],
     queryFn: () => runsApi.results(runId, { page, page_size: pageSize, status, category }),
     enabled: !!runId,
+    placeholderData: keepPreviousData,
   })
 }
 
@@ -80,10 +108,24 @@ export function useAnalyzeRun() {
     mutationFn: (runId: string) => runsApi.analyze(runId),
     onSuccess: (_, runId) => {
       queryClient.invalidateQueries({ queryKey: ['run', runId] })
+      queryClient.invalidateQueries({ queryKey: ['run-analysis', runId] })
+      queryClient.invalidateQueries({ queryKey: ['run-findings', runId] })
       queryClient.invalidateQueries({ queryKey: ['run-results', runId] })
       queryClient.invalidateQueries({ queryKey: ['run-result', runId] })
       queryClient.invalidateQueries({ queryKey: ['report-by-run', runId] })
       queryClient.invalidateQueries({ queryKey: ['reports'] })
+    },
+  })
+}
+
+export function useRetryRunAnalysis() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (runId: string) => runsApi.retryAnalysis(runId),
+    onSuccess: (_, runId) => {
+      queryClient.invalidateQueries({ queryKey: ['run', runId] })
+      queryClient.invalidateQueries({ queryKey: ['run-analysis', runId] })
+      queryClient.invalidateQueries({ queryKey: ['run-findings', runId] })
     },
   })
 }
@@ -116,6 +158,6 @@ export function useGenerateReport() {
 
 export function useDownloadReport() {
   return useMutation({
-    mutationFn: ({ reportId, format }: { reportId: string; format: 'html' | 'pdf' }) => reportsApi.download(reportId, format),
+    mutationFn: ({ reportId, format }: { reportId: string; format: 'html' | 'pdf' | 'csv' }) => reportsApi.download(reportId, format),
   })
 }

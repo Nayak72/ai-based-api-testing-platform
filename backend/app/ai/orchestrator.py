@@ -124,7 +124,9 @@ class AIOrchestrator:
                                                retry_count=attempt, validator=validator)
                 except ProviderError as e:
                     last_error = e
-                    if e.code in {"budget_exhausted", "budget_unavailable", "invalid_request"}:
+                    if e.code in {"budget_exhausted", "budget_unavailable", "invalid_request", "invalid_credentials", "invalid_model", "config_error"}:
+                        if e.code in {"invalid_credentials", "invalid_model", "config_error"} and provider_index < len(self.providers) - 1:
+                            break
                         raise
                     if e.code == "unsupported_response_format" and provider_request.response_format != "text" and attempt < self.max_retries:
                         provider_request = replace(provider_request, response_format="text")
@@ -142,7 +144,8 @@ class AIOrchestrator:
                         self._record_failure(provider)
                     if not retryable or attempt >= self.max_retries:
                         break
-                    delay = e.retry_after or (0.5 * (2**attempt) + random.uniform(0, 0.25))
+                    base_delay = 0.5 * (2**attempt) + random.uniform(0, 0.25)
+                    delay = min(float(e.retry_after), 10.0) + random.uniform(0, 0.25) if e.retry_after else base_delay
                     await asyncio.sleep(delay)
                 except Exception as e:
                     last_error = ProviderError(provider.name, "invalid_output", "Provider output failed validation")
@@ -224,6 +227,12 @@ def create_orchestrator(
             snapshot=settings.ai_snapshot(),
             triage_max_calls=settings.ai_max_triage_calls_per_session,
             triage_max_tokens=settings.triage_max_tokens_per_session,
+            generation_max_calls=getattr(settings, "ai_generation_max_calls", None),
+            generation_max_tokens=getattr(settings, "ai_generation_max_tokens", None),
+            analysis_max_calls=getattr(settings, "ai_analysis_max_calls", None),
+            analysis_max_tokens=getattr(settings, "ai_analysis_max_tokens", None),
+            repair_max_calls=getattr(settings, "ai_repair_max_calls", None),
+            repair_max_tokens=getattr(settings, "ai_repair_max_tokens", None),
         )
     return AIOrchestrator(
         primary=primary,

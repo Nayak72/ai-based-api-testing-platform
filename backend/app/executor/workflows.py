@@ -218,6 +218,20 @@ def extract_variables(case: TestCaseInDB, result: TestResultBase) -> dict[str, A
     return values
 
 
+def case_exec_priority(c: TestCaseInDB) -> tuple[int, int]:
+    is_mutating = (
+        c.request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
+        or getattr(c.metadata, "safety_classification", "read_only") == "state_changing"
+    )
+    is_reset_or_cleanup = c.subcategory == "workflow_cleanup" or "reset" in c.request.path.lower()
+    return (2 if is_reset_or_cleanup else (1 if is_mutating else 0), 0)
+
+
+def order_test_cases(cases: list[TestCaseInDB]) -> list[TestCaseInDB]:
+    """Order cases deterministically: read-only first, mutations second, reset/cleanup last."""
+    return sorted(cases, key=case_exec_priority)
+
+
 async def run_workflow_cases(
     *,
     cases: list[TestCaseInDB],
@@ -244,7 +258,7 @@ async def run_workflow_cases(
             except (ValueError, TypeError, KeyError, json.JSONDecodeError):
                 outcomes[case_id] = "error"
 
-    pending = {case_id: case for case_id, case in by_id.items() if case_id in scheduled_ids}
+    pending = dict(sorted(((case_id, case) for case_id, case in by_id.items() if case_id in scheduled_ids), key=lambda item: case_exec_priority(item[1])))
     active: dict[asyncio.Task, str] = {}
 
     def make_result(case: TestCaseInDB, status: str, reason: str) -> TestResultBase:

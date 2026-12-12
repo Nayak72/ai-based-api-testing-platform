@@ -93,6 +93,7 @@ export interface TestCase {
     query_params: Record<string, any>
     body: any
     raw_body?: string | null
+    json_null?: boolean
     content_type?: string | null
   }
   expected: {
@@ -102,6 +103,10 @@ export interface TestCase {
   }
   metadata: {
     scenario_intent?: string
+    testing_approach?: string
+    expectation_source?: string
+    safety_classification?: string
+    coverage_check_ids?: string[]
     provider?: string
     model?: string
     rag_sources?: unknown[]
@@ -136,6 +141,7 @@ export interface Run {
     total: number
     passed: number
     failed: number
+    observed?: number
     errors: number
     skipped: number
     blocked: number
@@ -167,6 +173,8 @@ export interface Run {
   completed_at: string | null
   created_at: string
   analysis_status?: 'pending' | 'running' | 'completed' | 'completed_with_errors' | 'partially_completed' | 'budget_exhausted' | 'provider_unavailable' | 'disabled' | 'not_required' | 'legacy_unavailable' | 'failed' | null
+  evidence_review_status?: string | null
+  ai_analysis_status?: string | null
   analysis_total?: number
   analysis_completed?: number
   analysis_error_count?: number
@@ -272,6 +280,9 @@ export interface FormatAvailability {
 
 export interface Report {
   version?: string
+  analysis_revision?: string | null
+  outdated?: boolean
+  outdated_reason?: string | null
   fixture_privacy_version?: number | null
   privacy_compatible?: boolean
   regeneration_eligible?: boolean
@@ -349,8 +360,102 @@ export const runsApi = {
   cancel: (runId: string) => api.post<Run>(`/runs/${runId}/cancel`),
   retryFailed: (runId: string) => api.post<Run>(`/runs/${runId}/retry-failed`),
   analyze: (runId: string) => api.post(`/runs/${runId}/analyze`),
+  getAnalysis: (runId: string) => api.get<RunAnalysisResponse>(`/runs/${runId}/analysis`),
+  getFindings: (runId: string) => api.get<{ run_id: string; total: number; findings: Finding[]; evidence_review_status?: string | null; ai_analysis_status?: string | null; analysis_status?: string | null }>(`/runs/${runId}/findings`),
+  retryAnalysis: (runId: string) => api.post(`/runs/${runId}/analysis/retry`),
   reviewFinding: (runId: string, findingId: string, decision: 'confirmed' | 'dismissed' | 'reopened', note?: string) =>
     api.post<Finding>(`/runs/${runId}/findings/${findingId}/review`, { decision, note }),
+}
+
+export interface CategoryAnalysisSummary {
+  outcome_interpretation: string
+  important_observations: string[]
+  missing_coverage: string[]
+  recommended_additional_tests: string[]
+}
+
+export interface RootCauseHypothesis {
+  title: string
+  hypothesis: string
+  is_hypothesis: boolean
+  affected_endpoints: string[]
+  supporting_evidence_ids: string[]
+}
+
+export interface RemediationItem {
+  priority: 'critical' | 'high' | 'medium' | 'low'
+  action: string
+  affected_endpoints: string[]
+  rationale: string
+  implementation_guidance: string
+  expected_improvement: string
+  verification_suggestion: string
+  supporting_evidence_ids: string[]
+}
+
+export interface OwaspMatrixRow {
+  owasp_category: string
+  name: string
+  applicable: boolean
+  generated: number
+  executed: number
+  blocked: number
+  candidate_findings: number
+  confirmed_findings: number
+  dismissed_findings: number
+  no_issue_observed: boolean
+  simulated: boolean
+  status: string
+}
+
+export interface RunAnalysisResponse {
+  run_id: string
+  user_id: string
+  session_id?: string | null
+  analysis_revision?: string | null
+  evidence_snapshot_hash?: string
+  deterministic_summary: {
+    metrics: Record<string, any>
+    by_category: Record<string, any>
+    owasp_matrix: OwaspMatrixRow[]
+    performance: { measured_responses: number; avg_ms: number | null; p95_ms: number | null; max_ms: number | null }
+    limitations: string[]
+    testing_strategy?: string
+    mode?: string
+    endpoints_covered?: string[]
+  }
+  structured_ai_analysis: {
+    executive_summary: string
+    overall_interpretation: string
+    key_observations: string[]
+    functional_analysis: CategoryAnalysisSummary
+    edge_analysis: CategoryAnalysisSummary
+    malformed_analysis: CategoryAnalysisSummary
+    security_analysis: CategoryAnalysisSummary
+    authentication_authorization_analysis: string
+    security_findings_summary: string
+    performance_observations: string
+    root_cause_hypotheses: RootCauseHypothesis[]
+    remediation_recommendations: RemediationItem[]
+    coverage_limitations: string[]
+    recommended_followup_tests: string[]
+    supporting_evidence_references: string[]
+    supporting_knowledge_references: string[]
+    rejected_reference_ids: string[]
+  } | null
+  provider?: string | null
+  model?: string | null
+  analysis_status: string
+  evidence_review_status?: string | null
+  ai_analysis_status?: string | null
+  analysis_source: 'ai' | 'deterministic_fallback'
+  evidence_references: string[]
+  knowledge_references: string[]
+  rejected_reference_ids?: string[]
+  token_usage?: number | null
+  generated_at?: string | null
+  error_code?: string | null
+  limitations: string[]
 }
 
 // Reports
@@ -396,7 +501,7 @@ export interface GenerationMetrics extends Partial<CoverageSummary> {
 
 export interface Finding {
   finding_id: string; endpoint_id: string; confirmation_status?: string; title?: string; confidence_reason?: string
-  finding_type?: string; interpretation?: string; severity?: string; category?: string; recommendation?: string
+  finding_type?: string; classification?: string; interpretation?: string; severity?: string; category?: string; recommendation?: string
   evidence_result_ids?: string[]; supporting_case_ids?: string[]; occurrences?: number; identities?: string[]
   contract_constraint_reference?: string; observed_mismatch?: string; review_state?: string; requires_review?: boolean
   rag_sources?: Array<{ id: string; text?: string; method?: string; title?: string; section?: string }>
@@ -424,10 +529,11 @@ export const reportsApi = {
   list: (params?: { page?: number; page_size?: number }) =>
     api.get<{ reports: Report[]; total: number; page: number; page_size: number }>('/reports', { params }),
   get: (reportId: string) => api.get<Report>(`/reports/${reportId}`),
-  download: (reportId: string, format: 'html' | 'pdf') => api.get(`/reports/${reportId}/download`, { params: { format }, responseType: 'blob' }),
+  download: (reportId: string, format: 'html' | 'pdf' | 'csv') => api.get(`/reports/${reportId}/download`, { params: { format }, responseType: 'blob' }),
   getByRun: (runId: string) => api.get<Report>(`/reports/runs/${runId}`),
   snapshot: (reportId: string) => api.get<ReportData>(`/reports/${reportId}/download`, { params: { format: 'json' } }),
   exportJson: (runId: string) => api.get<ReportData>(`/reports/runs/${runId}/json`),
+  exportCsv: (runId: string) => api.get(`/reports/runs/${runId}/csv`, { responseType: 'blob' }),
 }
 
 // Provider Profiles
@@ -473,19 +579,24 @@ export const providersApi = {
 // Catalog
 export interface CatalogItem {
   id: string
+  version?: string
+  spec_hash?: string
+  demo_preset?: string
   name: string
-  description: string
+  notes?: string
+  description?: string
   base_url: string
   bundled_spec_path?: string
-  auth_type: string
-  categories: string[]
-  tags: string[]
+  auth?: string
+  auth_type?: string
+  categories?: string[]
+  tags?: string[]
 }
 
 export const catalogApi = {
   list: () => api.get<{ entries: CatalogItem[] }>('/catalog'),
   import: (catalogId: string) =>
-    api.post<{ spec_id: string; name: string; base_url: string }>(`/catalog/${catalogId}/import`),
+    api.post<{ spec_id: string; name: string; base_url: string; catalog_id?: string; catalog_version?: string; spec_hash?: string; demo_preset?: string; reused?: boolean }>(`/catalog/${catalogId}/import`),
 }
 
 // Sessions & Agent Events
@@ -525,6 +636,11 @@ export interface Session {
   }>
   provider_health?: Record<string, { ok: boolean; error?: string; model?: string; canary?: { ok: boolean; error?: string; latency_ms?: number } }>
   mode: 'local' | 'online'
+  testing_strategy?: 'contract' | 'exploratory' | 'hybrid'
+  demo_preset?: 'vulnshop' | null
+  include_auth_demo?: boolean
+  identity_readiness?: { primary: boolean; secondary: boolean; admin: boolean; anonymous: boolean }
+  fixture_readiness?: { configured_names: string[]; count: number }
   base_url?: string
   auth_type?: string
   provider_profile_id?: string
@@ -588,6 +704,10 @@ export const sessionsApi = {
     provider_profile_id?: string
     categories?: string[]
     intensity?: 'safe' | 'standard' | 'aggressive'
+    testing_strategy?: 'contract' | 'exploratory' | 'hybrid'
+    demo_preset?: 'vulnshop'
+    include_auth_demo?: boolean
+    force_deterministic?: boolean
     owned_host_attestation?: boolean
     agentic?: true
     path_fixtures?: Record<string, string>
@@ -600,8 +720,8 @@ export const sessionsApi = {
     api.post(`/sessions/${sessionId}/approve-plan`, { approved, plan_version, modified_plan }),
   suite: (sessionId: string) => api.get<{
     suite_version: number
-    cases: Array<{ id: string; title: string; category: string; endpoint_id: string; request: any; expected: any; metadata: any; execution_eligible: boolean; validation_errors: string[]; validation_warnings?: string[]; requires_fixture?: boolean }>
-    coverage?: { summary: CoverageSummary | null; entries: CoverageEntry[]; complete: boolean }
+    cases: Array<{ id: string; title: string; category: string; subcategory?: string; endpoint_id: string; request: any; expected: any; metadata: any; execution_eligible: boolean; validation_errors: string[]; validation_warnings?: string[]; requires_fixture?: boolean }>
+    coverage?: { summary: CoverageSummary | null; entries: CoverageEntry[]; complete: boolean; categories?: Record<string, any> }
     constraint_coverage?: ConstraintCoverage
     generation_metrics?: GenerationMetrics | null
     ai_rejection_diagnostics?: AIRejectionDiagnostics | null
@@ -610,6 +730,10 @@ export const sessionsApi = {
     api.post(`/sessions/${sessionId}/approve-suite`, { suite_version, test_case_ids }),
   regenerateSuite: (sessionId: string, suite_version: number, endpoint_id: string, category: string, bypass_cache: boolean) =>
     api.post(`/sessions/${sessionId}/regenerate-suite`, { suite_version, endpoint_id, category, bypass_cache, authorize: true }),
+  retryGeneration: (sessionId: string, data: { mode: 'failed_categories' | 'endpoint' | 'missing_checks' | 'deterministic_fallback'; endpoint_id?: string; categories?: string[]; check_ids?: string[]; bypass_cache?: boolean }) =>
+    api.post(`/sessions/${sessionId}/retry-generation`, data),
+  configurePrerequisites: (sessionId: string, data: { path_fixtures?: Record<string, string>; auth_type?: 'bearer' | 'api_key'; auth_token?: string; secondary_auth_type?: 'bearer' | 'api_key'; secondary_auth_token?: string; retry_missing?: boolean }) =>
+    api.post(`/sessions/${sessionId}/configure-prerequisites`, data),
   provideAuth: (sessionId: string, token: string) =>
     api.post(`/sessions/${sessionId}/provide-auth`, { token }),
   cancel: (sessionId: string) => api.post(`/sessions/${sessionId}/cancel`),

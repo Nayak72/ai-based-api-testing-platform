@@ -69,7 +69,9 @@ class ReportGenerator:
             file_size += Path(pdf_path).stat().st_size
 
         report_base = ReportBase(run_id=run_id, user_id=user_id, format=format, version=report.report_id,
-            session_id=run.config.session_id, json_path=str(json_path), report_data_hash=hashlib.sha256(encoded).hexdigest(),
+            session_id=run.config.session_id,
+            analysis_revision=(report.run_analysis or {}).get("analysis_revision") or getattr(run, "analysis_revision", None),
+            json_path=str(json_path), report_data_hash=hashlib.sha256(encoded).hexdigest(),
             fixture_privacy_version=2,
             formats_available=["html", "json"] + (["pdf"] if pdf_path else []),
             generation_status="partial" if errors else "completed", generation_errors=errors)
@@ -118,6 +120,22 @@ class ReportGenerator:
             "run_id": {"$in": [str(run.id), run.id]}, "user_id": {"$in": [str(user_id), user_id]},
         }).to_list(length=10000)
         data = make_report_data(run, results, findings, self.settings.report_disclaimer, fixtures)
+        run_analysis = None
+        analysis_collection = get_collection("run_analyses")
+        if hasattr(analysis_collection, "find_one"):
+            try:
+                run_analysis = await analysis_collection.find_one(
+                    {"run_id": str(run_id), "user_id": str(user_id)},
+                    {"_id": 0},
+                    sort=[("generated_at", -1)],
+                )
+            except TypeError:
+                run_analysis = await analysis_collection.find_one(
+                    {"run_id": str(run_id), "user_id": str(user_id)},
+                    {"_id": 0},
+                )
+        if run_analysis is not None:
+            data.run_analysis = _fixture_content(redact(run_analysis), fixtures)
         if session_id:
             if session:
                 snapshot = session.get("ai_config_snapshot") or {}
@@ -216,6 +234,7 @@ class ReportGenerator:
             result_integrity=run.result_integrity,
             owasp_coverage=run.owasp_coverage,
             disclaimer=report.disclaimer,
+            run_analysis=report.run_analysis,
             generation_metrics=report.generation_metrics, assessment=report.assessment, retrieval_activity=report.retrieval_activity,
             findings=report.findings,
             finding_summary=report.finding_summary,

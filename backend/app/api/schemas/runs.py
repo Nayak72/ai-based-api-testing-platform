@@ -49,6 +49,7 @@ class RunSummarySchema(BaseModel):
     total: int = 0
     passed: int = 0
     failed: int = 0
+    observed: int = 0
     errors: int = 0
     skipped: int = 0
     blocked: int = 0
@@ -101,6 +102,8 @@ class RunResponse(BaseModel):
     completed_at: datetime | None
     created_at: datetime
     analysis_status: str | None = None
+    evidence_review_status: str | None = None
+    ai_analysis_status: str | None = None
     analysis_total: int = 0
     analysis_completed: int = 0
     analysis_error_count: int = 0

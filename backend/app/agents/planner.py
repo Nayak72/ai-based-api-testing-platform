@@ -16,7 +16,7 @@ from app.agents.base import BaseAgent
 from app.agents.state import SessionState
 
 logger = structlog.get_logger()
-PLANNABLE = {"applicable", "requires_fixture", "requires_identity"}
+PLANNABLE = {"applicable", "requires_fixture", "requires_identity", "blocked_by_policy"}
 
 
 async def planning_knowledge(context, settings) -> tuple[dict, list[dict], float]:
@@ -66,8 +66,6 @@ class PlannerAgent(BaseAgent):
                 state.setdefault("errors", []).append("Spec not found or not parsed")
                 await self.emit(state, "plan", "failed", "Spec not found or not parsed")
                 return state
-            if mode == "online" and not state.get("owned_host_attestation"):
-                categories = [c for c in categories if c not in ("security", "resource_consumption")]
 
             session = None
             if state.get("session_id") and ObjectId.is_valid(state["session_id"]):
@@ -79,10 +77,17 @@ class PlannerAgent(BaseAgent):
                     knowledge_version = await get_rag_service().knowledge_version()
                 except Exception as exc:
                     logger.warning("Knowledge version unavailable", error_type=type(exc).__name__)
-            context = build_assessment_context({**(session or {}), "plan": None, "categories": categories,
-                                                "intensity": state.get("intensity", (session or {}).get("intensity", "standard"))},
-                                               spec, user_id=user_id, plan=None, categories=categories,
-                                               knowledge_version=knowledge_version, settings=settings)
+            testing_strategy = state.get("testing_strategy") or (session or {}).get("testing_strategy") or "hybrid"
+            context = build_assessment_context({
+                **(session or {}),
+                "plan": None,
+                "categories": categories,
+                "mode": mode,
+                "owned_host_attestation": state.get("owned_host_attestation", (session or {}).get("owned_host_attestation", False)),
+                "testing_strategy": testing_strategy,
+                "intensity": state.get("intensity", (session or {}).get("intensity", "standard")),
+            }, spec, user_id=user_id, plan=None, categories=categories,
+                knowledge_version=knowledge_version, settings=settings)
             knowledge, activity, retrieval_ms = await planning_knowledge(context, settings)
             producers: dict[str, list[str]] = {}
             for rel in context.resource_relationships:
@@ -90,23 +95,36 @@ class PlannerAgent(BaseAgent):
 
             plan_endpoints, blocked_total, estimated = [], 0, 0
             for endpoint_id, endpoint in context.normalized_endpoints.items():
-                if state.get("intensity") == "safe" and endpoint.get("is_state_changing"):
-                    continue
-                checks = [item for item in context.applicable_checks.get(endpoint_id, []) if item["status"] in PLANNABLE]
+                all_checks = context.applicable_checks.get(endpoint_id, [])
+                checks = [item for item in all_checks if item["status"] in PLANNABLE]
                 if not checks:
                     continue
                 selected = sorted({item["category"] for item in checks}, key=categories.index)
                 blocked = [item for item in checks if item["status"] != "applicable"]
                 blocked_total += len(blocked)
                 estimated += sum(item.get("estimated_cases", 0) for item in checks)
+                category_status = {}
+                for cat in categories:
+                    cat_checks = [item for item in all_checks if item["category"] == cat]
+                    app_count = sum(item["status"] == "applicable" for item in cat_checks)
+                    blk_item = next((item for item in cat_checks if item["status"] in {"requires_fixture", "requires_identity", "blocked_by_policy"}), None)
+                    if app_count:
+                        category_status[cat] = {"status": "applicable", "applicable": app_count, "reason": "Ready for generation"}
+                    elif blk_item:
+                        category_status[cat] = {"status": blk_item["status"], "applicable": 0, "reason": blk_item["reason"]}
+                    else:
+                        na_item = next((item for item in cat_checks if item["status"] == "not_applicable"), None)
+                        category_status[cat] = {"status": "not_applicable", "applicable": 0, "reason": (na_item or {}).get("reason", "No applicable checks")}
                 plan_endpoints.append({
                     "endpoint_id": endpoint_id, "method": endpoint["method"], "path": endpoint["path"],
-                    "categories": selected, "priority": "high" if any(i["category"] == "security" for i in checks) else "medium",
+                    "categories": selected, "category_status": category_status,
+                    "priority": "high" if any(i["category"] == "security" and i["status"] == "applicable" for i in checks) else "medium",
                     "needs_auth": bool(endpoint.get("security_requirements")),
                     "depends_on": sorted(set(producers.get(endpoint_id, []))),
                     "state_changing": endpoint.get("is_state_changing", False),
                     "required_parameters": [p.get("name") for p in endpoint.get("parameters") or [] if p.get("required")],
                     "checks": [{"check_id": item["check_id"], "category": item["category"], "status": item["status"],
+                                "testing_approach": item.get("testing_approach", "contract"),
                                 "reason": item["reason"], "required_fixtures": item["required_fixtures"],
                                 "required_identity": item["required_identity"],
                                 "evidence_requirements": item["evidence_requirements"],
@@ -114,13 +132,14 @@ class PlannerAgent(BaseAgent):
                                 "knowledge_refs": [ref["id"] for ref in knowledge.get(item["check_id"], {}).get("references", [])]}
                                for item in checks],
                     "blocked_checks": len(blocked),
-                    "notes": "Checks were selected deterministically from the documented contract. "
-                             + (f"{len(blocked)} check(s) need fixtures or identities before they can execute."
+                    "notes": "Checks were selected using the hybrid contract/exploratory catalogue. "
+                             + (f"{len(blocked)} check(s) need fixtures, identities, or policy authorization before execution."
                                 if blocked else "All selected checks have their prerequisites."),
                 })
 
             state["plan"] = {
-                "endpoints": plan_endpoints, "categories": categories, "knowledge": knowledge,
+                "endpoints": plan_endpoints, "categories": categories, "testing_strategy": testing_strategy,
+                "knowledge": knowledge,
                 "knowledge_version": knowledge_version, "relationships": context.resource_relationships,
                 "retrieval_activity": activity,
                 "estimated_work": {"endpoints": len(plan_endpoints), "estimated_cases": estimated,

@@ -42,8 +42,8 @@ def build_owasp_coverage(selected_cases: list, persisted_results: list) -> list[
         outcomes = {}
         for case_id, results in by_case.items():
             statuses = {result.status for result in results}
-            outcomes[case_id] = next((status for status in ("failed", "passed", "blocked") if status in statuses), None)
-        executed_ids = {case_id for case_id, status in outcomes.items() if status in {"passed", "failed"}}
+            outcomes[case_id] = next((status for status in ("failed", "passed", "observed", "blocked") if status in statuses), None)
+        executed_ids = {case_id for case_id, status in outcomes.items() if status in {"passed", "failed", "observed"}}
         blocked_ids = {case_id for case_id, status in outcomes.items() if status == "blocked"}
         if not applicable:
             assessment, reason = "not_assessed", "No applicable generated security test case in this run scope."
@@ -63,7 +63,7 @@ def build_owasp_coverage(selected_cases: list, persisted_results: list) -> list[
             "failed_checks": sum(status == "failed" for status in outcomes.values()),
             "blocked_checks": len(blocked_ids), "not_assessed_reason": reason,
             "evidence_result_ids": [str(result.id) for case_id in by_case for result in by_case[case_id]
-                                    if case_id in executed_ids and result.status in {"passed", "failed"}],
+                                    if case_id in executed_ids and result.status in {"passed", "failed", "observed"}],
         })
     return coverage
 
@@ -120,11 +120,15 @@ class RunContext:
             config = AuthConfig(type=kind, token=decrypt_value(ciphertext))
             if identity == "secondary":
                 self.config.auth_secondary = config
+            elif identity == "admin":
+                self._admin_auth = config
             else:
                 self.config.auth_override = config
             del self.encrypted_auth[identity]
         if identity == "secondary":
             return self.config.auth_secondary
+        if identity == "admin":
+            return getattr(self, "_admin_auth", None)
         return self.config.auth_override or self.config.spec_auth_config
 
     def add_task(self, test_case_id: str, task: asyncio.Task):
@@ -220,10 +224,11 @@ class RunOrchestrator:
                 if run.config.auth_secret_ref:
                     if run.config.auth_secret_ref != run.config.session_id:
                         raise ValueError("Credential reference is outside the approved session")
-                    for identity, prefix in (("primary", ""), ("secondary", "secondary_")):
-                        kind = session.get(prefix + "auth_type")
-                        if kind:
-                            context.encrypted_auth[identity] = (kind, session.get(prefix + "auth_token_encrypted") or "")
+                    for identity, prefix in (("primary", ""), ("secondary", "secondary_"), ("admin", "admin_")):
+                        kind = session.get(prefix + "auth_type") or ("bearer" if identity == "admin" and session.get("admin_auth_token_encrypted") else None)
+                        cipher = session.get(prefix + "auth_token_encrypted")
+                        if kind and cipher:
+                            context.encrypted_auth[identity] = (kind, cipher)
                 test_cases = [TestCaseInDB(**item) for item in session.get("approved_suite_snapshot", [])]
                 fingerprint = [{**tc.model_dump(exclude={"id"}), "id": str(tc.id)} for tc in test_cases]
                 if not fingerprint or suite_hash(fingerprint) != session.get("approved_suite_hash"):
@@ -264,12 +269,12 @@ class RunOrchestrator:
             selected_count = len(selected_cases)
             logger.info("Starting test execution", run_id=run_id, selected_cases=selected_count, dispatch_count=len(filtered_cases))
 
-            passed = failed = errors = skipped = blocked = 0
+            passed = failed = observed = errors = skipped = blocked = 0
             processed_count = persistence_errors = 0
             last_persistence_error = None
 
             async def persist_workflow_result(result: TestResultBase) -> bool:
-                nonlocal passed, failed, errors, skipped, blocked, processed_count, persistence_errors, last_persistence_error
+                nonlocal passed, failed, observed, errors, skipped, blocked, processed_count, persistence_errors, last_persistence_error
                 processed_count += 1
                 try:
                     persisted = await (result_repository.finalize(result) if getattr(result, "journaled", False)
@@ -289,6 +294,9 @@ class RunOrchestrator:
                 elif result.status == "failed":
                     failed += 1
                     await run_repository.increment_summary(run_obj_id, "failed", 1)
+                elif result.status == "observed":
+                    observed += 1
+                    await run_repository.increment_summary(run_obj_id, "observed", 1)
                 elif result.status == "error":
                     errors += 1
                     await run_repository.increment_summary(run_obj_id, "errors", 1)
@@ -376,7 +384,7 @@ class RunOrchestrator:
             # Existing persisted rows may contain errors even if this worker
             # did not dispatch any cases. A result count can also hide missing
             # cases when legacy duplicate rows exist, so compare case IDs.
-            incomplete = any(result.status not in {"passed", "failed"} for result in persisted_results)
+            incomplete = any(result.status not in {"passed", "failed", "observed"} for result in persisted_results)
             final_status = (
                 "cancelled" if context.is_cancelled() or (cancel_token and await cancel_token.cancelled())
                 else "completed_with_errors" if incomplete or missing_ids or persistence_errors else "completed"

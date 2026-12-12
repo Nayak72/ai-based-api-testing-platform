@@ -151,6 +151,16 @@ async def review_run(run_id, user_id, *, analysis_job_id=None):
                            + observation["confidence_reason"],
         }
         await _persist(collection, run, user_id, observation)
+
+    # Mark deterministic evidence review completed separately from AI analysis
+    run_filter_base = {"_id": run.id, "user_id": user_id}
+    if analysis_job_id is not None:
+        run_filter_base.update(analysis_job_id=analysis_job_id)
+    await get_collection("test_runs").update_one(
+        run_filter_base,
+        {"$set": {"evidence_review_status": "completed"}},
+    )
+
     stats = {"calls": 0, "explained": 0, "failed_calls": 0, "error": None}
     run_ids = [str(run.id), run.id]
     owner_ids = [str(user_id), ObjectId(user_id)]
@@ -159,7 +169,7 @@ async def review_run(run_id, user_id, *, analysis_job_id=None):
          "interpretation": "environment_error", "ai_explanation": None},
         {"$set": {"ai_explanation_status": "not_required", "ai_explanation_error": None}},
     )
-    if settings.ai_enabled and settings.ai_triage_enabled and run.config.session_id:
+    if settings.ai_enabled and settings.ai_triage_enabled:
         from app.analyzer.explanations import explain_findings
         try:
             stats = await explain_findings(run, user_id, collection, service)
@@ -171,40 +181,60 @@ async def review_run(run_id, user_id, *, analysis_job_id=None):
              "ai_explanation": None, "interpretation": {"$nin": ["environment_error"]}},
             {"$set": {"ai_explanation_status": "disabled", "ai_explanation_error": None}},
         )
-    elif not run.config.session_id:
-        await collection.update_many(
-            {"run_id": {"$in": run_ids}, "user_id": {"$in": owner_ids},
-             "ai_explanation": None, "interpretation": {"$nin": ["environment_error"]}},
-            {"$set": {"ai_explanation_status": "legacy_unavailable", "ai_explanation_error": None}},
-        )
-    findings = await collection.find({"run_id": {"$in": [str(run.id), run.id]},
-                                      "user_id": {"$in": [str(user_id), ObjectId(user_id)]}},
-                                     {"_id": 0}).to_list(length=10000)
+
+    findings = await collection.find(
+        {"run_id": {"$in": [str(run.id), run.id]}, "user_id": {"$in": [str(user_id), ObjectId(user_id)]}},
+        {"_id": 0},
+    ).to_list(length=10000)
+
+    # Run aggregate AI interpretation (prioritized, works for all-passing & standalone runs too)
+    from app.analyzer.run_analysis import generate_and_persist_run_analysis
+    from app.analyzer.explanations import _owned_fixture_values
+
+    revision = str(analysis_job_id or getattr(run, "analysis_revision", None) or f"rev-{run.id}")
+    try:
+        fixtures = await _owned_fixture_values(run, user_id) or ()
+    except Exception:
+        fixtures = ()
+    run_analysis_doc = await generate_and_persist_run_analysis(
+        run,
+        user_id,
+        findings=findings,
+        analysis_revision=revision,
+        fixtures=fixtures,
+    )
+    ai_run_status = run_analysis_doc.get("analysis_status", "disabled")
+
     eligible = [f for f in findings if f.get("interpretation") != "environment_error"]
     explained = sum(bool(f.get("ai_explanation")) for f in eligible)
     if not eligible:
-        analysis_status = "not_required"
-    elif not settings.ai_enabled or not settings.ai_triage_enabled:
+        analysis_status = ai_run_status if settings.ai_enabled else "completed"
+    elif not settings.ai_enabled:
         analysis_status = "disabled"
-    elif not run.config.session_id:
-        analysis_status = "legacy_unavailable"
-    elif explained == len(eligible):
+    elif ai_run_status == "completed" and (not settings.ai_triage_enabled or explained == len(eligible)):
         analysis_status = "completed"
-    elif stats["error"] == "budget_exhausted":
-        analysis_status = "budget_exhausted"
-    elif stats["error"] == "provider_unavailable":
-        analysis_status = "provider_unavailable"
-    elif stats["failed_calls"]:
-        analysis_status = "partially_completed" if explained else "failed"
+    elif stats["error"] == "budget_exhausted" or ai_run_status == "budget_exhausted":
+        analysis_status = "partially_completed" if (explained or ai_run_status == "completed") else "budget_exhausted"
+    elif stats["error"] == "provider_unavailable" or ai_run_status == "provider_unavailable":
+        analysis_status = "partially_completed" if (explained or ai_run_status == "completed") else "provider_unavailable"
+    elif stats["failed_calls"] or ai_run_status == "failed":
+        analysis_status = "partially_completed" if (explained or ai_run_status == "completed") else "failed"
     else:
         analysis_status = "partially_completed"
+
     from datetime import UTC, datetime
     run_filter = {"_id": run.id, "user_id": user_id}
     if analysis_job_id is not None:
         run_filter.update(analysis_job_id=analysis_job_id, analysis_status="running")
     await get_collection("test_runs").update_one(run_filter, {"$set": {
-        "analysis_status": analysis_status, "analysis_total": len(eligible), "analysis_completed": explained,
-        "analysis_error_count": stats["failed_calls"], "analysis_error": stats["error"],
+        "analysis_status": analysis_status,
+        "evidence_review_status": "completed",
+        "ai_analysis_status": ai_run_status,
+        "analysis_revision": revision,
+        "analysis_total": len(eligible),
+        "analysis_completed": explained,
+        "analysis_error_count": stats["failed_calls"] + (1 if run_analysis_doc.get("error_code") else 0),
+        "analysis_error": stats["error"] or run_analysis_doc.get("error_code"),
         "analysis_completed_at": datetime.now(UTC),
     }})
     return findings

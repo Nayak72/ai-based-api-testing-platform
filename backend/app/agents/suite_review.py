@@ -103,6 +103,7 @@ def identity_availability(session: dict, spec) -> dict[str, bool]:
         "primary": bool(session.get("auth_type") and session.get("auth_token_encrypted"))
         or bool(env_var and os.environ.get(env_var)),
         "secondary": bool(session.get("secondary_auth_type") and session.get("secondary_auth_token_encrypted")),
+        "admin": bool(session.get("admin_auth_token_encrypted")),
         "anonymous": True,
     }
 
@@ -276,8 +277,30 @@ def _parameter_value(value, schema):
     return value
 
 
-NEGATIVE_INTENTS = frozenset({"negative.missing_required", "negative.type_mismatch", "negative.invalid_enum",
-                              "negative.boundary_violation", "security.mass_assignment"})
+NEGATIVE_INTENTS = frozenset({
+    "negative.missing_required",
+    "negative.type_mismatch",
+    "negative.path_type_mismatch",
+    "negative.invalid_enum",
+    "negative.boundary_violation",
+    "negative.malformed_json",
+    "negative.empty_body",
+    "negative.null_body",
+    "negative.invalid_content_type",
+    "negative.unexpected_property",
+    "security.mass_assignment",
+})
+EXPLORATORY_NEGATIVE_INTENTS = frozenset({
+    "exploratory.missing_required",
+    "exploratory.type_mismatch",
+    "exploratory.path_type_mismatch",
+    "exploratory.invalid_enum",
+    "exploratory.malformed_json",
+    "exploratory.empty_body",
+    "exploratory.null_body",
+    "exploratory.invalid_content_type",
+    "exploratory.unexpected_property",
+})
 
 
 def _negative_intent_error(case: dict, endpoint: dict, violations: list[tuple[str, str]]) -> str | None:
@@ -288,23 +311,58 @@ def _negative_intent_error(case: dict, endpoint: dict, violations: list[tuple[st
     """
     metadata = case.get("metadata") or {}
     intent = metadata.get("scenario_intent")
-    if not isinstance(intent, str) or not intent.startswith("negative."):
+    if not isinstance(intent, str) or not (intent.startswith("negative.") or intent.startswith("exploratory.")):
         return None
-    if intent not in NEGATIVE_INTENTS:
+    if intent not in NEGATIVE_INTENTS and intent not in EXPLORATORY_NEGATIVE_INTENTS:
         return "Negative scenario intent is unsupported"
+    suffix = intent.split(".", 1)[1]
+    request = case.get("request") or {}
+    if suffix == "malformed_json":
+        raw = request.get("raw_body")
+        if not isinstance(raw, str) or not raw.strip():
+            return "Malformed JSON scenario must provide a non-empty raw_body"
+        try:
+            json.loads(raw)
+            return "Malformed JSON scenario raw_body is valid JSON"
+        except ValueError:
+            return None
+    if suffix == "empty_body":
+        if request.get("raw_body") == "" and request.get("body") is None and not request.get("json_null"):
+            return None
+        return "Empty body scenario must use an empty raw_body"
+    if suffix == "null_body":
+        if request.get("json_null") is True and request.get("body") is None and request.get("raw_body") is None:
+            return None
+        return "Null body scenario must set json_null=True"
+    if suffix == "invalid_content_type":
+        ct = str(request.get("content_type") or "").partition(";")[0].strip().lower()
+        if ct and ct != "application/json" and not ct.endswith("+json"):
+            return None
+        return "Invalid content-type scenario must use a non-JSON content_type"
+    if suffix == "unexpected_property":
+        body = request.get("body")
+        props = (endpoint.get("request_schema") or {}).get("properties") or {}
+        if isinstance(body, dict) and any(k not in props for k in body):
+            return None
+        return "Unexpected property scenario must include at least one undocumented body property"
+
     target = metadata.get("negative_target") or metadata.get("target_field")
     location = metadata.get("target_location")
     if not isinstance(target, str) or not target:
         return "Negative scenario must identify its documented target input"
     from app.generators.catalogue import input_targets
-    matches = [(place, schema, required) for place, name, schema, required in input_targets(endpoint)
+    matches = [(place, schema, required) for place, name, schema, required in input_targets(endpoint, include_path=True)
                if name == target and (not location or place == location)]
     if len(matches) != 1:
         return "Negative scenario target is absent from or ambiguous in the documented contract"
     place, schema, required = matches[0]
-    request = case.get("request") or {}
     sentinel = object()
-    if place == "query":
+    if place == "path":
+        template_segments = str(endpoint.get("path") or "").split("/")
+        request_segments = unquote(str(request.get("path") or "")).split("/")
+        pos = next((i for i, seg in enumerate(template_segments) if seg == "{" + target + "}"), None)
+        value = request_segments[pos] if pos is not None and pos < len(request_segments) else sentinel
+    elif place == "query":
         value = (request.get("query_params") or {}).get(target, sentinel)
     elif place == "header":
         headers = {str(key).casefold(): value for key, value in (request.get("headers") or {}).items()}
@@ -315,21 +373,21 @@ def _negative_intent_error(case: dict, endpoint: dict, violations: list[tuple[st
             value = value.get(part, sentinel) if isinstance(value, dict) else sentinel
     if len(violations) != 1:
         return "Negative scenario must violate exactly one documented input constraint"
-    if intent == "negative.missing_required":
+    if suffix == "missing_required":
         if required and value is sentinel:
             return None
         return "Negative scenario does not omit the specified required input"
     if value is sentinel:
         return "Negative scenario target value is missing instead of violating the specified constraint"
-    if place in {"query", "header"}:
+    if place in {"path", "query", "header"}:
         value = _parameter_value(value, schema)
     target_errors = _schema_errors(value, schema, target)
     if len(target_errors) != 1:
         return "Negative scenario does not violate exactly one supported constraint on its target"
     message = target_errors[0][1]
-    valid = ((intent == "negative.type_mismatch" and " must be " in message)
-             or (intent == "negative.invalid_enum" and "outside the documented enum" in message)
-             or (intent == "negative.boundary_violation" and any(part in message for part in (
+    valid = ((suffix in {"type_mismatch", "path_type_mismatch"} and " must be " in message)
+             or (suffix == "invalid_enum" and "outside the documented enum" in message)
+             or (suffix == "boundary_violation" and any(part in message for part in (
                  "below the documented minimum", "above the documented maximum", "documented exclusive minimum",
                  "documented exclusive maximum", "violates minLength", "violates maxLength",
                  "violates minItems", "violates maxItems"))))
@@ -415,6 +473,7 @@ def validate_case(case: dict, endpoint: dict | None, intensity: str, identities:
         # A literal generated ID is not proof that a target resource exists.
         template_segments = template.split("/")
         request_segments = decoded.split("/")
+        intent_hint = str((case.get("metadata") or {}).get("scenario_intent") or "")
         for param in endpoint.get("parameters", []):
             if not param.get("required") or param.get("in") != "path":
                 continue
@@ -427,7 +486,8 @@ def validate_case(case: dict, endpoint: dict | None, intensity: str, identities:
             confirmed = (case.get("metadata") or {}).get("fixture_confirmed") is True
             declared = (declared_fixtures or {}).get(name)
             declared_match = declared is not None and actual is not None and actual == str(declared)
-            if not (is_workflow or declared_match or name in (resolved_path_fixtures or set()) or confirmed or (actual is not None and actual in examples)):
+            is_negative_or_not_found = intent_hint in {"positive.not_found", "negative.path_type_mismatch", "exploratory.path_type_mismatch"}
+            if not (is_workflow or declared_match or name in (resolved_path_fixtures or set()) or confirmed or (actual is not None and actual in examples) or is_negative_or_not_found):
                 errors.append(f"A verified fixture is required for path parameter {name}")
             if actual is not None:
                 violations.extend(_schema_errors(_parameter_value(actual, schema), schema, name))
@@ -451,16 +511,21 @@ def validate_case(case: dict, endpoint: dict | None, intensity: str, identities:
         allowed = expected_data.get("allowed_status_codes") or [expected]
         documented = {str(code).upper() for code in (endpoint.get("responses") or {})}
         undocumented = [code for code in allowed if str(code) not in documented and f"{str(code)[:1]}XX" not in documented]
-        if case.get("category") in {"functional", "edge"} and undocumented:
+        metadata_dict = case.get("metadata") or {}
+        is_exploratory = (metadata_dict.get("testing_approach") == "exploratory"
+                          or metadata_dict.get("expectation_source") == "exploratory")
+        if case.get("category") in {"functional", "edge"} and undocumented and not is_exploratory:
             errors.append("Expected status is not documented for the operation")
-        intent_value = (case.get("metadata") or {}).get("scenario_intent") or expected_data.get("scenario_intent")
+        intent_value = metadata_dict.get("scenario_intent") or expected_data.get("scenario_intent")
         if intent_value and isinstance(intent_value, str):
             success = all(isinstance(code, int) and 200 <= code < 300 for code in allowed)
             if intent_value.startswith("negative.") and any(isinstance(code, int) and 200 <= code < 300 for code in allowed):
                 errors.append("A negative scenario cannot accept a success status")
-            if intent_value.startswith("negative.") and (undocumented or any(code not in {400, 422} for code in allowed)):
-                errors.append("A negative scenario must expect a documented 400 or 422 validation response")
-            if intent_value.startswith("positive.") and not success:
+            if intent_value.startswith("negative.") and not is_exploratory:
+                expected_neg_codes = {400, 422, 415} if intent_value == "negative.invalid_content_type" else {400, 422}
+                if undocumented or any(code not in expected_neg_codes for code in allowed):
+                    errors.append("A negative scenario must expect a documented 400 or 422 validation response")
+            if intent_value.startswith("positive.") and not success and intent_value != "positive.not_found":
                 errors.append("A positive scenario must expect documented success statuses only")
 
         query = request.get("query_params") or {}
@@ -504,13 +569,24 @@ def validate_case(case: dict, endpoint: dict | None, intensity: str, identities:
         if intent_error:
             errors.append(intent_error)
         intent = f"{case.get('title', '')} {case.get('description', '')} {case.get('subcategory', '')}".casefold()
-        negative = case.get("category") in {"malformed", "security"} or structured_intent in NEGATIVE_INTENTS
+        negative = case.get("category") in {"malformed", "security"} or structured_intent in NEGATIVE_INTENTS or structured_intent in EXPLORATORY_NEGATIVE_INTENTS
         for field, message in violations:
-            if structured_intent in NEGATIVE_INTENTS and negative_target:
+            if (structured_intent in NEGATIVE_INTENTS or structured_intent in EXPLORATORY_NEGATIVE_INTENTS) and negative_target:
                 # Structured intent: exactly one deliberate violation, on the declared input.
                 # Nested targets are named ``parent.child``; the validator reports the leaf name.
                 deliberate = len(violations) == 1 and str(field) in {str(negative_target),
                                                                        str(negative_target).rsplit(".", 1)[-1]}
+            elif structured_intent in {
+                "negative.malformed_json", "exploratory.malformed_json",
+                "negative.empty_body", "exploratory.empty_body",
+                "negative.null_body", "exploratory.null_body",
+                "negative.invalid_content_type", "exploratory.invalid_content_type",
+                "negative.unexpected_property", "exploratory.unexpected_property",
+            }:
+                deliberate = len(violations) == 1 and str(field) == "body" or (
+                    structured_intent in {"negative.unexpected_property", "exploratory.unexpected_property"}
+                    and len(violations) == 1
+                )
             else:
                 # Historical cases: fall back to matching the field name in the description.
                 deliberate = negative and str(field).casefold() in intent and len(violations) == 1
@@ -566,9 +642,23 @@ def suite_hash(cases: list[dict]) -> str:
             item["request"] = {key: value for key, value in request.items() if key != "json_null"}
         metadata = item.get("metadata")
         if isinstance(metadata, dict):
-            # Preserve hashes frozen before optional structured target fields existed.
-            item["metadata"] = {key: value for key, value in metadata.items() if not (
-                key in {"target_location", "target_field", "intended_constraint_violation"} and value is None)}
+            # Preserve hashes frozen before optional V2.3/V3.0 structured fields existed.
+            v3_defaults = {
+                "target_location": None,
+                "target_field": None,
+                "intended_constraint_violation": None,
+                "test_category": None,
+                "test_subcategory": None,
+                "coverage_status": None,
+                "testing_approach": "contract",
+                "expectation_source": "contract",
+                "safety_classification": "read_only",
+            }
+            item["metadata"] = {
+                key: value
+                for key, value in metadata.items()
+                if not (key in v3_defaults and value == v3_defaults[key])
+            }
     relevant.sort(key=lambda item: item["id"])
     encoded = json.dumps(relevant, sort_keys=True, separators=(",", ":"), default=str).encode()
     return hashlib.sha256(encoded).hexdigest()
@@ -590,16 +680,46 @@ def execution_requirements(cases) -> list[dict]:
             "knowledge_references": [source.get("id") for source in metadata.rag_sources if isinstance(source, dict)],
             "validated_knowledge_references": list((metadata.generation or {}).get("validated_reference_ids") or []),
             "generation_source": metadata.generated_by,
+            "testing_approach": getattr(metadata, "testing_approach", "contract"),
+            "expectation_source": getattr(metadata, "expectation_source", "contract"),
+            "safety_classification": getattr(metadata, "safety_classification", "read_only"),
         })
     return rows
 
 
 async def suite_coverage(session_id: str) -> dict:
-    """Check-level coverage for the generated suite, read from persisted generation units."""
+    """Check-level and category-level coverage for the generated suite."""
     from app.db.repositories import generation_unit_repository
-    from app.generators.coverage import summarize
+    from app.generators.coverage import BLOCKED_STATUSES, summarize
 
     units = await generation_unit_repository.list_for_session(session_id)
     entries = [entry for unit in units for entry in unit.get("coverage") or []]
-    return {"summary": summarize(entries) if entries else None, "entries": entries,
-            "complete": bool(units) and all("coverage" in unit for unit in units)}
+    by_category: dict[str, dict] = {}
+    for cat in ("functional", "edge", "malformed", "security"):
+        cat_entries = [e for e in entries if e.get("category") == cat]
+        applicable = [e for e in cat_entries if e.get("applicability_status") == "applicable"]
+        validated = [e for e in applicable if e.get("validated_case_ids")]
+        blocked = [e for e in cat_entries if e.get("applicability_status") in BLOCKED_STATUSES]
+        failed_units = [u for u in units if cat in (u.get("failed_categories") or [])]
+        pending_units = [u for u in units if u.get("status") in {"pending", "running"} and not cat_entries]
+        reasons = sorted({
+            str(e.get("reason") or "")
+            for e in cat_entries
+            if e.get("applicability_status") in BLOCKED_STATUSES and e.get("reason")
+        })
+        by_category[cat] = {
+            "category": cat,
+            "planned": len(applicable),
+            "validated": len(validated),
+            "pending": len(pending_units),
+            "blocked": len(blocked),
+            "failed": len(failed_units) + max(0, len(applicable) - len(validated)) if failed_units else 0,
+            "uncovered": max(0, len(applicable) - len(validated)),
+            "reasons": reasons,
+        }
+    return {
+        "summary": summarize(entries) if entries else None,
+        "entries": entries,
+        "categories": by_category,
+        "complete": bool(units) and all("coverage" in unit for unit in units),
+    }

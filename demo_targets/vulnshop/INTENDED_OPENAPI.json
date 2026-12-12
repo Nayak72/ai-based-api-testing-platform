@@ -1,9 +1,9 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "VulnShop intended assessment contract",
-    "description": "Proposed access and input policy for the isolated local demonstration; this contract describes intended behavior and is not the observed implementation.",
-    "version": "1.0.0"
+    "title": "VulnShop Intended Assessment Contract V2",
+    "description": "Approved assessment policy for the controlled local VulnShop V2 demonstration.",
+    "version": "2.0.0"
   },
   "paths": {
     "/login": {
@@ -14,6 +14,7 @@
         "summary": "POST /login",
         "operationId": "login_login_post",
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
@@ -24,13 +25,59 @@
                 ],
                 "properties": {
                   "username": {
-                    "type": "string"
+                    "type": "string",
+                    "minLength": 2
                   },
                   "password": {
-                    "type": "string"
+                    "type": "string",
+                    "minLength": 6
                   }
                 },
                 "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid credentials"
+          },
+          "429": {
+            "description": "Rate limit exceeded"
+          }
+        }
+      }
+    },
+    "/v2/login": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "POST /v2/login",
+        "operationId": "login_v2_v2_login_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginPayload"
               }
             }
           },
@@ -59,7 +106,7 @@
             "description": "Invalid credentials"
           },
           "429": {
-            "description": "Too many login attempts"
+            "description": "Rate limit exceeded"
           }
         }
       }
@@ -83,8 +130,10 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "title": "User Id"
-            }
+              "title": "User Id",
+              "example": 1
+            },
+            "example": 1
           }
         ],
         "responses": {
@@ -107,13 +156,13 @@
             }
           },
           "401": {
-            "description": "Missing or invalid credentials"
+            "description": "Authentication required"
           },
           "403": {
-            "description": "The caller is not authorized to access this user"
+            "description": "Owner or admin access required"
           },
           "404": {
-            "description": "User not found or not accessible"
+            "description": "Not found"
           }
         }
       },
@@ -135,8 +184,10 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "title": "User Id"
-            }
+              "title": "User Id",
+              "example": 1
+            },
+            "example": 1
           }
         ],
         "requestBody": {
@@ -146,12 +197,14 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "username": {
-                    "type": "string"
-                  },
                   "email": {
                     "type": "string",
                     "format": "email"
+                  },
+                  "username": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 60
                   }
                 },
                 "additionalProperties": false
@@ -179,13 +232,257 @@
             }
           },
           "401": {
-            "description": "Missing or invalid credentials"
+            "description": "Authentication required"
           },
           "403": {
-            "description": "The caller is not authorized to access this user"
+            "description": "Owner or admin access required"
           },
           "404": {
-            "description": "User not found or not accessible"
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/v2/users/{user_id}": {
+      "get": {
+        "tags": [
+          "users"
+        ],
+        "summary": "GET /v2/users/{user_id}",
+        "operationId": "get_user_v2_v2_users__user_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "User Id",
+              "example": 1
+            },
+            "example": 1
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Owner or admin access required"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "users"
+        ],
+        "summary": "PATCH /v2/users/{user_id}",
+        "operationId": "update_user_v2_v2_users__user_id__patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "User Id",
+              "example": 1
+            },
+            "example": 1
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "email": {
+                    "type": "string",
+                    "format": "email"
+                  },
+                  "username": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 60
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Owner or admin access required"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/orders/{order_id}": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "GET /orders/{order_id}",
+        "operationId": "get_order_orders__order_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "order_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Order Id",
+              "example": 101
+            },
+            "example": 101
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Owner or admin access required"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/v2/orders/{order_id}": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "GET /v2/orders/{order_id}",
+        "operationId": "get_order_v2_v2_orders__order_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "order_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Order Id",
+              "example": 101
+            },
+            "example": 101
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Owner or admin access required"
+          },
+          "404": {
+            "description": "Not found"
           }
         }
       }
@@ -207,7 +504,97 @@
             }
           },
           "401": {
-            "description": "Missing or invalid credentials"
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Administrator role required"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/v2/admin/reset": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "POST /v2/admin/reset",
+        "operationId": "admin_reset_v2_v2_admin_reset_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Administrator role required"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/admin/audit": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "GET /admin/audit",
+        "operationId": "admin_audit_admin_audit_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Administrator role required"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/v2/admin/audit": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "GET /v2/admin/audit",
+        "operationId": "admin_audit_v2_v2_admin_audit_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
           },
           "403": {
             "description": "Administrator role required"
@@ -234,10 +621,9 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "default": 20,
-              "title": "Limit",
-              "maximum": 100,
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 50,
+              "default": 20
             }
           },
           {
@@ -246,8 +632,8 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "default": 0,
-              "title": "Skip"
+              "minimum": 0,
+              "default": 0
             }
           }
         ],
@@ -261,14 +647,52 @@
             }
           },
           "422": {
-            "description": "Validation Error",
+            "description": "Pagination out of bounds"
+          }
+        }
+      }
+    },
+    "/v2/products": {
+      "get": {
+        "tags": [
+          "products"
+        ],
+        "summary": "GET /v2/products",
+        "operationId": "list_products_v2_v2_products_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 20
+            }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
+                "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Pagination out of bounds"
           }
         }
       }
@@ -287,8 +711,10 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "title": "Product Id"
-            }
+              "title": "Product Id",
+              "example": 1
+            },
+            "example": 1
           }
         ],
         "responses": {
@@ -313,47 +739,18 @@
         }
       }
     },
-    "/debug": {
-      "get": {
-        "tags": [
-          "debug"
-        ],
-        "summary": "GET /debug",
-        "operationId": "debug_info_debug_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/fetch": {
+    "/checkout": {
       "post": {
         "tags": [
-          "ssrf"
+          "checkout"
         ],
-        "summary": "POST /fetch",
-        "operationId": "fetch_url_fetch_post",
+        "summary": "POST /checkout",
+        "operationId": "checkout_checkout_post",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "required": [
-                  "url"
-                ],
-                "properties": {
-                  "url": {
-                    "type": "string",
-                    "format": "uri"
-                  }
-                },
-                "additionalProperties": false
+                "$ref": "#/components/schemas/CheckoutPayload"
               }
             }
           },
@@ -378,11 +775,313 @@
               }
             }
           },
-          "401": {
-            "description": "Missing or invalid credentials"
+          "400": {
+            "description": "Invalid checkout input"
+          },
+          "409": {
+            "description": "Duplicate workflow action or coupon reuse"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/v2/checkout": {
+      "post": {
+        "tags": [
+          "checkout"
+        ],
+        "summary": "POST /v2/checkout",
+        "operationId": "checkout_v2_v2_checkout_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StrictCheckoutPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           },
           "400": {
-            "description": "Missing or disallowed target URL"
+            "description": "Invalid checkout input"
+          },
+          "409": {
+            "description": "Duplicate workflow action or coupon reuse"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/fetch": {
+      "post": {
+        "tags": [
+          "ssrf"
+        ],
+        "summary": "POST /fetch",
+        "operationId": "fetch_url_fetch_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "url"
+                ],
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "minLength": 8
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid URL target"
+          },
+          "400": {
+            "description": "Blocked destination URL"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/v2/fetch": {
+      "post": {
+        "tags": [
+          "ssrf"
+        ],
+        "summary": "POST /v2/fetch",
+        "operationId": "fetch_url_v2_v2_fetch_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "url"
+                ],
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "minLength": 8
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid URL target"
+          },
+          "400": {
+            "description": "Blocked destination URL"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/debug": {
+      "get": {
+        "tags": [
+          "debug"
+        ],
+        "summary": "GET /debug",
+        "operationId": "debug_info_debug_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": "Diagnostics disabled"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/v2/debug": {
+      "get": {
+        "tags": [
+          "debug"
+        ],
+        "summary": "GET /v2/debug",
+        "operationId": "debug_info_v2_v2_debug_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": "Diagnostics disabled"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/v1/legacy/users": {
+      "get": {
+        "tags": [
+          "inventory"
+        ],
+        "summary": "GET /v1/legacy/users",
+        "operationId": "legacy_users_v1_v1_legacy_users_get",
+        "responses": {
+          "410": {
+            "description": "Deprecated endpoint retired"
+          }
+        }
+      }
+    },
+    "/v2/legacy/users": {
+      "get": {
+        "tags": [
+          "inventory"
+        ],
+        "summary": "GET /v2/legacy/users",
+        "operationId": "legacy_users_v2_v2_legacy_users_get",
+        "responses": {
+          "410": {
+            "description": "Deprecated endpoint retired"
+          }
+        }
+      }
+    },
+    "/integrations/shipping-quote": {
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "POST /integrations/shipping-quote",
+        "operationId": "shipping_quote_integrations_shipping_quote_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShippingQuoteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Upstream quote failed validation"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/v2/integrations/shipping-quote": {
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "POST /v2/integrations/shipping-quote",
+        "operationId": "shipping_quote_v2_v2_integrations_shipping_quote_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShippingQuoteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Upstream quote failed validation"
           }
         },
         "security": [
@@ -414,6 +1113,51 @@
   },
   "components": {
     "schemas": {
+      "CheckoutPayload": {
+        "properties": {
+          "product_id": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Product Id"
+          },
+          "quantity": {
+            "type": "integer",
+            "title": "Quantity"
+          },
+          "coupon_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Coupon Code"
+          }
+        },
+        "type": "object",
+        "required": [
+          "product_id",
+          "quantity"
+        ],
+        "title": "CheckoutPayload"
+      },
+      "FetchPayload": {
+        "properties": {
+          "url": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "title": "FetchPayload"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -426,6 +1170,114 @@
         },
         "type": "object",
         "title": "HTTPValidationError"
+      },
+      "LoginPayload": {
+        "properties": {
+          "username": {
+            "type": "string",
+            "title": "Username"
+          },
+          "password": {
+            "type": "string",
+            "title": "Password"
+          }
+        },
+        "type": "object",
+        "required": [
+          "username",
+          "password"
+        ],
+        "title": "LoginPayload"
+      },
+      "ShippingQuoteRequest": {
+        "properties": {
+          "destination": {
+            "type": "string",
+            "maxLength": 120,
+            "title": "Destination",
+            "default": "standard-zone"
+          },
+          "mock_partner_payload": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mock Partner Payload"
+          }
+        },
+        "type": "object",
+        "title": "ShippingQuoteRequest"
+      },
+      "StrictCheckoutPayload": {
+        "properties": {
+          "product_id": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Product Id"
+          },
+          "quantity": {
+            "type": "integer",
+            "maximum": 20.0,
+            "minimum": 1.0,
+            "title": "Quantity"
+          },
+          "coupon_code": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Coupon Code"
+          }
+        },
+        "type": "object",
+        "required": [
+          "product_id",
+          "quantity"
+        ],
+        "title": "StrictCheckoutPayload"
+      },
+      "StrictUserPatch": {
+        "properties": {
+          "email": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120,
+                "minLength": 3
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          },
+          "username": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 60,
+                "minLength": 2
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "StrictUserPatch"
       },
       "ValidationError": {
         "properties": {

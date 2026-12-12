@@ -274,6 +274,13 @@ class TestCaseMetadata(BaseModel):
     evidence_requirements: list[str] = Field(default_factory=list)
     workflow_id: str | None = None
     generation: dict = Field(default_factory=dict)
+    # V3.0 hybrid testing approach, safety classification, and coverage provenance.
+    test_category: str | None = None
+    test_subcategory: str | None = None
+    testing_approach: Literal["contract", "exploratory", "hybrid"] = "contract"
+    expectation_source: Literal["contract", "exploratory", "hybrid"] = "contract"
+    safety_classification: Literal["read_only", "state_changing", "simulated_security", "restricted"] = "read_only"
+    coverage_status: str | None = None
 
 
 class TestCaseBase(BaseModel):
@@ -349,6 +356,7 @@ class RunSummary(BaseModel):
     total: int = 0
     passed: int = 0
     failed: int = 0
+    observed: int = 0
     errors: int = 0
     skipped: int = 0
     blocked: int = 0
@@ -407,6 +415,8 @@ class TestRunInDB(TestRunBase):
     started_at: datetime | None = None
     completed_at: datetime | None = None
     analysis_status: str | None = None
+    evidence_review_status: str | None = None
+    ai_analysis_status: str | None = None
     analysis_revision: str | None = None
     analysis_job_id: str | None = None
     analysis_total: int = 0
@@ -542,6 +552,7 @@ class TestResultInDB(TestResultBase):
 class ReportBase(BaseModel):
     version: str | None = None
     session_id: str | None = None
+    analysis_revision: str | None = None
     json_path: str | None = None
     report_data_hash: str | None = None
     fixture_privacy_version: int | None = None

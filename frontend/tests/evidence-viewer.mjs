@@ -31,7 +31,7 @@ test('inspect prepared and planned evidence, visit attempt history, and download
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   let browser
   try {
-    browser = await chromium.launch({ channel: 'chrome', headless: true })
+    browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || '/usr/bin/google-chrome', headless: true })
     const page = await browser.newPage()
     const errors = []
     page.on('pageerror', err => errors.push(err.message))

@@ -155,6 +155,15 @@ class OpenAICompatProvider(AIProvider):
         exc_str = str(exc)
         exc_type = type(exc).__name__
         status = getattr(exc, "status_code", None)
+        retry_after = None
+        response = getattr(exc, "response", None)
+        if response is not None and hasattr(response, "headers"):
+            raw_ra = response.headers.get("retry-after") or response.headers.get("Retry-After")
+            if raw_ra is not None:
+                try:
+                    retry_after = max(0, min(int(float(str(raw_ra).strip())), 30))
+                except (TypeError, ValueError):
+                    retry_after = None
         if status in (400, 422) and "response_format" in exc_str.lower():
             raise ProviderError(provider=self.name, code="unsupported_response_format", message="Provider does not support the requested response format")
         if status in (401, 403) or exc_type in {"AuthenticationError", "PermissionDeniedError"}:
@@ -164,13 +173,13 @@ class OpenAICompatProvider(AIProvider):
         if status in (400, 402, 422):
             raise ProviderError(provider=self.name, code="config_error", message="Provider rejected the request or configuration")
         if status == 429 or exc_type == "RateLimitError":
-            raise ProviderError(provider=self.name, code="rate_limit", message="Provider rate limit reached")
+            raise ProviderError(provider=self.name, code="rate_limit", message="Provider rate limit reached", retry_after=retry_after)
         if "Timeout" in exc_type or exc_type in {"APITimeoutError", "ConnectTimeout"}:
             raise ProviderError(provider=self.name, code="timeout", message="Provider request timed out")
         if exc_type in {"APIConnectionError", "ConnectError", "NetworkError"}:
             raise ProviderError(provider=self.name, code="network_error", message="Provider connection failed")
         if status is not None and status >= 500:
-            raise ProviderError(provider=self.name, code="server_error", message="Provider returned a server error")
+            raise ProviderError(provider=self.name, code="server_error", message="Provider returned a server error", retry_after=retry_after)
         raise ProviderError(provider=self.name, code="unknown_error", message="Provider request failed")
 
     async def validate_model(self) -> dict[str, object]:

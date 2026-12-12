@@ -1,6 +1,6 @@
-# V2.2 implementation matrix
+# V2.2 implementation matrix (Historical; see V2.3.2 Final Verification)
 
-> V2.3 update (2026-12-08): the V2.2 entries below are historical and do not establish completion of the newer corrective prompts. See [V2.3 audit](V2_3_AUDIT.md) and [runtime verification](V2_3_RUNTIME_FIXES.md) for changes, tests, and remaining gaps. Generation isolation, leased recovery, targeted regeneration, prompt/cache provenance, result detail, and lexical status received fixes; full validation/metrics, complete regeneration support, end-to-end assessment and real-provider verification remain partial or open.
+> V2.3.2 update (2026-12-10): the V2.2 entries below are historical. See [V2.3.2 final verification](V2_3_2_FINAL_VERIFICATION.md) for the authoritative V2.3.2 stabilization record, test results, real vector/live verification, and [V2.3 audit](V2_3_AUDIT.md) / [runtime verification](V2_3_RUNTIME_FIXES.md) for prior V2.3 changes.
 
 Status values: **Done** (implemented, wired into the active workflow and covered by a test), **Partial** (implemented with a stated gap), **Not done** (with the blocker). "Before" describes the V2.1 code that was audited, not the documentation.
 

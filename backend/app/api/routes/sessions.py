@@ -47,6 +47,10 @@ class SessionCreate(BaseModel):
         default_factory=lambda: ["functional", "edge", "malformed", "security"]
     )
     intensity: Literal["safe", "standard", "aggressive"] = "standard"
+    testing_strategy: Literal["contract", "exploratory", "hybrid"] = "hybrid"
+    demo_preset: Literal["vulnshop"] | None = None
+    include_auth_demo: bool = False
+    force_deterministic: bool = False
     owned_host_attestation: bool = False
     agentic: Literal[True] = True
     # Human-declared, non-secret path parameter values (e.g. an object ID owned by the primary identity).
@@ -102,6 +106,40 @@ class RetryStageRequest(BaseModel):
     only_failed: bool = True
 
 
+class RetryGenerationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["failed_categories", "endpoint", "missing_checks", "deterministic_fallback"]
+    endpoint_id: str | None = Field(default=None, max_length=256)
+    categories: list[Literal["functional", "edge", "malformed", "security"]] | None = None
+    check_ids: list[str] | None = Field(default=None, max_length=50)
+    bypass_cache: bool = True
+
+
+class PrerequisitesUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path_fixtures: dict[str, str] | None = Field(default=None, max_length=20)
+    auth_type: Literal["bearer", "api_key"] | None = None
+    auth_token: str | None = None
+    secondary_auth_type: Literal["bearer", "api_key"] | None = None
+    secondary_auth_token: str | None = None
+    retry_missing: bool = False
+
+    @field_validator("path_fixtures")
+    @classmethod
+    def validate_fixtures(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is None:
+            return None
+        return SessionCreate.validate_fixtures(value)
+
+    @model_validator(mode="after")
+    def validate_auth_pairs(self) -> "PrerequisitesUpdateRequest":
+        if bool(self.auth_type) != bool(self.auth_token):
+            raise ValueError("auth_type and auth_token must be provided together")
+        if bool(self.secondary_auth_type) != bool(self.secondary_auth_token):
+            raise ValueError("secondary_auth_type and secondary_auth_token must be provided together")
+        return self
+
+
 class AuthProvision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     token: str
@@ -134,24 +172,38 @@ async def create_session(
         raise HTTPException(status_code=422, detail="Provider profiles cannot override backend/.env; remove provider_profile_id")
     provider_profile_id = None
 
-    effective_base_url = body.base_url or spec.base_url
+    from app.config import get_settings
+    settings = get_settings()
+    is_vulnshop = body.demo_preset == "vulnshop"
+    effective_base_url = body.base_url or (settings.vulnshop_base_url if is_vulnshop else spec.base_url)
     if not effective_base_url:
         raise HTTPException(status_code=422, detail="A target base URL is required")
     target = urlsplit(effective_base_url)
     if target.scheme not in {"http", "https"} or not target.hostname or target.username or target.password or target.query or target.fragment:
         raise HTTPException(status_code=422, detail="Target must be an HTTP(S) base URL without credentials, query, or fragment")
-    from app.config import get_settings
-    settings = get_settings()
     guard = TargetGuard(mode=body.mode)
     decision = guard.check(effective_base_url, body.mode)
     if not decision.allowed:
         raise HTTPException(status_code=403, detail=f"Target blocked: {decision.reason}")
-    if body.mode == TargetPolicy.LOCAL and decision.classification == "private" and not body.owned_host_attestation:
+    effective_attestation = body.owned_host_attestation or (is_vulnshop and body.mode == TargetPolicy.LOCAL)
+    if body.mode == TargetPolicy.LOCAL and decision.classification == "private" and not effective_attestation:
         raise HTTPException(status_code=403, detail="Private targets require ownership attestation")
 
+    effective_auth_type = body.auth_type or ("bearer" if is_vulnshop and settings.vulnshop_alice_token else None)
+    effective_auth_token = body.auth_token or (settings.vulnshop_alice_token if is_vulnshop else None)
+    effective_sec_auth_type = body.secondary_auth_type or ("bearer" if is_vulnshop and settings.vulnshop_bob_token else None)
+    effective_sec_auth_token = body.secondary_auth_token or (settings.vulnshop_bob_token if is_vulnshop else None)
+    admin_auth_token = settings.vulnshop_admin_token if is_vulnshop else None
+    effective_fixtures = (
+        {"id": "1", "user_id": "1", "order_id": "101", "product_id": "1", **body.path_fixtures}
+        if is_vulnshop
+        else body.path_fixtures
+    )
+
     try:
-        auth_token_encrypted = encrypt_value(body.auth_token) if body.auth_token else None
-        secondary_auth_token_encrypted = encrypt_value(body.secondary_auth_token) if body.secondary_auth_token else None
+        auth_token_encrypted = encrypt_value(effective_auth_token) if effective_auth_token else None
+        secondary_auth_token_encrypted = encrypt_value(effective_sec_auth_token) if effective_sec_auth_token else None
+        admin_auth_token_encrypted = encrypt_value(admin_auth_token) if admin_auth_token else None
     except Exception as exc:
         logger.error("Session secret encryption failed", error=type(exc).__name__)
         raise HTTPException(status_code=503, detail="Session credentials could not be stored securely") from exc
@@ -169,18 +221,23 @@ async def create_session(
         "stages": initial_stages(),
         "mode": body.mode,
         "base_url": effective_base_url,
-        "auth_type": body.auth_type,
+        "auth_type": effective_auth_type,
         "auth_token_encrypted": auth_token_encrypted,
-        "secondary_auth_type": body.secondary_auth_type,
+        "secondary_auth_type": effective_sec_auth_type,
         "secondary_auth_token_encrypted": secondary_auth_token_encrypted,
+        "admin_auth_token_encrypted": admin_auth_token_encrypted,
         "provider_profile_id": provider_profile_id,
         "specification_hash": specification_hash,
         "ai_config_snapshot": settings.ai_snapshot(),
         "categories": body.categories,
         "intensity": body.intensity,
+        "testing_strategy": body.testing_strategy,
+        "demo_preset": body.demo_preset,
+        "include_auth_demo": body.include_auth_demo,
+        "force_deterministic": body.force_deterministic,
         "agentic": body.agentic,
-        "owned_host_attestation": body.owned_host_attestation,
-        "path_fixtures": body.path_fixtures,
+        "owned_host_attestation": effective_attestation,
+        "path_fixtures": effective_fixtures,
         "max_total_requests": body.max_total_requests,
         "created_at": now,
         "updated_at": now,
@@ -210,8 +267,19 @@ async def list_sessions(
     total = await get_collection("sessions").count_documents({"user_id": user_id})
     sessions = []
     for d in docs:
+        d["identity_readiness"] = {
+            "primary": bool(d.get("auth_type") and d.get("auth_token_encrypted")),
+            "secondary": bool(d.get("secondary_auth_type") and d.get("secondary_auth_token_encrypted")),
+            "admin": bool(d.get("admin_auth_token_encrypted")),
+            "anonymous": True,
+        }
+        d["fixture_readiness"] = {
+            "configured_names": sorted((d.get("path_fixtures") or {}).keys()),
+            "count": len(d.get("path_fixtures") or {}),
+        }
         d.pop("auth_token_encrypted", None)
         d.pop("secondary_auth_token_encrypted", None)
+        d.pop("admin_auth_token_encrypted", None)
         d.pop("approved_suite_snapshot", None)
         d["id"] = str(d.pop("_id"))
         d["spec_id"] = str(d["spec_id"])
@@ -234,8 +302,19 @@ async def get_session(session_id: str, user_id: CurrentUserId):
     if not doc:
         raise HTTPException(status_code=404, detail="Session not found")
     doc["id"] = str(doc.pop("_id"))
+    doc["identity_readiness"] = {
+        "primary": bool(doc.get("auth_type") and doc.get("auth_token_encrypted")),
+        "secondary": bool(doc.get("secondary_auth_type") and doc.get("secondary_auth_token_encrypted")),
+        "admin": bool(doc.get("admin_auth_token_encrypted")),
+        "anonymous": True,
+    }
+    doc["fixture_readiness"] = {
+        "configured_names": sorted((doc.get("path_fixtures") or {}).keys()),
+        "count": len(doc.get("path_fixtures") or {}),
+    }
     doc.pop("auth_token_encrypted", None)
     doc.pop("secondary_auth_token_encrypted", None)
+    doc.pop("admin_auth_token_encrypted", None)
     doc.pop("approved_suite_snapshot", None)
     doc["spec_id"] = str(doc["spec_id"])
     doc["user_id"] = str(doc["user_id"])
@@ -748,3 +827,94 @@ async def continue_partial_session(
         raise HTTPException(status_code=409, detail="Session state changed; reload and continue")
     background_tasks.add_task(PipelineRunner.run, session_id, "generate", continue_partial=True)
     return {"status": "resuming", "stage": "execute"}
+
+
+@router.post("/{session_id}/retry-generation")
+async def retry_generation(
+    session_id: str,
+    body: RetryGenerationRequest,
+    background_tasks: BackgroundTasks,
+    user_id: CurrentUserId,
+):
+    """Targeted generation recovery without discarding previously validated cases."""
+    session_obj_id = parse_object_id(session_id, "session")
+    doc = await get_collection("sessions").find_one({"_id": session_obj_id, "user_id": user_id})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if doc.get("suite_approved") or doc.get("run_id"):
+        raise HTTPException(status_code=409, detail="Suite is already frozen or executing")
+    if doc.get("status") != "waiting_approval" or doc.get("waiting_reason") not in {"generation_partial", "suite_approval"}:
+        raise HTTPException(status_code=409, detail="Session is not in a retryable generation review state")
+    if body.mode == "endpoint" and not body.endpoint_id:
+        raise HTTPException(status_code=422, detail="endpoint_id is required when mode is 'endpoint'")
+    if body.mode == "missing_checks" and not body.check_ids:
+        raise HTTPException(status_code=422, detail="check_ids is required when mode is 'missing_checks'")
+
+    updates = {"status": "running", "waiting_human": False, "waiting_reason": None,
+               "updated_at": datetime.datetime.now(datetime.UTC)}
+    if body.mode == "deterministic_fallback":
+        updates["force_deterministic"] = True
+    res = await get_collection("sessions").update_one(
+        {"_id": session_obj_id, "user_id": user_id, "status": "waiting_approval",
+         "waiting_reason": {"$in": ["generation_partial", "suite_approval"]}},
+        {"$set": updates},
+    )
+    if res.modified_count != 1:
+        raise HTTPException(status_code=409, detail="Session state changed; reload and retry")
+
+    overrides: dict = {"force_regenerate": body.bypass_cache}
+    if body.mode == "failed_categories":
+        overrides["only_failed"] = True
+        if body.categories:
+            overrides["regeneration_categories"] = body.categories
+    elif body.mode == "endpoint":
+        overrides["selected_endpoint_id"] = body.endpoint_id
+        if body.categories:
+            overrides["regeneration_categories"] = body.categories
+    elif body.mode == "missing_checks":
+        overrides["regeneration_checks"] = body.check_ids
+        if body.endpoint_id:
+            overrides["selected_endpoint_id"] = body.endpoint_id
+    elif body.mode == "deterministic_fallback":
+        overrides["force_deterministic"] = True
+        overrides["only_failed"] = True
+
+    background_tasks.add_task(PipelineRunner.run, session_id, "generate", **overrides)
+    return {"status": "retrying", "mode": body.mode, "session_id": session_id}
+
+
+@router.post("/{session_id}/configure-prerequisites")
+async def configure_prerequisites(
+    session_id: str,
+    body: PrerequisitesUpdateRequest,
+    background_tasks: BackgroundTasks,
+    user_id: CurrentUserId,
+):
+    """Update session fixtures or encrypted credentials inside an active recoverable session."""
+    session_obj_id = parse_object_id(session_id, "session")
+    doc = await get_collection("sessions").find_one({"_id": session_obj_id, "user_id": user_id})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if doc.get("suite_approved") or doc.get("run_id"):
+        raise HTTPException(status_code=409, detail="Cannot modify prerequisites after suite approval")
+
+    updates: dict = {"updated_at": datetime.datetime.now(datetime.UTC)}
+    if body.path_fixtures is not None:
+        merged_fixtures = {**(doc.get("path_fixtures") or {}), **body.path_fixtures}
+        updates["path_fixtures"] = merged_fixtures
+    if body.auth_type and body.auth_token:
+        updates["auth_type"] = body.auth_type
+        updates["auth_token_encrypted"] = encrypt_value(body.auth_token)
+    if body.secondary_auth_type and body.secondary_auth_token:
+        updates["secondary_auth_type"] = body.secondary_auth_type
+        updates["secondary_auth_token_encrypted"] = encrypt_value(body.secondary_auth_token)
+
+    if body.retry_missing:
+        if doc.get("status") != "waiting_approval" or doc.get("waiting_reason") not in {"generation_partial", "suite_approval"}:
+            raise HTTPException(status_code=409, detail="Session is not waiting on generation review for retry")
+        updates.update({"status": "running", "waiting_human": False, "waiting_reason": None})
+
+    await get_collection("sessions").update_one({"_id": session_obj_id, "user_id": user_id}, {"$set": updates})
+    if body.retry_missing:
+        background_tasks.add_task(PipelineRunner.run, session_id, "generate", force_regenerate=True)
+    return {"status": "retrying" if body.retry_missing else "updated", "session_id": session_id}

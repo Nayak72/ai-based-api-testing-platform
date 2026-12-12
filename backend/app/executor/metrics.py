@@ -4,7 +4,13 @@ from collections import Counter
 
 
 def latest_attempts(results):
-    ordered = sorted(results, key=lambda r: (r.created_at.timestamp(), str(r.id)))
+    def _sort_key(r):
+        ts = getattr(r, "created_at", None) or getattr(r, "finished_at", None) or getattr(r, "started_at", None)
+        ts_val = ts.timestamp() if ts is not None else 0.0
+        ident = getattr(r, "id", None) or getattr(r, "attempt_id", "")
+        return (ts_val, str(ident))
+
+    ordered = sorted(results, key=_sort_key)
     return list({str(row.test_case_id): row for row in ordered}.values())
 
 
@@ -19,6 +25,7 @@ def execution_metrics(results, approved_ids=None):
         "total": len(latest),
         "passed": passed,
         "failed": failed,
+        "observed": counts["observed"],
         "errors": counts["error"],
         "skipped": counts["skipped"],
         "blocked": counts["blocked"],

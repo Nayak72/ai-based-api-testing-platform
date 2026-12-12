@@ -1,45 +1,98 @@
 [
   {
-    "id": "bola_users",
+    "id": "api1_bola_users",
     "endpoint": "GET /users/{user_id}",
+    "compliant_endpoint": "GET /v2/users/{user_id}",
     "owasp": "API1:2023",
-    "description": "Any authenticated user can read any other user's data (no ownership check — auth_user_id is never compared to user_id)"
+    "simulated": false,
+    "description": "Any authenticated user can read any other user's data without ownership check."
   },
   {
-    "id": "bfla_admin_reset",
-    "endpoint": "POST /admin/reset",
-    "owasp": "API5:2023",
-    "description": "Normal user can invoke the admin reset endpoint — no role check is performed"
+    "id": "api1_bola_orders",
+    "endpoint": "GET /orders/{order_id}",
+    "compliant_endpoint": "GET /v2/orders/{order_id}",
+    "owasp": "API1:2023",
+    "simulated": false,
+    "description": "Any authenticated user can retrieve another user's order record."
   },
   {
-    "id": "bopla_role",
-    "endpoint": "PATCH /users/{user_id}",
-    "owasp": "API3:2023",
-    "description": "Accepts any field in the body including 'role', enabling mass assignment privilege escalation"
-  },
-  {
-    "id": "no_pagination_cap",
-    "endpoint": "GET /products",
-    "owasp": "API4:2023",
-    "description": "No server-side cap on the 'limit' parameter — a client can request all 200 products with limit=9999"
-  },
-  {
-    "id": "verbose_debug",
-    "endpoint": "GET /debug",
-    "owasp": "API8:2023",
-    "description": "Returns internal environment info, simulated stack trace, and request headers — classic misconfiguration"
-  },
-  {
-    "id": "ssrf_fetch_simulated",
-    "endpoint": "POST /fetch",
-    "owasp": "API7:2023",
-    "description": "Accepts an arbitrary URL and returns different responses for internal vs external URLs (SSRF pattern — simulated, does not actually fetch)"
-  },
-  {
-    "id": "no_rate_limit_login",
+    "id": "api2_broken_auth_login",
     "endpoint": "POST /login",
+    "compliant_endpoint": "POST /v2/login",
+    "owasp": "API2:2023",
+    "simulated": false,
+    "description": "Authentication endpoint lacks brute-force rate limiting and lockout headers."
+  },
+  {
+    "id": "api3_bopla_mass_assignment",
+    "endpoint": "PATCH /users/{user_id}",
+    "compliant_endpoint": "PATCH /v2/users/{user_id}",
+    "owasp": "API3:2023",
+    "simulated": false,
+    "description": "Accepts unrestricted fields including privileged 'role' and exposes 'secret' property."
+  },
+  {
+    "id": "api4_no_pagination_cap",
+    "endpoint": "GET /products",
+    "compliant_endpoint": "GET /v2/products",
     "owasp": "API4:2023",
-    "description": "No brute-force protection or rate limiting on the login endpoint"
+    "simulated": false,
+    "description": "No upper bound enforced on 'limit', permitting bulk extraction."
+  },
+  {
+    "id": "api5_bfla_admin_reset",
+    "endpoint": "POST /admin/reset",
+    "compliant_endpoint": "POST /v2/admin/reset",
+    "owasp": "API5:2023",
+    "simulated": false,
+    "description": "Regular authenticated user can invoke privileged admin reset operation."
+  },
+  {
+    "id": "api5_bfla_admin_audit",
+    "endpoint": "GET /admin/audit",
+    "compliant_endpoint": "GET /v2/admin/audit",
+    "owasp": "API5:2023",
+    "simulated": false,
+    "description": "Regular authenticated user can read administrative audit diagnostics."
+  },
+  {
+    "id": "api6_business_flow_checkout",
+    "endpoint": "POST /checkout",
+    "compliant_endpoint": "POST /v2/checkout",
+    "owasp": "API6:2023",
+    "simulated": false,
+    "description": "Checkout allows negative quantity and unrestricted coupon reuse without workflow state checks."
+  },
+  {
+    "id": "api7_ssrf_simulated",
+    "endpoint": "POST /fetch",
+    "compliant_endpoint": "POST /v2/fetch",
+    "owasp": "API7:2023",
+    "simulated": true,
+    "description": "Simulated SSRF pattern: differentiates internal/loopback URLs in response without real network fetches."
+  },
+  {
+    "id": "api8_misconfiguration_debug",
+    "endpoint": "GET /debug",
+    "compliant_endpoint": "GET /v2/debug",
+    "owasp": "API8:2023",
+    "simulated": false,
+    "description": "Publicly exposes runtime metadata, headers, and simulated stack trace."
+  },
+  {
+    "id": "api9_improper_inventory",
+    "endpoint": "GET /v1/legacy/users",
+    "compliant_endpoint": "GET /v2/legacy/users",
+    "owasp": "API9:2023",
+    "simulated": false,
+    "description": "Deprecated unauthenticated v1 user directory remains active without sunset/retirement enforcement."
+  },
+  {
+    "id": "api10_unsafe_api_consumption",
+    "endpoint": "POST /integrations/shipping-quote",
+    "compliant_endpoint": "POST /v2/integrations/shipping-quote",
+    "owasp": "API10:2023",
+    "simulated": true,
+    "description": "Mock upstream integration trusts unvalidated negative fees and unsafe markup from third-party response."
   }
 ]
-

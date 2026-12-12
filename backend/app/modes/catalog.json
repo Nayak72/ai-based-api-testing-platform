@@ -1,46 +1,52 @@
 [
   {
     "id": "vulnshop",
-    "name": "VulnShop (Demo Target)",
-    "base_url": "http://localhost:8001",
+    "version": "2.0.0",
+    "name": "VulnShop V2 (OWASP Lab)",
+    "base_url": "http://127.0.0.1:8001",
     "spec_path": "specs/vulnshop.json",
     "auth": "bearer",
-    "notes": "Intentionally vulnerable local demo store for BOLA, BFLA, BOPLA, and security audits.",
+    "demo_preset": "vulnshop",
+    "notes": "Controlled local OWASP API Security Top 10 (2023) demonstration laboratory with /v2 compliant comparison endpoints.",
     "safe_methods_only": false,
     "rate_limit_rps": 10
   },
   {
     "id": "jsonplaceholder",
+    "version": "1.1.0",
     "name": "JSONPlaceholder",
     "base_url": "https://jsonplaceholder.typicode.com",
     "spec_path": "specs/jsonplaceholder.json",
     "auth": "none",
-    "notes": "Free fake REST API for testing. Verify it is still online before use. Check their terms of service.",
+    "notes": "Free fake REST API for functional, edge and exploratory testing. Check availability and terms of service.",
     "safe_methods_only": false,
     "rate_limit_rps": 2
   },
   {
     "id": "httpbin",
+    "version": "1.1.0",
     "name": "httpbin",
     "base_url": "https://httpbin.org",
     "spec_path": "specs/httpbin.json",
     "auth": "none",
-    "notes": "HTTP request/response testing service. Verify availability and terms before use.",
+    "notes": "HTTP request/response inspection service for functional and exploratory assessments.",
     "safe_methods_only": false,
     "rate_limit_rps": 2
   },
   {
     "id": "dummyjson",
+    "version": "1.1.0",
     "name": "DummyJSON",
     "base_url": "https://dummyjson.com",
     "spec_path": "specs/dummyjson.json",
     "auth": "none",
-    "notes": "Dummy JSON API for testing. Check their terms of service and usage policies.",
+    "notes": "Dummy JSON REST API for testing. Check terms of service and rate limits before use.",
     "safe_methods_only": false,
     "rate_limit_rps": 2
   },
   {
     "id": "pokeapi",
+    "version": "2.1.0",
     "name": "PokeAPI (read-only)",
     "base_url": "https://pokeapi.co/api/v2",
     "spec_path": "specs/pokeapi.json",
@@ -50,4 +56,3 @@
     "rate_limit_rps": 1
   }
 ]
-

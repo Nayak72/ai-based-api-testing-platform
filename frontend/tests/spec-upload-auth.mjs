@@ -19,7 +19,7 @@ test('spec uploads omit optional authentication and preserve selected credential
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   let browser
   try {
-    browser = await chromium.launch({ channel: 'chrome', headless: true })
+    browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || '/usr/bin/google-chrome', headless: true })
     const page = await browser.newPage()
     let uploadBody = ''
     await page.route('**/api/v1/**', route => {

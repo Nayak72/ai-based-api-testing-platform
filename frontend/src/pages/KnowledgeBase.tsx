@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useCallback, useState, useEffect } from 'react'
 import { Card, Button, Input, ErrorState, Skeleton } from '../components/ui'
 import { kbApi, KBStatus, KBSearchResponse } from '../api/endpoints'
 import {
@@ -36,7 +36,7 @@ export function KnowledgeBase() {
   const [searchMeta, setSearchMeta] = useState<Omit<KBSearchResponse, 'results'> | null>(null)
   const [searchError, setSearchError] = useState<string | null>(null)
 
-  const fetchStatus = async () => {
+  const fetchStatus = useCallback(async () => {
     try {
       const res = await kbApi.status()
       setStatus(res.data)
@@ -46,17 +46,17 @@ export function KnowledgeBase() {
     } finally {
       setLoading(false)
     }
-  }
+  }, [])
 
   useEffect(() => {
     fetchStatus()
-  }, [])
+  }, [fetchStatus])
 
   useEffect(() => {
     if (!status?.indexing || !['pending', 'running'].includes(status.indexing.status)) return
     const timer = window.setInterval(() => void fetchStatus(), 2000)
     return () => window.clearInterval(timer)
-  }, [status?.indexing?.status])
+  }, [status?.indexing, fetchStatus])
 
   const handleReindex = async () => {
     setReindexing(true)

@@ -2,7 +2,7 @@
 
 A local FastAPI, React and MongoDB application for contract-driven, optionally AI- and RAG-assisted API testing with human approval and evidence-based findings. A deliberately vulnerable VulnShop application is included for controlled demonstrations.
 
-**V2.2** completes the intelligent generation and retrieval architecture:
+**V2.3.2** builds on the V2.2 generation and retrieval architecture with stabilized result-level analysis, cumulative AI triage budgets, atomic vector-index activation, private specification isolation, format-specific report availability, and real ChromaDB / Sentence Transformers / WeasyPrint verification:
 
 - **Contract-driven checks.** A deterministic check catalogue decides what is applicable per endpoint and which fixtures or identities each check needs. A constraint-aware generator produces a validated baseline before any AI work.
 - **Gap-driven AI.** The model is called only for checks the baseline could not cover, with one compact prompt per endpoint, bounded calls and cases, structured output, validated case-specific citations and an owner-scoped cache of validated templates.
@@ -30,7 +30,9 @@ flowchart LR
 
 | Document | Contents |
 | --- | --- |
-| [V2.2 audit](docs/V2_2_AUDIT.md) | audit, fixed defects, verification results, migration |
+| [V2.3.2 final verification](docs/V2_3_2_FINAL_VERIFICATION.md) | authoritative V2.3.2 stabilization, verification, and test results |
+| [V2.3 audit](docs/V2_3_AUDIT.md), [V2.3 runtime fixes](docs/V2_3_RUNTIME_FIXES.md), [Mongo migration](docs/V2_3_MONGO_MIGRATION.md) | V2.3 corrective audit, runtime checks, and migration guide |
+| [V2.2 audit](docs/V2_2_AUDIT.md) | historical V2.2 audit, fixed defects, verification results, migration |
 | [Implementation matrix](docs/IMPLEMENTATION_MATRIX.md) | requirement-by-requirement status, files, tests and evidence |
 | [Architecture](docs/ARCHITECTURE.md) | components and stores |
 | [Generation strategy](docs/GENERATION_STRATEGY.md) | catalogue, baseline, gaps, cache, provenance, workflows |

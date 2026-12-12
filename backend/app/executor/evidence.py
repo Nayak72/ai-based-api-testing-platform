@@ -28,7 +28,7 @@ def body_evidence(raw, media_type, *, present, secrets=(), fixtures=(), truncate
         info.body_format = "json"
     elif media == "application/x-www-form-urlencoded":
         info.body_format = "form"
-    elif media.startswith("text/"):
+    elif media.startswith("text/") or media in {"application/xml", "text/xml"}:
         info.body_format = "text"
     else:
         info.body_format = "binary" if raw else "empty"
@@ -38,13 +38,22 @@ def body_evidence(raw, media_type, *, present, secrets=(), fixtures=(), truncate
         info.body_unavailable_reason = "Unsupported media type; content omitted"
     elif info.body_format == "empty":
         info.body_content = ""
+    elif present and len(raw) == 0:
+        info.body_content = ""
     else:
         try:
-            value = raw.decode("utf-8")
+            text_value = raw.decode("utf-8")
+            value: object = text_value
             if info.body_format == "json":
-                value = json.loads(value, parse_constant=_reject_constant)
+                try:
+                    value = json.loads(text_value, parse_constant=_reject_constant)
+                except ValueError:
+                    # Preserve malformed JSON payloads as redacted text rather than
+                    # discarding valid wire-level evidence.
+                    info.body_format = "malformed_json"
+                    value = text_value
             elif info.body_format == "form":
-                value = parse_qs(value, keep_blank_values=True)
+                value = parse_qs(text_value, keep_blank_values=True)
             info.body_content = redact_fixtures(redact(value, secrets), fixtures)
             info.body_redacted = info.body_content != value
         except (ValueError, RecursionError):
@@ -73,8 +82,8 @@ def planned_request(case, secrets=(), fixtures=()):
     if request.raw_body is not None:
         media = request.content_type or next(
             (v for k, v in request.headers.items() if k.lower() == "content-type"), None
-        )
-        body = body_evidence(request.raw_body.encode(), media, present=True, secrets=secrets, fixtures=fixtures)
+        ) or "application/json"
+        body = body_evidence(request.raw_body.encode("utf-8"), media, present=True, secrets=secrets, fixtures=fixtures)
     else:
         present = request.body is not None or request.json_null
         raw = json.dumps(request.body, ensure_ascii=True).encode() if present else b""

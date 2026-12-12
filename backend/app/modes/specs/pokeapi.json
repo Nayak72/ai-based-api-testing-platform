@@ -1,10 +1,33 @@
 {
   "openapi": "3.0.0",
-  "info": {"title": "PokeAPI", "version": "2.0.0"},
+  "info": {
+    "title": "PokeAPI",
+    "version": "2.0.0",
+    "description": "Read-only public Pokemon REST API. Validation limits are undocumented; pagination and identifier boundary tests run as exploratory checks."
+  },
   "servers": [{"url": "https://pokeapi.co/api/v2"}],
   "paths": {
-    "/pokemon": {"get": {"summary": "List pokemon", "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer"}}, {"name": "offset", "in": "query", "schema": {"type": "integer"}}], "responses": {"200": {"description": "Pokemon list"}}}},
-    "/pokemon/{name}": {"get": {"summary": "Get pokemon", "parameters": [{"name": "name", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Pokemon"}, "404": {"description": "Not found"}}}}
+    "/pokemon": {
+      "get": {
+        "summary": "List pokemon",
+        "parameters": [
+          {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer", "example": 20}},
+          {"name": "offset", "in": "query", "required": false, "schema": {"type": "integer", "example": 0}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Pokemon list",
+            "content": {"application/json": {"schema": {"type": "object", "properties": {"count": {"type": "integer"}, "results": {"type": "array", "items": {"type": "object"}}}}}}
+          }
+        }
+      }
+    },
+    "/pokemon/{name}": {
+      "get": {
+        "summary": "Get pokemon",
+        "parameters": [{"name": "name", "in": "path", "required": true, "example": "pikachu", "schema": {"type": "string", "example": "pikachu"}}],
+        "responses": {"200": {"description": "Pokemon"}, "404": {"description": "Not found"}}
+      }
+    }
   }
 }
-

@@ -301,6 +301,9 @@ async def resume_after_plan_approval(state: SessionState) -> SessionState:
                     force_regenerate=bool(state.get("force_regenerate")),
                     selected_endpoint_id=state.get("selected_endpoint_id"),
                     regeneration_category=state.get("regeneration_category"),
+                    regeneration_categories=state.get("regeneration_categories"),
+                    regeneration_checks=state.get("regeneration_checks"),
+                    force_deterministic=bool(state.get("force_deterministic")),
                 )
                 if generation_result.get("metrics") is not None:
                     generation_result["metrics"].update(await provider_call_metrics(session_id, "generation"))

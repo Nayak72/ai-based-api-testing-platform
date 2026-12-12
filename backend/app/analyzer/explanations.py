@@ -40,11 +40,13 @@ def _summary(finding: dict, fixtures=()) -> dict:
 
 
 async def _owned_fixture_values(run, user_id):
-    """Read fixture context only from the run owner's session; fail closed if missing."""
+    """Read fixture context for a session run; standalone runs have empty fixture secrets."""
     from app.db.mongo import get_collection
 
     session_id = run.config.session_id
-    if not session_id or not ObjectId.is_valid(str(session_id)):
+    if not session_id:
+        return ()
+    if not ObjectId.is_valid(str(session_id)):
         return None
     owners = [str(user_id)] + ([ObjectId(str(user_id))] if ObjectId.is_valid(str(user_id)) else [])
     session = await get_collection("sessions").find_one(
@@ -132,7 +134,7 @@ async def explain_findings(run, user_id, collection, service=None) -> dict:
     findings.sort(key=lambda f: (f.get("interpretation") or "", f.get("finding_type") or "", f.get("endpoint_id") or ""))
     size = settings.ai_triage_batch_size
     batches = [findings[i:i + size] for i in range(0, len(findings), size)]
-    ai = create_orchestrator(session_id=run.config.session_id)
+    ai = create_orchestrator(session_id=str(run.config.session_id) if run.config.session_id else None)
     try:
         for batch_index, batch in enumerate(batches):
             if getattr(ai, "budget", None) is None and (stats["calls"] + stats["failed_calls"]) >= settings.ai_max_triage_calls_per_session:

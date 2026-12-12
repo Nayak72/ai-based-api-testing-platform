@@ -1,6 +1,6 @@
-# Finding methodology (V2.2)
+# Finding methodology (V2.3.2)
 
-Session triage and the manual "analyze" action call the same service (`analyzer/review.py`). It reads persisted attempts only; it never sends target requests. Classification is deterministic. Retrieved knowledge and optional AI explanations are attached afterwards and cannot change a classification.
+Session triage and the manual "analyze" action call the same service (`analyzer/review.py`). It reads persisted attempts only; it never sends target requests. Classification is deterministic. Retrieved knowledge and optional AI explanations are attached afterwards (with fixture-value redaction and cumulative AI triage budget enforcement) and cannot change a classification. Individual result analysis (`analyzer/result_analysis.py`) reports `deterministic_assessment_status`, `result_ai_analysis_status`, `related_finding_analysis_status`, and `run_analysis_status` independently.
 
 ## Preconditions
 

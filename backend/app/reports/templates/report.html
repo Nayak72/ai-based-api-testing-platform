@@ -291,4 +291,43 @@
 <div class="disclaimer">
     <strong>Disclaimer:</strong> {{ disclaimer }}
 </div>
+{% if run_analysis %}
+<div class="section">
+    <h2>AI Post-Execution Assessment ({{ 'AI-Generated' if run_analysis.analysis_source == 'ai' else 'Deterministic Fallback' }})</h2>
+    <p><strong>Analysis Revision:</strong> <code>{{ run_analysis.analysis_revision or 'N/A' }}</code> · <strong>Status:</strong> {{ run_analysis.analysis_status }} · <strong>Model:</strong> {{ run_analysis.model or 'Deterministic Fallback' }}</p>
+    {% set ai_body = run_analysis.structured_ai_analysis or {} %}
+    <h3>1. Executive Summary</h3>
+    <p>{{ ai_body.executive_summary or 'No executive summary recorded.' }}</p>
+    {% if ai_body.overall_interpretation %}
+    <p>{{ ai_body.overall_interpretation }}</p>
+    {% endif %}
+    <h3>2. Assessment by Category</h3>
+    {% for cat_key, cat_title in [('functional_analysis', 'Functional Testing'), ('edge_analysis', 'Edge-Case Testing'), ('malformed_analysis', 'Malformed-Input Testing'), ('security_analysis', 'Security Testing')] %}
+    {% set cat_obj = ai_body.get(cat_key) or {} %}
+    <p><strong>{{ cat_title }}:</strong> {{ cat_obj.outcome_interpretation or 'Not assessed' }}</p>
+    {% endfor %}
+    {% set owasp_rows = (run_analysis.deterministic_summary or {}).get('owasp_matrix') or [] %}
+    {% if owasp_rows %}
+    <h3>3. OWASP API Security Top 10 (2023) Matrix</h3>
+    <table><thead><tr><th>Category</th><th>Name</th><th>Generated</th><th>Executed</th><th>Status</th><th>Simulated</th></tr></thead>
+    <tbody>
+    {% for row in owasp_rows %}
+    <tr><td>{{ row.owasp_category }}</td><td>{{ row.name }}</td><td>{{ row.generated }}</td><td>{{ row.executed }}</td><td>{{ row.status }}</td><td>{{ 'Yes' if row.simulated else 'No' }}</td></tr>
+    {% endfor %}
+    </tbody></table>
+    {% endif %}
+    {% if ai_body.remediation_recommendations %}
+    <h3>4. Remediation Roadmap</h3>
+    <ul>
+    {% for rec in ai_body.remediation_recommendations %}
+    <li><strong>[{{ rec.priority|upper }}]</strong> {{ rec.action }} — {{ rec.rationale }}</li>
+    {% endfor %}
+    </ul>
+    {% endif %}
+    {% if run_analysis.limitations %}
+    <h3>5. Coverage Limitations & Conclusion</h3>
+    <ul>{% for lim in run_analysis.limitations %}<li>{{ lim }}</li>{% endfor %}</ul>
+    {% endif %}
+</div>
+{% endif %}
 {% endblock %}

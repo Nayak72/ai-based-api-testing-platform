@@ -1,6 +1,9 @@
 # Performance benchmarks
 
-## Generation benchmark (V2.2)
+## Generation benchmark (V2.2 — Historical Simulated Baseline)
+
+> [!NOTE]
+> The table below is the historical V2.2 simulated-provider baseline. For V2.3 / V2.3.2 bounded live OpenRouter verification (`generation_benchmark_live_20261208.json` and Assessment B), see [V2_3_2_FINAL_VERIFICATION.md](V2_3_2_FINAL_VERIFICATION.md).
 
 `backend/eval/generation_benchmark.py` runs the real generation pipeline (context building, planning retrieval, deterministic generation, shared validation, gap analysis, enhancer, generation cache, MongoDB writes through `mongomock-motor`) against the controlled ContractShop specification (`backend/eval/fixtures/contractshop.json`, 8 operations). Every configuration uses the same specification, endpoints, categories (`functional`, `edge`, `malformed`, `security`), primary identity, declared fixtures (`productId=p-1`, `orderId=o-1`) and request budget.
 
